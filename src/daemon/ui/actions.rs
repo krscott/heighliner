@@ -354,8 +354,6 @@ struct PeripheralForm {
     peripheral: String,
     #[serde(flatten)]
     action: PeripheralAction,
-    /// The page to go back to; the Peripherals page if none.
-    back: Option<String>,
 }
 
 /// What `action` does, to say it couldn't.
@@ -373,17 +371,12 @@ async fn peripheral<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
     form: Result<Form<PeripheralForm>, FormRejection>,
 ) -> Response {
-    let PeripheralForm {
-        peripheral,
-        action,
-        back: back_field,
-    } = match fields(form) {
+    let PeripheralForm { peripheral, action } = match fields(form) {
         Ok(form) => form,
         Err(refused) => {
             return done(&api, "do that", Err(refused), PERIPHERALS.to_owned()).await;
         }
     };
-    let back_to = back(back_field, PERIPHERALS.to_owned());
     let what = what(&action);
     match api.act_on_peripheral(&peripheral, action).await {
         Ok(Done { notes }) if !notes.is_empty() => {
@@ -391,10 +384,10 @@ async fn peripheral<T: LocalApi + Clone>(
             let main = html! {
                 h1 { "Done, with problems" }
                 ul { @for note in &notes { li { (note) } } }
-                p { a href=(back_to) { "Back" } }
+                p { a href=(PERIPHERALS) { "Back" } }
             };
             outcome_page(&status, "Done, with problems", StatusCode::OK, main)
         }
-        result => done(&api, what, result.map(drop), back_to).await,
+        result => done(&api, what, result.map(drop), PERIPHERALS.to_owned()).await,
     }
 }

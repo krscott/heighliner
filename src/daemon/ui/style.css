@@ -11,6 +11,7 @@
   --warn: #9a5b00;
   --bad: #b3261e;
   --idle: #5d636e;
+  --page-width: 60rem;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -31,6 +32,11 @@
 
 * {
   box-sizing: border-box;
+}
+
+/* Hidden stays hidden, whatever display a rule gives. */
+[hidden] {
+  display: none !important;
 }
 
 body {
@@ -59,7 +65,7 @@ nav {
   flex-wrap: wrap;
   gap: 0.25rem 1rem;
   align-items: baseline;
-  max-width: 60rem;
+  max-width: var(--page-width);
   margin: 0 auto;
   padding: 0.75rem 1rem;
 }
@@ -88,7 +94,7 @@ body.disconnected .lost {
 }
 
 main {
-  max-width: 60rem;
+  max-width: var(--page-width);
   margin: 0 auto;
   padding: 0 1rem 2rem;
 }
@@ -329,7 +335,7 @@ form.stack button {
   flex-direction: column;
   gap: 0.4rem;
   height: 100%;
-  max-width: 60rem;
+  max-width: var(--page-width);
   margin: 0 auto;
   padding: 0.5rem;
 }
@@ -342,17 +348,117 @@ form.stack button {
 }
 
 .remote-bar h1 {
-  flex: 1;
   min-width: 0;
   margin: 0;
   font-size: 1rem;
+}
+
+.remote-bar button {
+  padding: 0.15rem 0.6rem;
+}
+
+/* The Node's name, which opens the menu of Nodes. */
+.remote-bar .host {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-width: 100%;
+  color: var(--text);
+  border-color: transparent;
+}
+
+.remote-bar .host span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.remote-bar button {
-  padding: 0.15rem 0.6rem;
+.remote-bar .peripherals {
+  margin-left: auto;
+}
+
+.icon {
+  display: block;
+  width: 1.25rem;
+  height: 1.25rem;
+  flex: none;
+}
+
+.remote-bar .host .icon {
+  width: 1rem;
+  height: 1rem;
+}
+
+/* Each as big as a fingertip. */
+.remote-bar .icon-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  padding: 0;
+  color: var(--link);
+}
+
+.fullscreen[aria-pressed="true"] .enter,
+.fullscreen[aria-pressed="false"] .exit {
+  display: none;
+}
+
+/* The bar's menus hang from its ends, just under it: .remote's padding
+   and the bar's 2.75rem buttons take 3.25rem. */
+.menu {
+  inset: 3.5rem auto auto auto;
+  /* At the ends of .remote, however wide the screen. */
+  --edge: max(0.5rem, calc((100vw - var(--page-width)) / 2 + 0.5rem));
+  width: max-content;
+  max-width: calc(100vw - 1rem);
+  max-height: calc(100dvh - 4rem);
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  box-shadow: 0 0.25rem 1rem rgb(0 0 0 / 0.25);
+}
+
+#nodes {
+  left: var(--edge);
+}
+
+#peripherals {
+  right: var(--edge);
+}
+
+.menu ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.menu li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+  padding: 0.35rem 0;
+}
+
+.menu li + li {
+  border-top: 1px solid var(--line);
+}
+
+.menu li > :first-child {
+  margin-right: auto;
+}
+
+.menu [aria-current] {
+  font-weight: 600;
+}
+
+.menu p {
+  margin: 0.35rem 0;
 }
 
 /* Notices float under the bar, so one appearing moves nothing. */
@@ -381,10 +487,6 @@ form.stack button {
   display: flex;
   flex-direction: column;
   gap: 0.4rem;
-}
-
-.view[hidden] {
-  display: none;
 }
 
 .touchpad {

@@ -503,7 +503,119 @@
         document.documentElement.requestFullscreen();
       }
     });
+    document.addEventListener("fullscreenchange", () => {
+      fullscreen.setAttribute("aria-pressed", String(document.fullscreenElement !== null));
+    });
   }
+
+  // While a menu is open, the controls under it take nothing, so the tap
+  // that closes it goes nowhere else.
+  const controls = remote.querySelectorAll(".view, .typing");
+  for (const menu of remote.querySelectorAll(".menu")) {
+    menu.addEventListener("toggle", () => {
+      const open = remote.querySelector(".menu:popover-open") !== null;
+      for (const control of controls) {
+        control.inert = open;
+      }
+    });
+  }
+
+  // The Peripherals menu, fetched afresh each time it opens. Connecting one
+  // posts its form in the background, so the controls stay as they are,
+  // then fetches the menu again, or on its next open if it's closed by then.
+  const peripherals = remote.querySelector("#peripherals");
+  // Only the latest fetch fills the menu.
+  let fetches = 0;
+  // What went wrong connecting a Peripheral, shown atop the menu until it
+  // closes having shown it.
+  let failed = null;
+  // Whether a Connect is under way.
+  let connecting = false;
+
+  function paragraph(className, text) {
+    const said = document.createElement("p");
+    said.className = className;
+    said.textContent = text;
+    return said;
+  }
+
+  // What the daemon's page, or plain text, in `text` says went wrong.
+  function trouble(text) {
+    const page = new DOMParser().parseFromString(text, "text/html");
+    const heading = page.querySelector("main h1")?.textContent.trim();
+    const details = [...page.querySelectorAll("main .callout, main li")]
+      .map((element) => element.textContent.trim())
+      .join(" ");
+    return [heading, details].filter(Boolean).join(": ") || page.body.textContent.trim();
+  }
+
+  // Fills the menu with this Node's Peripherals, under what went wrong
+  // connecting one, if anything did. The menu covers the bar's notices.
+  async function list() {
+    const fetched = ++fetches;
+    let shown;
+    try {
+      const response = await fetch(peripherals.dataset.src);
+      const text = await response.text();
+      shown = response.ok ? text : null;
+    } catch {
+      shown = null;
+    }
+    if (fetched !== fetches) {
+      return;
+    }
+    if (shown === null) {
+      peripherals.replaceChildren(paragraph("note", "Couldn't list this Node's Peripherals."));
+    } else {
+      peripherals.innerHTML = shown;
+    }
+    if (failed !== null) {
+      peripherals.prepend(paragraph("callout failed", failed));
+    }
+  }
+
+  // Before the menu changes, so a close sees what was on show. A Connect
+  // under way leaves its menu as it is, and fetches it once done if open.
+  peripherals.addEventListener("beforetoggle", (event) => {
+    if (event.newState === "closed") {
+      if (peripherals.querySelector(".failed")) {
+        failed = null;
+      }
+    } else if (!connecting) {
+      peripherals.replaceChildren(paragraph("note", "Asking the Nodes…"));
+      list();
+    }
+  });
+
+  peripherals.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.target;
+    for (const button of peripherals.querySelectorAll("button")) {
+      button.disabled = true;
+    }
+    form.querySelector("button").textContent = "Connecting…";
+    // Its field named action hides the form's own.
+    const action = form.getAttribute("action");
+    const body = new URLSearchParams(new FormData(form));
+    // Done, the daemon sends the browser back to a page; otherwise its page
+    // says what went wrong.
+    failed = null;
+    peripherals.querySelector(".failed")?.remove();
+    connecting = true;
+    try {
+      const response = await fetch(action, { method: "POST", body, redirect: "manual" });
+      if (response.type !== "opaqueredirect") {
+        failed = trouble(await response.text()) || `The daemon answered ${response.status}.`;
+      }
+    } catch {
+      failed = "Couldn't reach this Node's daemon.";
+    }
+    connecting = false;
+    // A closed menu is fetched when it next opens.
+    if (peripherals.matches(":popover-open")) {
+      list();
+    }
+  });
 
   connect();
 })();

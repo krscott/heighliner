@@ -186,6 +186,8 @@ pkgs.testers.runNixOSTest {
         assert "Remote Input is off on this Node" in page, page
         page = beta.succeed("curl -sf http://alpha.tailnet:7130/input/controls")
         assert 'data-socket="/ui/input"' in page, page
+        menu = beta.succeed("curl -sf http://alpha.tailnet:7130/input/peripherals")
+        assert "Pair, forget or rename them" in menu, menu
 
     with subtest("A Node that stops is shown unreachable, as last read"):
         beta.succeed("systemctl stop heighliner.service heighliner-syncthing.service")

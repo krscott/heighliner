@@ -437,7 +437,7 @@ async fn the_remote_input_page_says_why_a_node_takes_none() {
 }
 
 #[tokio::test]
-async fn the_remote_input_page_offers_its_controls_and_peripherals() {
+async fn the_remote_input_page_opens_the_controls_whose_bar_has_peripherals() {
     use crate::bluetooth::fake::{Fake as FakeBluetooth, paired};
     const WORK: &str = "98:47:44:A5:A9:3B";
     let dir = tempfile::tempdir().unwrap();
@@ -451,9 +451,12 @@ async fn the_remote_input_page_offers_its_controls_and_peripherals() {
     assert!(body.contains("href=\"/input/controls\""), "{body}");
     assert!(body.contains("<script src=\"/ui/live.js\" defer>"));
     assert!(!body.contains("input.js"), "{body}");
-    assert!(body.contains("Connect on laptop"), "{body}");
+    // Only the button, as the controls' bar has the rest.
+    assert!(!body.contains("<h1>"), "{body}");
+    assert!(!body.contains("Q20 Work"), "{body}");
 
-    // The controls have a page to themselves, with nothing else on it.
+    // The controls have a page to themselves, with nothing else on it but
+    // their bar.
     let (code, headers, controls) = get_page(&daemon, "/input/controls").await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_SECURITY_POLICY], POLICY);
@@ -461,19 +464,34 @@ async fn the_remote_input_page_offers_its_controls_and_peripherals() {
     assert!(controls.contains("<script src=\"/ui/input.js\" defer>"));
     assert!(controls.contains("class=\"touchpad\""), "{controls}");
     assert!(controls.contains("interactive-widget=resizes-content"));
-    for cruft in ["live.js", "<nav>", "<main>", "Lost touch", "Peripherals"] {
+    assert!(controls.contains("href=\"/input\""), "{controls}");
+    assert!(controls.contains("popovertarget=\"nodes\""), "{controls}");
+    assert!(
+        controls.contains("data-src=\"/input/peripherals\""),
+        "{controls}"
+    );
+    for cruft in ["live.js", "<nav>", "<main>", "Lost touch", "Q20 Work"] {
         assert!(!controls.contains(cruft), "{cruft}: {controls}");
     }
-    assert!(body.contains("name=\"back\" value=\"/input\""), "{body}");
+
+    // The Peripherals menu, fetched when it opens, connects one here.
+    let (code, headers, menu) = get_page(&daemon, "/input/peripherals").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_SECURITY_POLICY], POLICY);
+    assert!(menu.contains("Q20 Work"), "{menu}");
+    assert!(!menu.contains("<html"), "{menu}");
+    assert!(menu.contains("name=\"node\" value=\"n-laptop\""), "{menu}");
 
     let form = format!(
-        "peripheral={}&action=handoff&node=n-laptop&back=%2Finput",
+        "peripheral={}&action=handoff&node=n-laptop",
         percent_encode(WORK)
     );
-    let (code, location, body) = post_form(&daemon, actions::PERIPHERAL, &form, OURS).await;
+    let (code, _, body) = post_form(&daemon, actions::PERIPHERAL, &form, OURS).await;
     assert_eq!(code, StatusCode::SEE_OTHER, "{body}");
-    assert_eq!(location.as_deref(), Some(input::PAGE));
     assert!(bluetooth.get(WORK).unwrap().connected);
+    let (_, _, menu) = get_page(&daemon, "/input/peripherals").await;
+    assert!(menu.contains("connected"), "{menu}");
+    assert!(!menu.contains("Connect<"), "{menu}");
 }
 
 #[tokio::test]

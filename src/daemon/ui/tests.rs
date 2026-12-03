@@ -452,6 +452,7 @@ async fn the_remote_input_page_opens_the_controls_whose_bar_has_peripherals() {
     assert!(body.contains("<script src=\"/ui/live.js\" defer>"));
     assert!(!body.contains("input.js"), "{body}");
     // Only the button, as the controls' bar has the rest.
+    assert!(!body.contains("<h1>"), "{body}");
     assert!(!body.contains("Q20 Work"), "{body}");
 
     // The controls have a page to themselves, with nothing else on it but
@@ -480,18 +481,13 @@ async fn the_remote_input_page_opens_the_controls_whose_bar_has_peripherals() {
     assert!(menu.contains("Q20 Work"), "{menu}");
     assert!(!menu.contains("<html"), "{menu}");
     assert!(menu.contains("name=\"node\" value=\"n-laptop\""), "{menu}");
-    assert!(
-        menu.contains("name=\"back\" value=\"/input/peripherals\""),
-        "{menu}"
-    );
 
     let form = format!(
-        "peripheral={}&action=handoff&node=n-laptop&back=%2Finput%2Fperipherals",
+        "peripheral={}&action=handoff&node=n-laptop",
         percent_encode(WORK)
     );
-    let (code, location, body) = post_form(&daemon, actions::PERIPHERAL, &form, OURS).await;
+    let (code, _, body) = post_form(&daemon, actions::PERIPHERAL, &form, OURS).await;
     assert_eq!(code, StatusCode::SEE_OTHER, "{body}");
-    assert_eq!(location.as_deref(), Some("/input/peripherals"));
     assert!(bluetooth.get(WORK).unwrap().connected);
     let (_, _, menu) = get_page(&daemon, "/input/peripherals").await;
     assert!(menu.contains("connected"), "{menu}");

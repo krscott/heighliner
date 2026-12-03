@@ -1,9 +1,9 @@
 //! Remote Input's two pages. The controls, a touchpad, buttons and keys
 //! that `ui/input.js` sends to this Node's virtual keyboard and pointer
-//! over a WebSocket, fill the screen and nothing else but a bar, whose
-//! menus switch to another Node's controls and connect Peripherals to this
-//! one. The Input page opens them, or says why there are none, with links
-//! to the other Nodes' Input pages. Each Node serves its own.
+//! over a WebSocket, fill the screen under a bar whose menus switch to
+//! another Node's controls and connect Peripherals to this one. The Input
+//! page opens them or, when there are none, says why and links to the
+//! other Nodes' Input pages. Each Node serves its own.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use super::actions::{self, same_origin};
 use super::{PERIPHERALS, button, node_name, other_nodes, respond};
-use crate::api::{Peripherals, Reach, Status};
+use crate::api::{Peripherals, Status};
 use crate::auth::Recheck;
 use crate::daemon::api::Api;
 use crate::input::{MAX_TEXT, RemoteInput, Session, VirtualInput};
@@ -116,8 +116,7 @@ fn icon(paths: &[&str]) -> Markup {
     }
 }
 
-/// The menu of Nodes, this one and the others whose controls it opens,
-/// each with whether it can be reached.
+/// The menu of Nodes: this one, and the others whose controls it opens.
 fn node_menu(status: &Status, port: u16) -> Markup {
     let others = other_nodes(status, port);
     html! {
@@ -127,14 +126,7 @@ fn node_menu(status: &Status, port: u16) -> Markup {
                 span.badge.good { "this Node" }
             }
             @for (node, url) in &others {
-                li {
-                    a href={ (url) "input/controls" } { (node_name(status, &node.node)) }
-                    @match &node.reach {
-                        Reach::Here | Reach::Live { .. } => {}
-                        Reach::Unreachable { .. } => span.badge.warn { "unreachable" },
-                        Reach::Incompatible { .. } => span.badge.bad { "can't talk" },
-                    }
-                }
+                li { a href={ (url) "input/controls" } { (node_name(status, &node.node)) } }
             }
         }
         @if others.is_empty() { p.note { "No other Node is on the tailnet." } }
@@ -310,7 +302,6 @@ fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
                             ("peripheral", peripheral.address.as_str()),
                             ("action", "handoff"),
                             ("node", me.as_str()),
-                            ("back", PERIPHERAL_MENU),
                         ], "Connect"))
                     }
                 }
@@ -330,24 +321,21 @@ async fn peripheral_menu<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Resp
 async fn page<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let status = api.status().await;
     let me = node_name(&status, &status.node);
-    // With no controls here, the other Nodes' pages may have them.
-    let main = match &api.remote_input {
-        RemoteInput::Ready(_) => html! {
+    let why = match &api.remote_input {
+        RemoteInput::Ready(_) => None,
+        RemoteInput::Off => Some(html! {
+            "Remote Input is off on this Node. Turn it on with "
+            code { "services.heighliner.remoteInput.enable = true" }
+            " in its NixOS configuration."
+        }),
+        RemoteInput::Failed(error) => Some(html! { (error) ". Restart heighliner to try again." }),
+    };
+    let main = match why {
+        None => html! { a.big-button href=(CONTROLS) { "Open the touchpad and keys" } },
+        // With no controls here, the other Nodes' pages may have them.
+        Some(why) => html! {
             h1 { "Remote Input on " (me) }
-            a.big-button href=(CONTROLS) { "Open the touchpad and keys" }
-        },
-        RemoteInput::Off => html! {
-            h1 { "Remote Input on " (me) }
-            p.callout {
-                "Remote Input is off on this Node. Turn it on with "
-                code { "services.heighliner.remoteInput.enable = true" }
-                " in its NixOS configuration."
-            }
-            (other_pages(&status, api.port))
-        },
-        RemoteInput::Failed(error) => html! {
-            h1 { "Remote Input on " (me) }
-            p.callout { (error) ". Restart heighliner to try again." }
+            p.callout { (why) }
             (other_pages(&status, api.port))
         },
     };

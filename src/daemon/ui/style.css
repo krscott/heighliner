@@ -11,6 +11,7 @@
   --warn: #9a5b00;
   --bad: #b3261e;
   --idle: #5d636e;
+  --page-width: 60rem;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -31,6 +32,11 @@
 
 * {
   box-sizing: border-box;
+}
+
+/* Hidden stays hidden, whatever display a rule gives. */
+[hidden] {
+  display: none !important;
 }
 
 body {
@@ -59,7 +65,7 @@ nav {
   flex-wrap: wrap;
   gap: 0.25rem 1rem;
   align-items: baseline;
-  max-width: 60rem;
+  max-width: var(--page-width);
   margin: 0 auto;
   padding: 0.75rem 1rem;
 }
@@ -88,7 +94,7 @@ body.disconnected .lost {
 }
 
 main {
-  max-width: 60rem;
+  max-width: var(--page-width);
   margin: 0 auto;
   padding: 0 1rem 2rem;
 }
@@ -329,7 +335,7 @@ form.stack button {
   flex-direction: column;
   gap: 0.4rem;
   height: 100%;
-  max-width: 60rem;
+  max-width: var(--page-width);
   margin: 0 auto;
   padding: 0.5rem;
 }
@@ -383,10 +389,14 @@ form.stack button {
   height: 1rem;
 }
 
+/* Each as big as a fingertip. */
 .remote-bar .icon-button {
   display: flex;
   align-items: center;
-  padding: 0.3rem;
+  justify-content: center;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  padding: 0;
   color: var(--link);
 }
 
@@ -397,12 +407,12 @@ form.stack button {
 
 /* The bar's menus hang from its ends. */
 .menu {
-  inset: 2.75rem auto auto auto;
+  inset: 3.5rem auto auto auto;
   /* At the ends of .remote, however wide the screen. */
-  --edge: max(0.5rem, calc((100vw - 60rem) / 2 + 0.5rem));
+  --edge: max(0.5rem, calc((100vw - var(--page-width)) / 2 + 0.5rem));
   width: max-content;
   max-width: calc(100vw - 1rem);
-  max-height: calc(100dvh - 3.5rem);
+  max-height: calc(100dvh - 4rem);
   margin: 0;
   padding: 0.5rem 0.75rem;
   color: var(--text);
@@ -476,10 +486,6 @@ form.stack button {
   display: flex;
   flex-direction: column;
   gap: 0.4rem;
-}
-
-.view[hidden] {
-  display: none;
 }
 
 .touchpad {

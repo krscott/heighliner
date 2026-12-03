@@ -508,32 +508,24 @@
     });
   }
 
-  // The Peripherals menu, fetched afresh each time it opens. Connecting one
-  // posts its form in the background, so the controls stay as they are, and
-  // the daemon answers with the menu again.
-  const peripherals = remote.querySelector("#peripherals");
-  // Only the latest request's answer fills the menu.
-  let requests = 0;
-
-  // The daemon's answer to `request`, or why there is none.
-  async function ask(request) {
-    try {
-      const response = await request;
-      const text = await response.text();
-      if (response.ok) {
-        return { text };
+  // While a menu is open, the controls under it take nothing, so the tap
+  // that closes it goes nowhere else.
+  const controls = remote.querySelectorAll(".view, .typing");
+  for (const menu of remote.querySelectorAll(".menu")) {
+    menu.addEventListener("toggle", () => {
+      const open = remote.querySelector(".menu:popover-open") !== null;
+      for (const control of controls) {
+        control.inert = open;
       }
-      // The daemon's page saying why.
-      const page = new DOMParser().parseFromString(text, "text/html");
-      const why = [page.querySelector("h1"), page.querySelector(".callout")]
-        .map((element) => element?.textContent.trim())
-        .filter(Boolean)
-        .join(": ");
-      return { why: why || `The daemon answered ${response.status}.` };
-    } catch {
-      return { why: "Couldn't reach this Node's daemon." };
-    }
+    });
   }
+
+  // The Peripherals menu, fetched afresh each time it opens. Connecting one
+  // posts its form in the background, so the controls stay as they are,
+  // then fetches the menu again.
+  const peripherals = remote.querySelector("#peripherals");
+  // Only the latest fetch fills the menu.
+  let fetches = 0;
 
   function paragraph(className, text) {
     const said = document.createElement("p");
@@ -542,31 +534,44 @@
     return said;
   }
 
-  function say(text) {
-    peripherals.replaceChildren(paragraph("note", text));
+  // What the daemon's page in `text` says went wrong.
+  function trouble(text) {
+    const page = new DOMParser().parseFromString(text, "text/html");
+    const heading = page.querySelector("main h1")?.textContent.trim();
+    const details = [...page.querySelectorAll("main .callout, main li")]
+      .map((element) => element.textContent.trim())
+      .join(" ");
+    return [heading, details].filter(Boolean).join(": ");
   }
 
-  // Fills the menu with the daemon's list, under why an action failed, if
-  // one did. The menu sits over the bar's notices.
+  // Fills the menu with this Node's Peripherals, under what went wrong
+  // connecting one, if anything did. The menu covers the bar's notices.
   async function list(failed) {
-    const request = ++requests;
-    const { text, why } = await ask(fetch(peripherals.dataset.src));
-    if (request !== requests) {
+    const fetched = ++fetches;
+    let shown;
+    try {
+      const response = await fetch(peripherals.dataset.src);
+      const text = await response.text();
+      shown = response.ok ? text : null;
+    } catch {
+      shown = null;
+    }
+    if (fetched !== fetches) {
       return;
     }
-    if (text === undefined) {
-      say(why);
+    if (shown === null) {
+      peripherals.replaceChildren(paragraph("note", "Couldn't list this Node's Peripherals."));
     } else {
-      peripherals.innerHTML = text;
+      peripherals.innerHTML = shown;
     }
-    if (failed !== undefined) {
+    if (failed) {
       peripherals.prepend(paragraph("callout", failed));
     }
   }
 
   peripherals.addEventListener("toggle", (event) => {
     if (event.newState === "open") {
-      say("Asking the Nodes…");
+      peripherals.replaceChildren(paragraph("note", "Asking the Nodes…"));
       list();
     }
   });
@@ -578,19 +583,21 @@
       button.disabled = true;
     }
     form.querySelector("button").textContent = "Connecting…";
-    const request = ++requests;
-    const body = new URLSearchParams(new FormData(form));
     // Its field named action hides the form's own.
     const action = form.getAttribute("action");
-    const { text, why } = await ask(fetch(action, { method: "POST", body }));
-    if (request !== requests) {
-      return;
+    const body = new URLSearchParams(new FormData(form));
+    // Done, the daemon sends the browser back to a page; otherwise its page
+    // says what went wrong.
+    let failed;
+    try {
+      const response = await fetch(action, { method: "POST", body, redirect: "manual" });
+      if (response.type !== "opaqueredirect") {
+        failed = trouble(await response.text()) || `The daemon answered ${response.status}.`;
+      }
+    } catch {
+      failed = "Couldn't reach this Node's daemon.";
     }
-    if (text === undefined) {
-      list(why);
-    } else {
-      peripherals.innerHTML = text;
-    }
+    list(failed);
   });
 
   connect();

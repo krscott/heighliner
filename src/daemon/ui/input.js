@@ -529,6 +529,8 @@
   // What went wrong connecting a Peripheral, shown atop the menu until it
   // closes having shown it.
   let failed = null;
+  // Whether a Connect is under way, which fetches the menu once it is done.
+  let connecting = false;
 
   function paragraph(className, text) {
     const said = document.createElement("p");
@@ -573,7 +575,9 @@
   }
 
   peripherals.addEventListener("toggle", (event) => {
-    if (event.newState === "open") {
+    if (event.newState === "open" && connecting) {
+      peripherals.replaceChildren(paragraph("note", "Connecting…"));
+    } else if (event.newState === "open") {
       peripherals.replaceChildren(paragraph("note", "Asking the Nodes…"));
       list();
     } else if (peripherals.querySelector(".failed")) {
@@ -594,6 +598,8 @@
     // Done, the daemon sends the browser back to a page; otherwise its page
     // says what went wrong.
     failed = null;
+    peripherals.querySelector(".failed")?.remove();
+    connecting = true;
     try {
       const response = await fetch(action, { method: "POST", body, redirect: "manual" });
       if (response.type !== "opaqueredirect") {
@@ -602,6 +608,7 @@
     } catch {
       failed = "Couldn't reach this Node's daemon.";
     }
+    connecting = false;
     list();
   });
 

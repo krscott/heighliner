@@ -377,7 +377,6 @@ async fn peripheral<T: LocalApi + Clone>(
             return done(&api, "do that", Err(refused), PERIPHERALS.to_owned()).await;
         }
     };
-    let back_to = PERIPHERALS.to_owned();
     let what = what(&action);
     match api.act_on_peripheral(&peripheral, action).await {
         Ok(Done { notes }) if !notes.is_empty() => {
@@ -385,10 +384,10 @@ async fn peripheral<T: LocalApi + Clone>(
             let main = html! {
                 h1 { "Done, with problems" }
                 ul { @for note in &notes { li { (note) } } }
-                p { a href=(back_to) { "Back" } }
+                p { a href=(PERIPHERALS) { "Back" } }
             };
             outcome_page(&status, "Done, with problems", StatusCode::OK, main)
         }
-        result => done(&api, what, result.map(drop), back_to).await,
+        result => done(&api, what, result.map(drop), PERIPHERALS.to_owned()).await,
     }
 }

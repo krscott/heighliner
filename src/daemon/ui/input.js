@@ -529,7 +529,7 @@
   // What went wrong connecting a Peripheral, shown atop the menu until it
   // closes having shown it.
   let failed = null;
-  // Whether a Connect is under way, which fetches the menu once it is done.
+  // Whether a Connect is under way.
   let connecting = false;
 
   function paragraph(className, text) {
@@ -574,14 +574,16 @@
     }
   }
 
-  peripherals.addEventListener("toggle", (event) => {
-    if (event.newState === "open" && connecting) {
-      peripherals.replaceChildren(paragraph("note", "Connecting…"));
-    } else if (event.newState === "open") {
+  // Before the menu changes, so a close sees what was on show. A Connect
+  // under way leaves its menu as it is, and fetches it once done.
+  peripherals.addEventListener("beforetoggle", (event) => {
+    if (event.newState === "closed") {
+      if (peripherals.querySelector(".failed")) {
+        failed = null;
+      }
+    } else if (!connecting) {
       peripherals.replaceChildren(paragraph("note", "Asking the Nodes…"));
       list();
-    } else if (peripherals.querySelector(".failed")) {
-      failed = null;
     }
   });
 
@@ -609,7 +611,10 @@
       failed = "Couldn't reach this Node's daemon.";
     }
     connecting = false;
-    list();
+    // A closed menu is fetched when it next opens.
+    if (peripherals.matches(":popover-open")) {
+      list();
+    }
   });
 
   connect();

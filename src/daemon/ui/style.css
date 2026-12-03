@@ -342,17 +342,112 @@ form.stack button {
 }
 
 .remote-bar h1 {
-  flex: 1;
   min-width: 0;
   margin: 0;
   font-size: 1rem;
+}
+
+.remote-bar button {
+  padding: 0.15rem 0.6rem;
+}
+
+/* The Node's name, which opens the menu of Nodes. */
+.remote-bar .host {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-width: 100%;
+  color: var(--text);
+  border-color: transparent;
+}
+
+.remote-bar .host span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.remote-bar button {
-  padding: 0.15rem 0.6rem;
+.remote-bar .peripherals {
+  margin-left: auto;
+}
+
+.icon {
+  display: block;
+  width: 1.25rem;
+  height: 1.25rem;
+  flex: none;
+}
+
+.remote-bar .host .icon {
+  width: 1rem;
+  height: 1rem;
+}
+
+.remote-bar .icon-button {
+  display: flex;
+  align-items: center;
+  padding: 0.3rem;
+  color: var(--link);
+}
+
+.fullscreen[aria-pressed="true"] .enter,
+.fullscreen[aria-pressed="false"] .exit {
+  display: none;
+}
+
+/* The bar's menus hang from its ends. */
+.menu {
+  inset: 2.75rem auto auto auto;
+  /* At the ends of .remote, however wide the screen. */
+  --edge: max(0.5rem, calc((100vw - 60rem) / 2 + 0.5rem));
+  width: max-content;
+  max-width: calc(100vw - 1rem);
+  max-height: calc(100dvh - 3.5rem);
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  box-shadow: 0 0.25rem 1rem rgb(0 0 0 / 0.25);
+}
+
+#nodes {
+  left: var(--edge);
+}
+
+#peripherals {
+  right: var(--edge);
+}
+
+.menu ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.menu li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+  padding: 0.35rem 0;
+}
+
+.menu li + li {
+  border-top: 1px solid var(--line);
+}
+
+.menu li > :first-child {
+  margin-right: auto;
+}
+
+.menu [aria-current] {
+  font-weight: 600;
+}
+
+.menu p {
+  margin: 0.35rem 0;
 }
 
 /* Notices float under the bar, so one appearing moves nothing. */

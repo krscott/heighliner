@@ -107,8 +107,8 @@ services.heighliner.remoteInput.enable = true;
 ```
 
 Then open Input on that Node's UI and open the touchpad and keys, which fill
-the screen and nothing else. The Input page also has each Peripheral's
-Handoff buttons and links to the other Nodes' Remote Input. The daemon types
+the screen. Their bar's menus switch to another Node's touchpad and connect a
+Peripheral paired with this Node to it. The daemon types
 text through a US keyboard layout, so set the desktop's layout to US, and it
 types only printable ASCII. It releases every button a page held when the
 page's connection drops. The option gives only heighliner's service

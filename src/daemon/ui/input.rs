@@ -1,7 +1,8 @@
 //! Remote Input's two pages. The controls, a touchpad, buttons and keys
 //! that `ui/input.js` sends to this Node's virtual keyboard and pointer
-//! over a WebSocket, fill the screen and nothing else. The Input page opens
-//! them or says why there are none, with the Fleet's Peripherals and links
+//! over a WebSocket, fill the screen and nothing else but a bar, whose
+//! menus switch to another Node's controls and connect Peripherals to this
+//! one. The Input page opens them, or says why there are none, with links
 //! to the other Nodes' Input pages. Each Node serves its own.
 
 use std::sync::Arc;
@@ -19,10 +20,11 @@ use tokio::time::Instant;
 
 use super::actions::{self, same_origin};
 use super::{PERIPHERALS, button, node_name, other_nodes, respond};
-use crate::api::{Peripherals, Status};
+use crate::api::{Peripherals, Reach, Status};
 use crate::auth::Recheck;
 use crate::daemon::api::Api;
 use crate::input::{MAX_TEXT, RemoteInput, Session, VirtualInput};
+use crate::model::NodeId;
 use crate::tailscale::LocalApi;
 
 /// The Input page.
@@ -30,6 +32,10 @@ pub(super) const PAGE: &str = "/input";
 
 /// The page of controls.
 const CONTROLS: &str = "/input/controls";
+
+/// The Peripherals menu's contents, fetched each time it opens, since
+/// asking the other Nodes for theirs can take seconds.
+const PERIPHERAL_MENU: &str = "/input/peripherals";
 
 /// The page's WebSocket.
 const SOCKET: &str = "/ui/input";
@@ -53,6 +59,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
     Router::new()
         .route(PAGE, get(page::<T>))
         .route(CONTROLS, get(controls::<T>))
+        .route(PERIPHERAL_MENU, get(peripheral_menu::<T>))
         .route("/ui/input.js", get(script))
         .route(
             SOCKET,
@@ -82,9 +89,62 @@ fn modifier(key: &str, label: &str) -> Markup {
     }
 }
 
+/// Icons, as the lines they draw on a 24-pixel square.
+const BACK: &[&str] = &["M15 18l-6-6 6-6"];
+const MENU: &[&str] = &["M6 9l6 6 6-6"];
+const BLUETOOTH: &[&str] = &["M7 7l10 10-5 5V2l5 5L7 17"];
+const ENTER_FULLSCREEN: &[&str] = &[
+    "M8 3H5a2 2 0 0 0-2 2v3",
+    "M21 8V5a2 2 0 0 0-2-2h-3",
+    "M3 16v3a2 2 0 0 0 2 2h3",
+    "M16 21h3a2 2 0 0 0 2-2v-3",
+];
+const EXIT_FULLSCREEN: &[&str] = &[
+    "M8 3v3a2 2 0 0 1-2 2H3",
+    "M21 8h-3a2 2 0 0 1-2-2V3",
+    "M3 16h3a2 2 0 0 1 2 2v3",
+    "M16 21v-3a2 2 0 0 1 2-2h3",
+];
+
+/// An icon of `paths`, for a control its title names.
+fn icon(paths: &[&str]) -> Markup {
+    html! {
+        svg.icon viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
+            stroke-width="2" stroke-linecap="round" stroke-linejoin="round" {
+            @for d in paths { path d=(d) {} }
+        }
+    }
+}
+
+/// The menu of Nodes, this one and the others whose controls it opens,
+/// each with whether it can be reached.
+fn node_menu(status: &Status, port: u16) -> Markup {
+    let others = other_nodes(status, port);
+    html! {
+        ul {
+            li {
+                span aria-current="page" { (node_name(status, &status.node)) }
+                span.badge.good { "this Node" }
+            }
+            @for (node, url) in &others {
+                li {
+                    a href={ (url) "input/controls" } { (node_name(status, &node.node)) }
+                    @match &node.reach {
+                        Reach::Here | Reach::Live { .. } => {}
+                        Reach::Unreachable { .. } => span.badge.warn { "unreachable" },
+                        Reach::Incompatible { .. } => span.badge.bad { "can't talk" },
+                    }
+                }
+            }
+        }
+        @if others.is_empty() { p.note { "No other Node is on the tailnet." } }
+    }
+}
+
 /// The page of controls: the touchpad, buttons and keys, sized to fill the
 /// screen, or what of it the phone's keyboard leaves, without scrolling.
-fn controls_page(me: &str) -> Markup {
+fn controls_page(status: &Status, port: u16) -> Markup {
+    let me = node_name(status, &status.node);
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -101,11 +161,26 @@ fn controls_page(me: &str) -> Markup {
             body.remote-page {
                 section.remote data-socket=(SOCKET) data-max-text=(MAX_TEXT) {
                     div.remote-bar {
-                        h1 { (me) }
+                        a.icon-button href=(PAGE) title="Back to Remote Input" { (icon(BACK)) }
+                        h1 {
+                            button.host type="button" popovertarget="nodes" title="Switch Node" {
+                                span { (me) }
+                                (icon(MENU))
+                            }
+                        }
                         span.badge.unknown.remote-state { "connecting" }
-                        button.fullscreen type="button" hidden { "Fullscreen" }
+                        button.icon-button.peripherals type="button" popovertarget="peripherals"
+                            title="Peripherals" { (icon(BLUETOOTH)) }
+                        // Shown where the browser can make the page fullscreen.
+                        button.icon-button.fullscreen type="button" hidden title="Fullscreen"
+                            aria-pressed="false" {
+                            span.enter { (icon(ENTER_FULLSCREEN)) }
+                            span.exit { (icon(EXIT_FULLSCREEN)) }
+                        }
                         p.note.remote-note role="status" {}
                     }
+                    div #nodes .menu popover { (node_menu(status, port)) }
+                    div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {}
                     noscript { p.callout { "Remote Input needs JavaScript." } }
                     // Two views take turns: the touchpad with the keys used
                     // most alongside it, and every key with room to spare.
@@ -173,10 +248,7 @@ async fn controls<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     match &api.remote_input {
         RemoteInput::Ready(_) => {
             let status = api.status().await;
-            respond(
-                StatusCode::OK,
-                controls_page(&node_name(&status, &status.node)),
-            )
+            respond(StatusCode::OK, controls_page(&status, api.port))
         }
         // The Input page says why.
         RemoteInput::Off | RemoteInput::Failed(_) => Redirect::to(PAGE).into_response(),
@@ -198,33 +270,48 @@ fn other_pages(status: &Status, port: u16) -> Markup {
     }
 }
 
-/// Each Peripheral, with a button to connect it on each Node it is paired
-/// with but not connected to.
-fn peripherals(view: &Peripherals) -> Markup {
+/// The Peripherals paired with this Node, `me`, each with a button to
+/// connect it here unless it is, which disconnects it from the others.
+fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
+    let here: Vec<_> = view
+        .peripherals
+        .iter()
+        .filter_map(|peripheral| {
+            let on = peripheral.paired.iter().find(|on| on.node == *me)?;
+            Some((peripheral, on))
+        })
+        .collect();
+    let problem = view
+        .nodes
+        .iter()
+        .find(|node| node.node == *me)
+        .and_then(|node| node.bluetooth.problem());
     html! {
-        h2 { "Peripherals" }
-        @if view.peripherals.is_empty() {
-            p.note { "No Node that could be asked has a Peripheral paired." }
+        @if let Some(problem) = problem {
+            p.note { "This Node " (problem) "." }
+        } @else if here.is_empty() {
+            p.note { "No Peripheral is paired with this Node." }
         }
-        ul.cards {
-            @for peripheral in &view.peripherals {
-                @let address = peripheral.address.as_str();
-                li.card {
-                    p.title { (peripheral.alias) }
-                    div.actions {
-                        @for on in &peripheral.paired {
-                            @let name = view.node_name(&on.node);
-                            @if on.connected {
-                                span.badge.good { "connected on " (name) }
-                            } @else {
-                                (button(actions::PERIPHERAL, &[
-                                    ("peripheral", address),
-                                    ("action", "handoff"),
-                                    ("node", on.node.as_str()),
-                                    ("back", PAGE),
-                                ], &format!("Connect on {name}")))
-                            }
+        ul {
+            @for (peripheral, on) in &here {
+                li {
+                    span { (on.alias) }
+                    @if on.connected {
+                        span.badge.good { "connected" }
+                    } @else {
+                        @let elsewhere: Vec<&str> = peripheral.paired.iter()
+                            .filter(|other| other.connected)
+                            .map(|other| view.node_name(&other.node))
+                            .collect();
+                        @if !elsewhere.is_empty() {
+                            span.note { "on " (elsewhere.join(", ")) }
                         }
+                        (button(actions::PERIPHERAL, &[
+                            ("peripheral", peripheral.address.as_str()),
+                            ("action", "handoff"),
+                            ("node", me.as_str()),
+                            ("back", PERIPHERAL_MENU),
+                        ], "Connect"))
                     }
                 }
             }
@@ -233,34 +320,36 @@ fn peripherals(view: &Peripherals) -> Markup {
     }
 }
 
+async fn peripheral_menu<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
+    let status = api.status().await;
+    let me = status.node.clone();
+    let view = api.peripherals(status).await;
+    respond(StatusCode::OK, peripheral_menu_contents(&view, &me))
+}
+
 async fn page<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let status = api.status().await;
     let me = node_name(&status, &status.node);
-    let (here, view) = match &api.remote_input {
-        RemoteInput::Ready(_) => (
-            html! { a.big-button href=(CONTROLS) { "Open the touchpad and keys" } },
-            Some(api.peripherals(status.clone()).await),
-        ),
-        RemoteInput::Off => (
-            html! {
-                p.callout {
-                    "Remote Input is off on this Node. Turn it on with "
-                    code { "services.heighliner.remoteInput.enable = true" }
-                    " in its NixOS configuration."
-                }
-            },
-            None,
-        ),
-        RemoteInput::Failed(error) => (
-            html! { p.callout { (error) ". Restart heighliner to try again." } },
-            None,
-        ),
-    };
-    let main = html! {
-        h1 { "Remote Input on " (me) }
-        (here)
-        (other_pages(&status, api.port))
-        @if let Some(view) = &view { (peripherals(view)) }
+    // With no controls here, the other Nodes' pages may have them.
+    let main = match &api.remote_input {
+        RemoteInput::Ready(_) => html! {
+            h1 { "Remote Input on " (me) }
+            a.big-button href=(CONTROLS) { "Open the touchpad and keys" }
+        },
+        RemoteInput::Off => html! {
+            h1 { "Remote Input on " (me) }
+            p.callout {
+                "Remote Input is off on this Node. Turn it on with "
+                code { "services.heighliner.remoteInput.enable = true" }
+                " in its NixOS configuration."
+            }
+            (other_pages(&status, api.port))
+        },
+        RemoteInput::Failed(error) => html! {
+            h1 { "Remote Input on " (me) }
+            p.callout { (error) ". Restart heighliner to try again." }
+            (other_pages(&status, api.port))
+        },
     };
     super::page(&status, "Remote Input", StatusCode::OK, main)
 }

@@ -503,7 +503,95 @@
         document.documentElement.requestFullscreen();
       }
     });
+    document.addEventListener("fullscreenchange", () => {
+      fullscreen.setAttribute("aria-pressed", String(document.fullscreenElement !== null));
+    });
   }
+
+  // The Peripherals menu, fetched afresh each time it opens. Connecting one
+  // posts its form in the background, so the controls stay as they are, and
+  // the daemon answers with the menu again.
+  const peripherals = remote.querySelector("#peripherals");
+  // Only the latest request's answer fills the menu.
+  let requests = 0;
+
+  // The daemon's answer to `request`, or why there is none.
+  async function ask(request) {
+    try {
+      const response = await request;
+      const text = await response.text();
+      if (response.ok) {
+        return { text };
+      }
+      // The daemon's page saying why.
+      const page = new DOMParser().parseFromString(text, "text/html");
+      const why = [page.querySelector("h1"), page.querySelector(".callout")]
+        .map((element) => element?.textContent.trim())
+        .filter(Boolean)
+        .join(": ");
+      return { why: why || `The daemon answered ${response.status}.` };
+    } catch {
+      return { why: "Couldn't reach this Node's daemon." };
+    }
+  }
+
+  function paragraph(className, text) {
+    const said = document.createElement("p");
+    said.className = className;
+    said.textContent = text;
+    return said;
+  }
+
+  function say(text) {
+    peripherals.replaceChildren(paragraph("note", text));
+  }
+
+  // Fills the menu with the daemon's list, under why an action failed, if
+  // one did. The menu sits over the bar's notices.
+  async function list(failed) {
+    const request = ++requests;
+    const { text, why } = await ask(fetch(peripherals.dataset.src));
+    if (request !== requests) {
+      return;
+    }
+    if (text === undefined) {
+      say(why);
+    } else {
+      peripherals.innerHTML = text;
+    }
+    if (failed !== undefined) {
+      peripherals.prepend(paragraph("callout", failed));
+    }
+  }
+
+  peripherals.addEventListener("toggle", (event) => {
+    if (event.newState === "open") {
+      say("Asking the Nodes…");
+      list();
+    }
+  });
+
+  peripherals.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.target;
+    for (const button of peripherals.querySelectorAll("button")) {
+      button.disabled = true;
+    }
+    form.querySelector("button").textContent = "Connecting…";
+    const request = ++requests;
+    const body = new URLSearchParams(new FormData(form));
+    // Its field named action hides the form's own.
+    const action = form.getAttribute("action");
+    const { text, why } = await ask(fetch(action, { method: "POST", body }));
+    if (request !== requests) {
+      return;
+    }
+    if (text === undefined) {
+      list(why);
+    } else {
+      peripherals.innerHTML = text;
+    }
+  });
 
   connect();
 })();

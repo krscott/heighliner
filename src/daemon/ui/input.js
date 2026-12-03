@@ -522,7 +522,7 @@
 
   // The Peripherals menu, fetched afresh each time it opens. Connecting one
   // posts its form in the background, so the controls stay as they are,
-  // then fetches the menu again.
+  // then fetches the menu again, or on its next open if it's closed by then.
   const peripherals = remote.querySelector("#peripherals");
   // Only the latest fetch fills the menu.
   let fetches = 0;
@@ -575,7 +575,7 @@
   }
 
   // Before the menu changes, so a close sees what was on show. A Connect
-  // under way leaves its menu as it is, and fetches it once done.
+  // under way leaves its menu as it is, and fetches it once done if open.
   peripherals.addEventListener("beforetoggle", (event) => {
     if (event.newState === "closed") {
       if (peripherals.querySelector(".failed")) {

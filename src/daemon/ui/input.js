@@ -526,6 +526,9 @@
   const peripherals = remote.querySelector("#peripherals");
   // Only the latest fetch fills the menu.
   let fetches = 0;
+  // What went wrong connecting a Peripheral, shown atop the menu until it
+  // closes having shown it.
+  let failed = null;
 
   function paragraph(className, text) {
     const said = document.createElement("p");
@@ -534,19 +537,19 @@
     return said;
   }
 
-  // What the daemon's page in `text` says went wrong.
+  // What the daemon's page, or plain text, in `text` says went wrong.
   function trouble(text) {
     const page = new DOMParser().parseFromString(text, "text/html");
     const heading = page.querySelector("main h1")?.textContent.trim();
     const details = [...page.querySelectorAll("main .callout, main li")]
       .map((element) => element.textContent.trim())
       .join(" ");
-    return [heading, details].filter(Boolean).join(": ");
+    return [heading, details].filter(Boolean).join(": ") || page.body.textContent.trim();
   }
 
   // Fills the menu with this Node's Peripherals, under what went wrong
   // connecting one, if anything did. The menu covers the bar's notices.
-  async function list(failed) {
+  async function list() {
     const fetched = ++fetches;
     let shown;
     try {
@@ -564,8 +567,8 @@
     } else {
       peripherals.innerHTML = shown;
     }
-    if (failed) {
-      peripherals.prepend(paragraph("callout", failed));
+    if (failed !== null) {
+      peripherals.prepend(paragraph("callout failed", failed));
     }
   }
 
@@ -573,6 +576,8 @@
     if (event.newState === "open") {
       peripherals.replaceChildren(paragraph("note", "Asking the Nodes…"));
       list();
+    } else if (peripherals.querySelector(".failed")) {
+      failed = null;
     }
   });
 
@@ -588,7 +593,7 @@
     const body = new URLSearchParams(new FormData(form));
     // Done, the daemon sends the browser back to a page; otherwise its page
     // says what went wrong.
-    let failed;
+    failed = null;
     try {
       const response = await fetch(action, { method: "POST", body, redirect: "manual" });
       if (response.type !== "opaqueredirect") {
@@ -597,7 +602,7 @@
     } catch {
       failed = "Couldn't reach this Node's daemon.";
     }
-    list(failed);
+    list();
   });
 
   connect();

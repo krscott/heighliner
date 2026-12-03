@@ -405,7 +405,8 @@ form.stack button {
   display: none;
 }
 
-/* The bar's menus hang from its ends. */
+/* The bar's menus hang from its ends, just under it: .remote's padding
+   and the bar's 2.75rem buttons take 3.25rem. */
 .menu {
   inset: 3.5rem auto auto auto;
   /* At the ends of .remote, however wide the screen. */

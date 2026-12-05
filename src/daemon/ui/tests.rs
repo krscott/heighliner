@@ -82,7 +82,9 @@ async fn the_fleet_page_shows_backups() {
     assert!(body.contains("on laptop"), "{body}");
     assert!(body.contains("daily; keeps 30 daily, 12 monthly"), "{body}");
     assert!(body.contains("nas:/srv/backups"), "{body}");
-    assert!(body.contains("not tried yet"), "{body}");
+    // This Node runs no Backups, so can't say how they went.
+    assert!(body.contains(">unknown<"), "{body}");
+    assert!(body.contains("doesn't say how its Backups go"), "{body}");
 }
 
 #[tokio::test]

@@ -1286,7 +1286,8 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
         tasks.spawn(async move { runner.run(&api, &db).await });
         let (receiver, api, db) = (backups.clone(), daemon.api.clone(), daemon.db.clone());
         tasks.spawn(async move { receiver.receive(&api, &db).await });
-        tasks.spawn(async move { backups.retain().await });
+        let (api, db) = (daemon.api.clone(), daemon.db.clone());
+        tasks.spawn(async move { backups.retain(&api, &db).await });
     }
     let mut last_sweep: Option<Instant> = None;
     let edited = daemon.edited.clone();
@@ -1347,7 +1348,11 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 }
                 Err(error @ Error::IdentityChanged) => return Err(error),
                 Err(error) => tracing::warn!(%error, "pulling records failed"),
-                Ok(_) => {}
+                Ok(_) => {
+                    if let Some(backups) = &daemon.backups {
+                        backups.pulled();
+                    }
+                }
                 }
                 if last_sweep.is_none_or(|at| at.elapsed() >= conflicts::SWEEP_EVERY) {
                     queue.sweep();

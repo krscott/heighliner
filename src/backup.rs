@@ -74,6 +74,9 @@ pub struct Backups {
     retention: retention::Retention,
     /// Why this Node can't tell when some of its Backups are due.
     unscheduled: Mutex<BTreeMap<BackupName, String>>,
+    /// Whether a round has pulled the other Nodes' records, so that the
+    /// `keep` this Node knows is current.
+    pulled: tokio::sync::watch::Sender<bool>,
 }
 
 impl Backups {
@@ -87,7 +90,13 @@ impl Backups {
             receiver: Arc::new(receiver::Receiver::new(state_dir.to_owned())),
             retention: retention::Retention::open(state_dir, password_file)?,
             unscheduled: Mutex::default(),
+            pulled: tokio::sync::watch::Sender::new(false),
         })
+    }
+
+    /// Says that a round has pulled the other Nodes' records.
+    pub fn pulled(&self) {
+        self.pulled.send_replace(true);
     }
 
     /// How this Node's part in Backups goes.
@@ -137,7 +146,10 @@ impl Backups {
                 false => config.backups.get(&me).cloned().unwrap_or_default(),
             };
             for (name, backup, run) in running.values() {
-                if backups.get(name) != Some(backup) {
+                if !backups
+                    .get(name)
+                    .is_some_and(|declared| declared.snapshots_alike(backup))
+                {
                     tracing::info!(backup = %name, "stopping a backup's run, since the backup changed");
                     run.abort();
                 }
@@ -210,27 +222,37 @@ impl Backups {
                     continue;
                 }
             };
-            let (served, kept) = {
+            let served = {
                 let db = db.lock().unwrap();
-                let config = db.config();
-                (
-                    receiver::served(&config, db.node(), &me.name),
-                    receiver::kept(&config, db.node(), &me.name),
-                )
+                receiver::served(&db.config(), db.node(), &me.name)
             };
             self.receiver.serve(served);
-            self.retention.learn(kept);
         }
     }
 
     /// Applies Backups' retention in the repositories this Node keeps, as
-    /// it comes due, until dropped.
-    pub async fn retain(&self) {
+    /// it comes due, until dropped. It starts once a round has pulled the
+    /// other Nodes' records, so that a `keep` changed while this Node was
+    /// away isn't applied as it was.
+    pub async fn retain<T: LocalApi>(&self, api: &T, db: &Mutex<ConfigDb>) {
+        let _ = self.pulled.subscribe().wait_for(|pulled| *pulled).await;
         let mut checks = tokio::time::interval(RETENTION_CHECK_EVERY);
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             checks.tick().await;
-            self.retention.apply_due(Timestamp::now()).await;
+            // Destinations name Nodes by machine name, which can change.
+            let me = match api.this_device().await {
+                Ok(me) => me,
+                Err(error) => {
+                    tracing::debug!(%error, "can't ask Tailscale this Node's name");
+                    continue;
+                }
+            };
+            let declared = || {
+                let db = db.lock().unwrap();
+                Some(receiver::kept(&db.config(), db.node(), &me.name))
+            };
+            self.retention.apply_due(Timestamp::now(), declared).await;
         }
     }
 }
@@ -382,7 +404,7 @@ pub enum Count {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum CountForm {
-    Number(u32),
+    Number(i64),
     Word(String),
 }
 
@@ -390,14 +412,15 @@ impl TryFrom<CountForm> for Count {
     type Error = String;
 
     fn try_from(form: CountForm) -> Result<Self, Self::Error> {
+        let fix = "give a number of snapshots, or \"forever\" to keep all; leave a level out to keep none of it";
         match form {
-            CountForm::Number(n) => std::num::NonZeroU32::new(n)
+            CountForm::Number(n) => u32::try_from(n)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
                 .map(Self::Last)
-                .ok_or_else(|| "keeping 0 is leaving the level out".to_owned()),
+                .ok_or_else(|| format!("{n} isn't a count: {fix}")),
             CountForm::Word(word) if word == "forever" => Ok(Self::Forever),
-            CountForm::Word(word) => Err(format!(
-                "{word:?} isn't a count: give a number, or \"forever\""
-            )),
+            CountForm::Word(word) => Err(format!("{word:?} isn't a count: {fix}")),
         }
     }
 }
@@ -405,7 +428,7 @@ impl TryFrom<CountForm> for Count {
 impl From<Count> for CountForm {
     fn from(count: Count) -> Self {
         match count {
-            Count::Last(n) => Self::Number(n.get()),
+            Count::Last(n) => Self::Number(n.get().into()),
             Count::Forever => Self::Word("forever".to_owned()),
         }
     }
@@ -415,6 +438,8 @@ impl From<Count> for CountForm {
 /// `forget --keep-*` options: for each level, the latest snapshot of each
 /// of that many hours, days and so on that have one. A snapshot any level
 /// keeps is kept.
+// A level this version doesn't know is refused, not ignored: a receiver
+// ignoring it would delete what it keeps.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Keep {
@@ -536,6 +561,16 @@ impl Backup {
             keep: Keep::default(),
             unknown_fields: UnknownFields::new(),
         }
+    }
+
+    /// Whether it takes the same snapshots as `other`, whatever each
+    /// keeps, which only receivers use.
+    pub fn snapshots_alike(&self, other: &Backup) -> bool {
+        let keep = |backup: &Backup| Backup {
+            keep: Keep::default(),
+            ..backup.clone()
+        };
+        keep(self) == keep(other)
     }
 
     /// Why the Backup can't be run as it stands, if it can't.

@@ -1351,10 +1351,16 @@ fn backups_show_how_they_went_and_their_problems() {
     use crate::backup::{Backup, BackupName, BackupStates};
 
     let node = |id: &str| NodeId::new(id).unwrap();
-    let (alpha, nas, gone) = (node("n-alpha"), node("n-nas"), node("n-gone"));
+    let (alpha, nas, gone, old) = (
+        node("n-alpha"),
+        node("n-nas"),
+        node("n-gone"),
+        node("n-old"),
+    );
     let names = BTreeMap::from([
         (alpha.clone(), "alpha".to_owned()),
         (nas.clone(), "nas".to_owned()),
+        (old.clone(), "old".to_owned()),
     ]);
     let name = |name: &str| BackupName::new(name).unwrap();
     let backup = |destinations: &[&str]| {
@@ -1366,9 +1372,16 @@ fn backups_show_how_they_went_and_their_problems() {
         alpha.clone(),
         BTreeMap::from([
             (name("docs"), backup(&["nas:/b", "alpha:/local"])),
+            (name("first"), backup(&["nas:/b"])),
             (name("local"), backup(&["alpha:/local"])),
             (name("new"), backup(&["nas:/b"])),
+            (name("slow"), backup(&["nas:/b"])),
+            (name("stale"), backup(&["nas:/b"])),
         ]),
+    );
+    config.backups.insert(
+        old.clone(),
+        BTreeMap::from([(name("docs"), backup(&["nas:/b"]))]),
     );
     config.backups.insert(
         gone.clone(),
@@ -1376,18 +1389,36 @@ fn backups_show_how_they_went_and_their_problems() {
     );
     config.departed.insert(gone.clone());
 
-    let at = Timestamp::from_millis(1_000_000);
+    let hour = std::time::Duration::from_secs(60 * 60);
+    let at = Timestamp::from_millis(1_000_000_000);
+    let now = at.saturating_add(48 * hour);
     let ok = DestinationRun {
         at,
         error: None,
         missing: None,
         failures: 0,
         snapshot_at: Some(at),
+        next_due: Some(at.saturating_add(hour)),
     };
     let failed = DestinationRun {
         error: Some("the receiver refused".into()),
         failures: 2,
         ..ok.clone()
+    };
+    // Its next snapshot was due 23 hours ago, but it is tried again.
+    let slow = DestinationRun {
+        at: now,
+        failures: 1,
+        next_due: Some(at.saturating_add(25 * hour)),
+        ..failed.clone()
+    };
+    // Its first try failed, as often before the receiver has heard of it.
+    let first = DestinationRun {
+        at: now,
+        failures: 1,
+        snapshot_at: None,
+        next_due: None,
+        ..failed.clone()
     };
     let mine = BackupStates {
         runs: BTreeMap::from([
@@ -1399,8 +1430,20 @@ fn backups_show_how_they_went_and_their_problems() {
                 ]),
             ),
             (
+                name("first"),
+                BTreeMap::from([("nas:/b".parse().unwrap(), first)]),
+            ),
+            (
                 name("local"),
                 BTreeMap::from([("alpha:/local".parse().unwrap(), ok.clone())]),
+            ),
+            (
+                name("slow"),
+                BTreeMap::from([("nas:/b".parse().unwrap(), slow)]),
+            ),
+            (
+                name("stale"),
+                BTreeMap::from([("nas:/b".parse().unwrap(), ok.clone())]),
             ),
         ]),
         unscheduled: BTreeMap::from([(name("new"), "schedule \"x\" isn't one".into())]),
@@ -1414,7 +1457,7 @@ fn backups_show_how_they_went_and_their_problems() {
                 AbsPath::new("/b/n-alpha").unwrap(),
                 RetentionRun {
                     at,
-                    error: Some("locked".into()),
+                    error: Some("permission denied".into()),
                     failures: 1,
                 },
             )]),
@@ -1422,8 +1465,13 @@ fn backups_show_how_they_went_and_their_problems() {
         }),
     };
     remote.states.insert(nas.clone(), (at, nas_states));
+    // A Node of a version that doesn't say how its Backups go.
+    remote
+        .states
+        .insert(old.clone(), (at, protocol::NodeStates::default()));
 
-    let (backups, problems) = api::backup_status(&config, &alpha, Some(&mine), &remote, &names);
+    let (backups, problems) =
+        api::backup_status(&config, &alpha, Some(&mine), &remote, &names, now);
     assert_eq!(
         problems,
         [
@@ -1431,8 +1479,8 @@ fn backups_show_how_they_went_and_their_problems() {
             "backup docs on alpha has no recent snapshot on another Node",
             "backup local on alpha keeps its snapshots only on alpha, so they'd be lost with it; add a destination on another Node",
             "backup new on alpha can't run: schedule \"x\" isn't one",
-            "backup new on alpha has no recent snapshot on another Node",
-            "nas couldn't apply retention in /b/n-alpha: locked",
+            "backup stale on alpha has no recent snapshot on another Node",
+            "nas couldn't apply retention in /b/n-alpha: permission denied",
         ]
     );
     // Every Backup is shown, a departed Node's too, with no problem.
@@ -1445,12 +1493,17 @@ fn backups_show_how_they_went_and_their_problems() {
         [
             ("n-gone", "docs"),
             ("n-alpha", "docs"),
+            ("n-alpha", "first"),
             ("n-alpha", "local"),
-            ("n-alpha", "new")
+            ("n-alpha", "new"),
+            ("n-alpha", "slow"),
+            ("n-alpha", "stale"),
+            ("n-old", "docs"),
         ]
     );
     let docs = &backups[1];
     assert_eq!(docs.read_at, None);
+    assert!(docs.reported);
     assert_eq!(docs.destinations[0].run, Some(failed));
     assert!(docs.destinations[0].off_node);
     assert!(!docs.destinations[1].off_node);
@@ -1461,17 +1514,20 @@ fn backups_show_how_they_went_and_their_problems() {
             .unwrap()
             .error
             .as_deref(),
-        Some("locked")
+        Some("permission denied")
     );
     assert!(backups[0].departed);
+    let unsaid = &backups[7];
+    assert_eq!((unsaid.read_at, unsaid.reported), (Some(at), false));
 
     // Another Node's Backups are shown as last read, and a Node never read
     // makes no problem.
-    let (backups, problems) = api::backup_status(&config, &nas, None, &remote, &names);
+    let (backups, problems) = api::backup_status(&config, &nas, None, &remote, &names, now);
     assert_eq!(
         problems,
-        ["nas couldn't apply retention in /b/n-alpha: locked"]
+        ["nas couldn't apply retention in /b/n-alpha: permission denied"]
     );
     assert_eq!(backups[1].read_at, None);
+    assert!(!backups[1].reported);
     assert_eq!(backups[1].destinations[0].run, None);
 }

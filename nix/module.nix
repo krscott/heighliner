@@ -198,7 +198,8 @@ in
           A file holding the restic repositories' password, readable by
           the user. Give every Node the same one; restoring a snapshot
           needs it too. Without it, this Node takes no snapshots of its
-          Backups, though it still receives other Nodes'.
+          Backups, and though it still receives other Nodes', it can't
+          delete the snapshots their `keep` no longer keeps.
         '';
       };
     };

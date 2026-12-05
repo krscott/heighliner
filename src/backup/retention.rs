@@ -3,9 +3,9 @@
 //!
 //! Only a receiver forgets snapshots and prunes, since its REST servers are
 //! append-only (ADR-0008). For each repository it has served a Backup in,
-//! it keeps the last retention it saw for that Backup, and applies it each
-//! day with `restic forget --prune`, finding the Backup's snapshots by
-//! their tag, also once no Backup sends there any more.
+//! it keeps the last `keep` it saw for that Backup, and applies it each day
+//! with `restic forget`, finding the Backup's snapshots by their tag, also
+//! once no Backup sends there any more; then it prunes the repository once.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -28,9 +28,19 @@ const APPLY_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long after retention failed in a repository it is tried again.
 const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 
+/// How long after a repository was found locked, as while a snapshot is
+/// being taken, retention is tried again there.
+const BUSY_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// How long a repository may stay locked before that is reported.
+const BUSY_FOR_LONG: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// How long applying retention in a repository may take before restic is
 /// stopped, so that a hung disk holds up the others only this long.
 const APPLY_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// The exit code with which restic says it couldn't lock the repository.
+const LOCKED: i32 = 11;
 
 /// How retention was last applied in a repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,11 +66,15 @@ impl RetentionRun {
 /// A repository this Node has served Backups in.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Repository {
-    /// Each Backup's retention, as last seen.
+    /// Each Backup's `keep`, as last seen.
     keep: BTreeMap<BackupName, Keep>,
     /// How applying it last went, unless it has changed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<RetentionRun>,
+    /// Whether snapshots were forgotten since it was last pruned, so a
+    /// prune cut short is made up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unpruned: bool,
 }
 
 /// What [`Retention`] keeps in its state file.
@@ -68,6 +82,13 @@ struct Repository {
 struct State {
     repositories: BTreeMap<AbsPath, Repository>,
 }
+
+/// Each repository found locked, since when, and when to try it again.
+type Busy = BTreeMap<AbsPath, (Timestamp, Timestamp)>;
+
+/// The `keep` each Backup sending to each repository on this Node
+/// declares, by the repository's path.
+pub type Declared = BTreeMap<AbsPath, BTreeMap<BackupName, Keep>>;
 
 /// Applies Backups' retention in the repositories this Node receives them
 /// in, keeping what it last saw of each in a file in the state directory.
@@ -77,6 +98,14 @@ pub struct Retention {
     cache_dir: PathBuf,
     state_file: PathBuf,
     state: Mutex<State>,
+    busy: Mutex<Busy>,
+}
+
+/// Why retention couldn't be applied in a repository.
+enum Failure {
+    /// The repository was locked, as while a snapshot is being taken.
+    Locked(String),
+    Error(String),
 }
 
 impl Retention {
@@ -85,8 +114,8 @@ impl Retention {
     pub fn open(state_dir: &Path, password_file: Option<PathBuf>) -> io::Result<Self> {
         let state_file = state_dir.join("retention.json");
         let state = match fs::read(&state_file) {
-            // Lost, the retention of Backups no longer declared is
-            // forgotten, so their snapshots are kept rather than deleted.
+            // Lost, the `keep` of Backups no longer declared is forgotten,
+            // so their snapshots are kept rather than deleted.
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
                 tracing::warn!(%error, path = %state_file.display(), "can't read backups' retention; snapshots of backups no longer declared are kept");
                 State::default()
@@ -99,13 +128,13 @@ impl Retention {
             cache_dir: state_dir.join("restic-cache"),
             state_file,
             state: Mutex::new(state),
+            busy: Mutex::default(),
         })
     }
 
-    /// Keeps `declared`, the retention each Backup sending to a repository
-    /// on this Node now declares, over what was seen before. A repository
-    /// whose retention changed has it applied at once.
-    pub fn learn(&self, declared: BTreeMap<AbsPath, BTreeMap<BackupName, Keep>>) {
+    /// Keeps `declared` over what was seen before. A repository whose
+    /// retention changed has it applied at once.
+    pub fn learn(&self, declared: Declared) {
         let mut state = self.state.lock().unwrap();
         let mut changed = false;
         for (path, backups) in declared {
@@ -133,45 +162,65 @@ impl Retention {
             .collect()
     }
 
-    /// Applies retention in each repository it is due in at `now`: those
-    /// it never was, or not since it changed, and those whose next time
-    /// has come. One that doesn't exist, perhaps on a disk that isn't
-    /// mounted, is left for later.
-    pub async fn apply_due(&self, now: Timestamp) {
-        let due: Vec<(AbsPath, BTreeMap<BackupName, Keep>)> = {
-            let state = self.state.lock().unwrap();
-            state
-                .repositories
-                .iter()
-                .filter(|(_, repository)| {
-                    repository
-                        .last
-                        .as_ref()
-                        .is_none_or(|last| last.next_at() <= now)
-                })
-                .map(|(path, repository)| (path.clone(), repository.keep.clone()))
-                .collect()
-        };
-        for (path, keep) in due {
+    /// Applies retention in each repository it is due in at `now`, with the
+    /// `keep` each Backup sending there declares as `declared` gives it just
+    /// before, so a `keep` changed meanwhile isn't applied as it was. One
+    /// that doesn't exist, perhaps on a disk that isn't mounted, is left
+    /// for later.
+    pub async fn apply_due(&self, now: Timestamp, declared: impl Fn() -> Option<Declared>) {
+        if let Some(declared) = declared() {
+            self.learn(declared);
+        }
+        let paths: Vec<AbsPath> = self
+            .state
+            .lock()
+            .unwrap()
+            .repositories
+            .keys()
+            .cloned()
+            .collect();
+        for path in paths {
+            if !self.is_due(&path, now) {
+                continue;
+            }
+            // Learnt again, since applying the last one may have taken long.
+            if let Some(declared) = declared() {
+                self.learn(declared);
+            }
+            let Some(keep) = self.due_keep(&path, now) else {
+                continue;
+            };
             let applied = tokio::time::timeout(APPLY_TIMEOUT, self.apply(&path, &keep))
                 .await
                 .unwrap_or_else(|_| {
-                    Err(format!(
+                    Err(Failure::Error(format!(
                         "it didn't finish within {} hours",
                         APPLY_TIMEOUT.as_secs() / 3600
-                    ))
+                    )))
                 });
             let error = match applied {
                 Ok(false) => continue,
                 Ok(true) => {
                     tracing::info!(repository = %path, "applied backups' retention");
+                    self.busy.lock().unwrap().remove(&path);
                     None
                 }
-                Err(error) => {
-                    tracing::warn!(repository = %path, %error, "can't apply backups' retention");
-                    Some(error)
+                Err(Failure::Locked(error)) => {
+                    let mut busy = self.busy.lock().unwrap();
+                    let at = Timestamp::now();
+                    let since = busy.get(&path).map_or(at, |(since, _)| *since);
+                    busy.insert(path.clone(), (since, at.saturating_add(BUSY_RETRY_AFTER)));
+                    if since.saturating_add(BUSY_FOR_LONG) > at {
+                        tracing::info!(repository = %path, "a backup repository is locked; applying retention later");
+                        continue;
+                    }
+                    Some(format!("it has been locked for over a day: {error}"))
                 }
+                Err(Failure::Error(error)) => Some(error),
             };
+            if let Some(error) = &error {
+                tracing::warn!(repository = %path, %error, "can't apply backups' retention");
+            }
             let mut state = self.state.lock().unwrap();
             let Some(repository) = state.repositories.get_mut(&path) else {
                 continue;
@@ -197,14 +246,39 @@ impl Retention {
         }
     }
 
-    /// Applies `keep`, each Backup's retention, in the repository at
-    /// `path`, and says whether it could: not if there's no repository
-    /// there.
+    /// Whether retention is due at `now` in the repository at `path`: if
+    /// it never was applied there, or not since it changed, or its next
+    /// time has come, unless it was found locked a little earlier.
+    fn is_due(&self, path: &AbsPath, now: Timestamp) -> bool {
+        let locked_lately = self
+            .busy
+            .lock()
+            .unwrap()
+            .get(path)
+            .is_some_and(|(_, retry_at)| *retry_at > now);
+        !locked_lately && self.due_keep(path, now).is_some()
+    }
+
+    /// The `keep` of each Backup in the repository at `path`, if retention
+    /// is due there at `now`, as far as its last try says.
+    fn due_keep(&self, path: &AbsPath, now: Timestamp) -> Option<BTreeMap<BackupName, Keep>> {
+        let state = self.state.lock().unwrap();
+        let repository = state.repositories.get(path)?;
+        repository
+            .last
+            .as_ref()
+            .is_none_or(|last| last.next_at() <= now)
+            .then(|| repository.keep.clone())
+    }
+
+    /// Applies `keep`, each Backup's, in the repository at `path`, then
+    /// prunes it if any snapshot was forgotten, here or by a try cut short,
+    /// and says whether it could: not if there's no repository there.
     async fn apply(
         &self,
         path: &AbsPath,
         keep: &BTreeMap<BackupName, Keep>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Failure> {
         // On a thread of its own, since a hung disk hangs it.
         let config = Path::new(path.as_str()).join("config");
         let exists = tokio::task::spawn_blocking(move || config.is_file()).await;
@@ -212,24 +286,70 @@ impl Retention {
             return Ok(false);
         }
         let Some(password_file) = &self.password_file else {
-            return Err(
+            return Err(Failure::Error(
                 "this Node has no restic password file, so it can't apply retention".to_owned(),
-            );
+            ));
         };
+        let restic = |args: &[&str]| {
+            restic_output(restic_command(
+                path.as_str(),
+                args,
+                Some(password_file),
+                &self.cache_dir,
+            ))
+        };
+        let failed = |output: &std::process::Output, what: &str| match output.status.code() {
+            Some(LOCKED) => Failure::Locked(tail(output)),
+            _ => Failure::Error(format!("{what}: {}", tail(output))),
+        };
+        // Each Backup's snapshots are forgotten, even if another's fail.
+        let mut errors = Vec::new();
         for (name, keep) in keep {
             let tag = snapshot_tag(name);
             let options = keep.options();
-            let mut args = vec!["forget", "--tag", &tag, "--group-by", "host,tags"];
+            let mut args = vec!["forget", "--json", "--tag", &tag, "--group-by", "host,tags"];
             args.extend(options.iter().map(String::as_str));
-            args.push("--prune");
-            let command =
-                restic_command(path.as_str(), &args, Some(password_file), &self.cache_dir);
-            let output = restic_output(command).await?;
+            let output = restic(&args).await.map_err(Failure::Error)?;
             if !output.status.success() {
-                return Err(format!("backup {name}: {}", tail(&output)));
+                match failed(&output, &format!("backup {name}")) {
+                    locked @ Failure::Locked(_) => return Err(locked),
+                    Failure::Error(error) => errors.push(error),
+                }
+                continue;
+            }
+            if forgot_any(&output.stdout) {
+                self.set_unpruned(path, true);
             }
         }
-        Ok(true)
+        if self.unpruned(path) {
+            let output = restic(&["prune"]).await.map_err(Failure::Error)?;
+            if !output.status.success() {
+                return Err(failed(&output, "pruning"));
+            }
+            self.set_unpruned(path, false);
+        }
+        match errors.is_empty() {
+            true => Ok(true),
+            false => Err(Failure::Error(errors.join("; "))),
+        }
+    }
+
+    fn unpruned(&self, path: &AbsPath) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .repositories
+            .get(path)
+            .is_some_and(|repository| repository.unpruned)
+    }
+
+    fn set_unpruned(&self, path: &AbsPath, unpruned: bool) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(repository) = state.repositories.get_mut(path)
+            && repository.unpruned != unpruned
+        {
+            repository.unpruned = unpruned;
+            self.save(&state);
+        }
     }
 
     fn save(&self, state: &State) {
@@ -238,6 +358,27 @@ impl Retention {
             tracing::warn!(%error, path = %self.state_file.display(), "can't save backups' retention");
         }
     }
+}
+
+/// Whether `restic forget --json`, saying `json`, forgot any snapshot. If
+/// what it said can't be read, it is taken to have, so the repository is
+/// pruned.
+fn forgot_any(json: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Group {
+        remove: Option<Vec<serde_json::Value>>,
+    }
+    if json.iter().all(u8::is_ascii_whitespace) {
+        return false;
+    }
+    serde_json::from_slice::<Vec<Group>>(json).map_or(true, |groups| {
+        groups.iter().any(|group| {
+            group
+                .remove
+                .as_ref()
+                .is_some_and(|removed| !removed.is_empty())
+        })
+    })
 }
 
 #[cfg(test)]

@@ -347,6 +347,7 @@ fn status_names_flags_replication_and_nodes() {
             keep: "the last 3".into(),
             departed: false,
             read_at: Some(at),
+            reported: true,
             unscheduled: None,
             destinations: vec![
                 crate::api::DestinationStatus {
@@ -358,6 +359,7 @@ fn status_names_flags_replication_and_nodes() {
                         missing: None,
                         failures: 2,
                         snapshot_at: Some(at),
+                        next_due: None,
                     }),
                     retention: Some(crate::backup::retention::RetentionRun {
                         at,

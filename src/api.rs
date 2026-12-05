@@ -101,6 +101,9 @@ pub struct BackupStatus {
     /// When its Node's states were last read, unless it is the Node
     /// answering; None if they never were.
     pub read_at: Option<Timestamp>,
+    /// Whether its Node has said how its Backups go: not if it hasn't been
+    /// reached, or runs a version that doesn't say.
+    pub reported: bool,
     /// Why its Node can't tell when it is due, if it can't.
     pub unscheduled: Option<String>,
     pub destinations: Vec<DestinationStatus>,

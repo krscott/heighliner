@@ -195,12 +195,12 @@ fn mistakes_are_refused_saying_where() {
         (
             "[backups.docs]\npaths = [\"/x\"]\ndestinations = [\"nas:/b\"]\nkeep = { daily = 0 }\n"
                 .to_owned(),
-            "keeping 0 is leaving the level out",
+            "0 isn't a count: give a number of snapshots, or \"forever\" to keep all; leave a level out to keep none of it",
         ),
         (
             "[backups.docs]\npaths = [\"/x\"]\ndestinations = [\"nas:/b\"]\nkeep = { daily = \"always\" }\n"
                 .to_owned(),
-            "give a number, or \"forever\"",
+            "\"always\" isn't a count",
         ),
         (
             "[backups.docs]\npaths = [\"/x\"]\ndestinations = [\"nas:/b\"]\nkeep = { dayly = 7 }\n"

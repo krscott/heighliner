@@ -100,15 +100,20 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
         .with_state(api)
 }
 
+/// How long after the snapshot following a Backup's latest one was due its
+/// latest is no longer recent, so that a slow run isn't a problem.
+const SNAPSHOT_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// Every Node's Backups, as their Nodes and receivers last said, by their
-/// Nodes' `names` on the tailnet, and the problems that shows. `mine` is how
-/// this Node, `me`, takes part.
+/// Nodes' `names` on the tailnet, and the problems that shows at `now`.
+/// `mine` is how this Node, `me`, takes part.
 pub(super) fn backup_status(
     config: &Config,
     me: &NodeId,
     mine: Option<&BackupStates>,
     remote: &Remote,
     names: &BTreeMap<NodeId, String>,
+    now: Timestamp,
 ) -> (Vec<BackupStatus>, Vec<String>) {
     // Each Node's states, and when they were read: never for this Node's.
     let mut states: BTreeMap<&NodeId, (Option<Timestamp>, &BackupStates)> = remote
@@ -126,10 +131,6 @@ pub(super) fn backup_status(
         .map(|(node, name)| (name.as_str(), node))
         .collect();
     let shown = |node: &NodeId| names.get(node).cloned().unwrap_or_else(|| node.to_string());
-    let in_a_row = |failures: u32| match failures {
-        0 | 1 => String::new(),
-        failures => format!(" ({failures} tries in a row)"),
-    };
     let mut backups = Vec::new();
     let mut problems = Vec::new();
     for (node, declared) in &config.backups {
@@ -168,11 +169,12 @@ pub(super) fn backup_status(
                 }
                 for shown in &destinations {
                     let Some(run) = &shown.run else { continue };
-                    if let Some(error) = &run.error {
+                    // A first try often comes before the receiver has heard
+                    // of the Backup, and is tried again a minute later.
+                    if let Some(error) = run.error.as_ref().filter(|_| run.failures > 1) {
                         problems.push(format!(
-                            "{backup} couldn't take a snapshot at {}{}: {error}",
-                            shown.destination,
-                            in_a_row(run.failures)
+                            "{backup} couldn't take a snapshot at {} ({} tries in a row): {error}",
+                            shown.destination, run.failures
                         ));
                     }
                     if let Some(missing) = &run.missing {
@@ -188,7 +190,18 @@ pub(super) fn backup_status(
                         shown(node)
                     ));
                 } else if !destinations.iter().any(|shown| {
-                    shown.off_node && shown.run.as_ref().is_some_and(|run| run.error.is_none())
+                    shown.off_node
+                        && match &shown.run {
+                            // Not tried yet, or its first snapshot is being
+                            // taken.
+                            None => true,
+                            Some(run) => match run.snapshot_at {
+                                Some(_) => run
+                                    .next_due
+                                    .is_none_or(|due| now <= due.saturating_add(SNAPSHOT_GRACE)),
+                                None => run.failures < 2,
+                            },
+                        }
                 }) {
                     problems.push(format!("{backup} has no recent snapshot on another Node"));
                 }
@@ -205,7 +218,8 @@ pub(super) fn backup_status(
                 schedule: backup.schedule.clone(),
                 keep: backup.keep.to_string(),
                 departed,
-                read_at: read.and_then(|(read_at, _)| *read_at),
+                read_at: remote.states.get(node).map(|(read_at, _)| *read_at),
+                reported: read.is_some(),
                 unscheduled,
                 destinations,
             });
@@ -220,7 +234,10 @@ pub(super) fn backup_status(
                 problems.push(format!(
                     "{} couldn't apply retention in {repository}{}: {error}",
                     shown(node),
-                    in_a_row(run.failures)
+                    match run.failures {
+                        0 | 1 => String::new(),
+                        failures => format!(" ({failures} tries in a row)"),
+                    }
                 ));
             }
         }
@@ -465,8 +482,14 @@ impl<T: LocalApi + Clone> Api<T> {
             .map(|(node, (name, _))| (node.clone(), name.clone()))
             .collect();
         let mine = self.backups.as_ref().map(|backups| backups.states());
-        let (backups, backup_problems) =
-            backup_status(&config, &me, mine.as_ref(), &remote, &names);
+        let (backups, backup_problems) = backup_status(
+            &config,
+            &me,
+            mine.as_ref(),
+            &remote,
+            &names,
+            Timestamp::now(),
+        );
         Status {
             node: me,
             nodes,

@@ -320,9 +320,10 @@ fn state(now: Timestamp, status: &Status, replica: &ReplicaStatus) -> Markup {
 }
 
 /// How a Backup last went at a destination, as a badge with what it means.
-fn destination_state(now: Timestamp, shown: &DestinationStatus) -> Markup {
+fn destination_state(now: Timestamp, reported: bool, shown: &DestinationStatus) -> Markup {
     html! {
         @match &shown.run {
+            None if !reported => span.badge.unknown { "unknown" },
             None => span.badge.unknown { "not tried yet" },
             Some(run) => {
                 @match (&run.error, &run.missing) {
@@ -362,7 +363,7 @@ fn backup_card(now: Timestamp, status: &Status, backup: &BackupStatus) -> Markup
             p.note { (backup.schedule) "; keeps " (backup.keep) }
             ul.replicas {
                 @for shown in &backup.destinations {
-                    li { (shown.destination) " " (destination_state(now, shown)) }
+                    li { (shown.destination) " " (destination_state(now, backup.reported, shown)) }
                 }
             }
             @if !live {
@@ -372,6 +373,8 @@ fn backup_card(now: Timestamp, status: &Status, backup: &BackupStatus) -> Markup
                         None => "Its Node hasn't been reached",
                     }
                 }
+            } @else if !backup.reported {
+                p.stale { "Its Node doesn't say how its Backups go; it may run an older version" }
             }
         }
     }

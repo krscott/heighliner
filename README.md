@@ -218,20 +218,23 @@ at each Destination.
 `keep` takes restic's `forget --keep-*` levels: `last`, `hourly`, `daily`,
 `weekly`, `monthly` and `yearly`, each a number of snapshots or `"forever"`. For
 each level, the latest snapshot of each of that many hours, days and so on is
-kept, and a snapshot any level keeps is kept. A Backup without `keep` keeps 30
-daily and 12 monthly snapshots. Only the Receiver deletes snapshots: once a day,
-and soon after a Backup's `keep` changes, it runs `restic forget --prune` on
-each repository it keeps, for each Backup by its tag. It goes on applying the
-last `keep` it saw for a Backup after the Backup is removed, so its snapshots
-age out rather than staying for ever. A Receiver needs the password file to do
-this too.
+kept, and a snapshot any level keeps is kept, a snapshot missing files too. A
+Backup without `keep` keeps 30 daily and 12 monthly snapshots. Only the Receiver
+deletes snapshots: once a day, and soon after a Backup's `keep` changes, it runs
+`restic forget` on each repository it keeps, for each Backup by its tag, then
+`restic prune` if any snapshot was forgotten. A repository that is locked, as
+while a snapshot is taken, is tried again a little later. Levels count periods
+that have snapshots, not time, so a removed Backup's snapshots stay as its last
+`keep` trimmed them until its repository is moved aside. A Receiver needs the
+password file to do this too.
 
-Status lists as Problems a snapshot that failed, with the hook's output if the
-hook failed; a snapshot missing files it couldn't read; a schedule systemd can't
-read; retention that failed on a Receiver; and a Backup with no recent snapshot
-on another Node, that is, none of whose Destinations on other Nodes had its
-latest try succeed. A Destination on the Node itself guards against deleted
-or damaged files, but not against losing its disk.
+Status lists as Problems a snapshot that failed twice in a row, with the hook's
+output if the hook failed; a snapshot missing files it couldn't read; a schedule
+systemd can't read; retention that failed on a Receiver; a Backup with no
+Destination on another Node; and a Backup with no recent snapshot on another
+Node, that is, one whose next snapshot is over a day overdue at each of its
+Destinations on other Nodes. A Destination on the Node itself
+guards against deleted or damaged files, but not against losing its disk.
 
 restic and the hook run as heighliner's user, in its service's sandbox, which
 can only reach the tailnet. Files that user can't read are left out of a

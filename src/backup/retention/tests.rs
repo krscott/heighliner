@@ -71,7 +71,7 @@ async fn retention_forgets_each_backups_snapshots_by_its_own_keep() {
     let missing = AbsPath::new(dir.path().join("gone").to_str().unwrap()).unwrap();
 
     let retention = Retention::open(&state, Some(password.clone())).unwrap();
-    retention.learn(BTreeMap::from([
+    let declared = BTreeMap::from([
         (
             repository.clone(),
             BTreeMap::from([(docs.clone(), keep_last(1)), (photos.clone(), keep_last(2))]),
@@ -80,9 +80,9 @@ async fn retention_forgets_each_backups_snapshots_by_its_own_keep() {
             missing.clone(),
             BTreeMap::from([(docs.clone(), keep_last(1))]),
         ),
-    ]));
+    ]);
     let now = Timestamp::now();
-    retention.apply_due(now).await;
+    retention.apply_due(now, || Some(declared.clone())).await;
     let mut left = tags(&path, &password).await;
     left.sort();
     assert_eq!(
@@ -98,6 +98,8 @@ async fn retention_forgets_each_backups_snapshots_by_its_own_keep() {
     assert_eq!(runs.keys().collect::<Vec<_>>(), [&repository]);
     let run = runs[&repository].clone();
     assert_eq!((run.error.as_deref(), run.failures), (None, 0));
+    // Pruned, since snapshots were forgotten.
+    assert!(!retention.unpruned(&repository));
 
     // Not again until a day has passed, unless the retention changes. A
     // Backup no longer declared keeps the retention last seen.
@@ -114,7 +116,7 @@ async fn retention_forgets_each_backups_snapshots_by_its_own_keep() {
 
     // Kept, and read back by the next Retention, which has no password.
     let reopened = Retention::open(&state, None).unwrap();
-    reopened.apply_due(now).await;
+    reopened.apply_due(now, || None).await;
     let failed = reopened.runs()[&repository].clone();
     let error = failed.error.as_deref().unwrap();
     assert!(error.contains("no restic password file"), "{error}");
@@ -122,4 +124,16 @@ async fn retention_forgets_each_backups_snapshots_by_its_own_keep() {
     assert_eq!(failed.next_at(), failed.at.saturating_add(RETRY_AFTER));
     // Nothing was forgotten without it.
     assert_eq!(tags(&path, &password).await.len(), 3);
+}
+
+#[test]
+fn retention_prunes_only_after_forgetting_or_not_knowing() {
+    // Nothing matched, or nothing removed.
+    assert!(!forgot_any(b""));
+    assert!(!forgot_any(b"\n"));
+    assert!(!forgot_any(br#"[{"keep": [{}], "remove": null}]"#));
+    assert!(!forgot_any(br#"[{"keep": [{}], "remove": []}]"#));
+    // Something removed, or it can't be told.
+    assert!(forgot_any(br#"[{"remove": null}, {"remove": [{}]}]"#));
+    assert!(forgot_any(b"not json"));
 }

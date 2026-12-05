@@ -78,7 +78,7 @@ _Avoid_: TTL, grace period
 **Backup**:
 Snapshots of chosen paths on a Node, taken with restic on a schedule and kept
 at each of its Destinations, where the Node can add snapshots but not delete
-them, for as long as its retention says. Declared in the Node's config file.
+them, for as long as its `keep` says. Declared in the Node's config file.
 _Avoid_: Archive, sync (a Backup keeps history; replication doesn't)
 
 **Destination**:
@@ -88,7 +88,7 @@ _Avoid_: Target, remote
 
 **Receiver**:
 A Node serving its Destinations to the Nodes whose Backups name them, and the
-only one that deletes their snapshots, as their retention says.
+only one that deletes their snapshots, as their `keep` says.
 _Avoid_: Backup server
 
 ## Peripherals

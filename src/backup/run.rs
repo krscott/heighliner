@@ -55,9 +55,13 @@ pub struct DestinationRun {
     pub missing: Option<String>,
     /// How many tries in a row, this one included, took no snapshot there.
     pub failures: u32,
-    /// When the latest snapshot there was taken, if one was.
+    /// When the try that took the latest snapshot there ended, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_at: Option<Timestamp>,
+    /// When the next snapshot after that one was due by the schedule, if
+    /// it ever is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_due: Option<Timestamp>,
 }
 
 impl DestinationRun {
@@ -212,19 +216,28 @@ impl Runner {
                     Err(error) => Err(error),
                 },
             };
-            let run = self.keep(name, destination, taken);
+            let next_due = match taken {
+                Ok(_) => schedule::next_after(&backup.schedule, Timestamp::now())
+                    .await
+                    .ok()
+                    .flatten(),
+                Err(_) => None,
+            };
+            let run = self.keep(name, destination, taken, next_due);
             tried.insert(destination.clone(), run);
         }
         tried
     }
 
     /// Keeps that `name`'s try at `destination` just took a snapshot,
-    /// missing what it says, if anything, or why it didn't.
+    /// missing what it says, if anything, after which the next is due at
+    /// `next_due`, or why it didn't.
     fn keep(
         &self,
         name: &BackupName,
         destination: &Destination,
         taken: Result<Option<String>, String>,
+        next_due: Option<Timestamp>,
     ) -> DestinationRun {
         match &taken {
             Ok(None) => tracing::info!(backup = %name, %destination, "took a snapshot"),
@@ -246,13 +259,19 @@ impl Runner {
                 missing,
                 failures: 0,
                 snapshot_at: Some(at),
+                next_due,
             },
             Err(error) => DestinationRun {
                 at,
                 error: Some(error),
                 missing: None,
                 failures: last.map_or(0, |run| run.failures).saturating_add(1),
-                snapshot_at: last.and_then(|run| run.snapshot_at),
+                // A success kept by an older version has no snapshot_at.
+                snapshot_at: last.and_then(|run| {
+                    run.snapshot_at
+                        .or_else(|| run.error.is_none().then_some(run.at))
+                }),
+                next_due: last.and_then(|run| run.next_due),
             },
         };
         runs.insert(destination.clone(), run.clone());
@@ -333,7 +352,16 @@ impl Runner {
             }
         }
         let tag = snapshot_tag(name);
-        let mut args = vec!["backup", "--host", me.as_str(), "--tag", &tag];
+        // Waiting for the receiver's retention, which locks the repository.
+        let mut args = vec![
+            "backup",
+            "--retry-lock",
+            "1h",
+            "--host",
+            me.as_str(),
+            "--tag",
+            &tag,
+        ];
         args.extend(["--exclude-if-present", REPOSITORY_MARKER]);
         for exclude in &backup.excludes {
             args.extend(["--exclude", exclude]);

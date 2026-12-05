@@ -435,6 +435,7 @@ pub fn format_status(status: &Status) -> String {
         ));
         for shown in &backup.destinations {
             let state = match &shown.run {
+                None if !backup.reported => "unknown".to_owned(),
                 None => "not tried yet".to_owned(),
                 Some(run) => {
                     let mut state = match (&run.error, &run.missing) {

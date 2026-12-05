@@ -322,10 +322,10 @@ impl Retention {
             ))
         };
         let failed = |output: &std::process::Output, what: &str| {
-            let said = said(output);
+            let said = format!("{what}: {}", said(output));
             match output.status.code() {
                 Some(LOCKED) => Failure::Locked(said),
-                _ => Failure::Error(format!("{what}: {said}")),
+                _ => Failure::Error(said),
             }
         };
         // Kept first, since a forget cut short may have forgotten some.
@@ -375,8 +375,7 @@ impl Retention {
                 true => self.set_unpruned(path, false),
                 false => match failed(&output, "pruning") {
                     locked @ Failure::Locked(_) if errors.is_empty() => return Err(locked),
-                    Failure::Locked(error) => errors.push(format!("pruning: {error}")),
-                    Failure::Error(error) => errors.push(error),
+                    Failure::Locked(error) | Failure::Error(error) => errors.push(error),
                 },
             }
         }

@@ -81,7 +81,7 @@ impl Driver {
                 None => unseen(ReplicaState::Error {
                     message: outcome.to_string(),
                 }),
-                Some(local) if local.paused => unseen(ReplicaState::Paused),
+                Some(local) if local.replica.paused => unseen(ReplicaState::Paused),
                 Some(_) if *outcome != Outcome::Configured => unseen(ReplicaState::Error {
                     message: outcome.to_string(),
                 }),
@@ -122,7 +122,7 @@ impl Driver {
             (false, true) => Senders::Unreachable,
             (false, false) => Senders::Connected,
         };
-        if senders == Senders::None && local.role == Role::Mirror {
+        if senders == Senders::None && local.replica.role == Role::Mirror {
             return Ok(Observed {
                 state: ReplicaState::Error {
                     message:

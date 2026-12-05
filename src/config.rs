@@ -1,16 +1,18 @@
-//! The Fleet's configuration: Items, Replicas and what each Node publishes
-//! about itself, stored as records.
+//! The Fleet's configuration: Replicas, with the settings each gives its
+//! Item, and what each Node publishes about itself, stored as records.
 //!
 //! [`Config`] is derived from a [`Store`], so every merge result has a valid
-//! configuration. Merges can produce situations local edits never would, such
-//! as overlapping Replicas or a resurrected Item, and the configuration
-//! reports those as [`Problem`]s instead of rejecting them.
+//! configuration. Items are the Replicas that share an Item ID. Merges and
+//! Replicas that give their Item different settings can produce situations
+//! local edits never would, such as overlapping Replicas, and the
+//! configuration reports those as [`Problem`]s instead of rejecting them.
 //!
 //! [`ConfigDb`] is one Node's copy of the store. It refuses local edits that
 //! would add a Problem, and versions edits with the Node's clock.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -18,10 +20,11 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::hlc::{Clock, Hlc, Timestamp};
-use crate::model::{AbsPath, DeviceId, Item, ItemId, NodeId, NodeInfo, Replica, Role};
+use crate::model::{
+    AbsPath, DeviceId, Direction, ExcludePattern, ItemId, NodeId, NodeInfo, Replica, Role,
+};
 use crate::record::{Content, Record, RecordKey, Store};
 
-pub const ITEM_KIND: &str = "item";
 pub const REPLICA_KIND: &str = "replica";
 pub const NODE_KIND: &str = "node";
 /// A Node's departure from the Fleet. Nothing deletes it, so a later write,
@@ -32,20 +35,14 @@ pub const DEPARTURE_KIND: &str = "departure";
 ///
 /// Adding fields doesn't change it, since unknown fields are preserved. A
 /// change that older versions would misread increments it, and records with
-/// a newer schema are kept but not used.
-pub const SCHEMA: u32 = 1;
+/// a newer schema are kept but not used. Schema 2 moved an Item's settings
+/// onto its Replicas.
+pub const SCHEMA: u32 = 2;
 
 /// How far ahead of the local clock a merged version may be. Later versions
 /// are left out until the local clock catches up, so one Node's wrong clock
 /// can't drag every Node's clock forward.
 pub const MAX_CLOCK_DRIFT: Duration = Duration::from_secs(5 * 60);
-
-fn item_key(item: ItemId) -> RecordKey {
-    RecordKey {
-        kind: ITEM_KIND.to_owned(),
-        id: item.to_string(),
-    }
-}
 
 fn node_key(node: &NodeId) -> RecordKey {
     RecordKey {
@@ -68,8 +65,8 @@ fn replica_key(item: ItemId, node: &NodeId) -> RecordKey {
     }
 }
 
-/// Parses an Item record ID, which must be the ID's canonical form so that
-/// every Item has exactly one record.
+/// Parses an Item ID in a record ID, which must be the ID's canonical form
+/// so that every Replica has exactly one record.
 fn parse_item_id(id: &str) -> Result<ItemId, String> {
     let item: ItemId = id.parse().map_err(|e| format!("{e}"))?;
     if item.to_string() != id {
@@ -104,34 +101,105 @@ fn is_live(record: Option<&Record>) -> bool {
     record.is_some_and(|record| matches!(record.latest().1, Content::Live { .. }))
 }
 
-/// The latest untrack in an Item record.
-fn latest_untrack(record: &Record) -> Option<&Hlc> {
-    record
-        .versions()
+/// The value most of `values` have; of those as common, the least.
+fn most_common<'a, T: Ord + 'a>(values: impl Iterator<Item = &'a T>) -> Option<&'a T> {
+    let mut counts: BTreeMap<&T, usize> = BTreeMap::new();
+    for value in values {
+        *counts.entry(value).or_default() += 1;
+    }
+    // max_by_key keeps the last of equals, so go from the greatest value.
+    counts
+        .into_iter()
         .rev()
-        .find(|(_, content)| matches!(content, Content::Deleted))
-        .map(|(hlc, _)| hlc)
+        .max_by_key(|(_, count)| *count)
+        .map(|(value, _)| value)
 }
 
-/// A tracked Item with its Replicas, keyed by Node. Concurrent removals can
-/// leave it with none, which is reported as [`Problem::NoSender`].
+/// An Item: its Replicas, keyed by Node. Never empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemEntry {
-    pub item: Item,
     pub replicas: BTreeMap<NodeId, Replica>,
 }
 
 impl ItemEntry {
     /// The Role of the Replica on `node`, if there is one.
     pub fn role(&self, node: &NodeId) -> Option<Role> {
-        let replica = self.replicas.get(node)?;
-        Some(self.item.direction.role(node, replica.mirror))
+        self.replicas.get(node).map(|replica| replica.role)
+    }
+
+    fn agreed<'a, T: Ord + 'a>(&'a self, setting: impl Fn(&'a Replica) -> &'a T) -> &'a T {
+        most_common(self.replicas.values().map(setting)).expect("items have replicas")
+    }
+
+    /// Its name, as most of its Replicas give it.
+    pub fn name(&self) -> &str {
+        self.agreed(|replica| &replica.name)
+    }
+
+    /// Its exclude patterns, as most of its Replicas give them.
+    pub fn excludes(&self) -> &[ExcludePattern] {
+        self.agreed(|replica| &replica.excludes)
+    }
+
+    /// How many days its Displaced Versions are kept, as most of its
+    /// Replicas say, if not for the Retention Window.
+    pub fn retention_days(&self) -> Option<NonZeroU32> {
+        *self.agreed(|replica| &replica.retention_days)
+    }
+
+    /// Whether every Replica is paused.
+    pub fn paused(&self) -> bool {
+        self.replicas.values().all(|replica| replica.paused)
+    }
+
+    /// Its Direction, unless its Roles mix a source with another Replica
+    /// that sends.
+    pub fn direction(&self) -> Option<Direction> {
+        let mut senders = self
+            .replicas
+            .iter()
+            .filter(|(_, replica)| replica.role != Role::Mirror);
+        match (senders.next(), senders.next()) {
+            (Some((source, replica)), None) if replica.role == Role::Source => {
+                Some(Direction::OneWay {
+                    source: source.clone(),
+                })
+            }
+            _ if self
+                .replicas
+                .values()
+                .any(|replica| replica.role == Role::Source) =>
+            {
+                None
+            }
+            _ => Some(Direction::TwoWay),
+        }
     }
 
     fn has_sender(&self) -> bool {
         self.replicas
-            .keys()
-            .any(|node| self.role(node) != Some(Role::Mirror))
+            .values()
+            .any(|replica| replica.role != Role::Mirror)
+    }
+
+    /// The settings its Replicas don't agree on.
+    fn disagreements(&self) -> Vec<Setting> {
+        let differ = |same: fn(&Replica, &Replica) -> bool| {
+            let mut replicas = self.replicas.values();
+            let first = replicas.next().expect("items have replicas");
+            replicas.any(|other| !same(first, other))
+        };
+        [
+            (Setting::Name, differ(|a, b| a.name == b.name)),
+            (Setting::Excludes, differ(|a, b| a.excludes == b.excludes)),
+            (
+                Setting::Retention,
+                differ(|a, b| a.retention_days == b.retention_days),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(setting, differs)| differs.then_some(setting))
+        .collect()
     }
 }
 
@@ -141,29 +209,42 @@ impl Config {
     pub fn senders_to(&self, entry: &ItemEntry, node: &NodeId) -> BTreeSet<NodeId> {
         entry
             .replicas
-            .keys()
-            .filter(|other| {
-                *other != node
-                    && entry.role(other) != Some(Role::Mirror)
-                    && !self.departed.contains(*other)
+            .iter()
+            .filter(|(other, replica)| {
+                *other != node && replica.role != Role::Mirror && !self.departed.contains(*other)
             })
-            .cloned()
+            .map(|(other, _)| other.clone())
             .collect()
     }
 
-    /// Whether the Replica of `item` on `node` was removed, or the Item
-    /// untracked, as far as the records still show.
+    /// A new Replica of `item` at `path` that gives the Item the settings
+    /// most of its Replicas give it: a mirror on a one-way Item or if
+    /// `mirror`, and otherwise a peer.
+    pub fn new_replica(&self, item: ItemId, path: AbsPath, mirror: bool) -> Option<Replica> {
+        let entry = self.items.get(&item)?;
+        let role = match entry.direction() {
+            Some(Direction::OneWay { .. }) => Role::Mirror,
+            _ if mirror => Role::Mirror,
+            _ => Role::Peer,
+        };
+        let mut replica = Replica::new(path, entry.name(), role);
+        replica.excludes = entry.excludes().to_vec();
+        replica.retention_days = entry.retention_days();
+        Some(replica)
+    }
+
+    /// Whether the Replica of `item` on `node` was removed, as far as the
+    /// records still show.
     pub fn was_removed(&self, item: ItemId, node: &NodeId) -> bool {
-        self.untracked.contains(&item) || self.removed.contains(&(item, node.clone()))
+        self.removed.contains(&(item, node.clone()))
     }
 
     /// The Items with a Replica on `node` that exists but can't be used,
-    /// because it or its Item can't be read.
+    /// because its record can't be read.
     pub fn unusable_on(&self, node: &NodeId) -> BTreeSet<ItemId> {
         self.problems
             .iter()
             .filter_map(|problem| match problem {
-                Problem::Orphaned { item, node: on } if on == node => Some(*item),
                 Problem::Unreadable { key, .. } if key.kind == REPLICA_KIND => {
                     parse_replica_id(&key.id)
                         .ok()
@@ -182,9 +263,6 @@ pub struct LocalReplica<'a> {
     pub item_id: ItemId,
     pub entry: &'a ItemEntry,
     pub replica: &'a Replica,
-    pub role: Role,
-    /// Paused directly or through its Item.
-    pub paused: bool,
     /// Overlaps another Replica on the Node, so it must not be synced.
     pub overlaps: bool,
 }
@@ -203,8 +281,6 @@ impl Config {
                     item_id: *item_id,
                     entry,
                     replica,
-                    role: entry.role(node)?,
-                    paused: entry.item.paused || replica.paused,
                     overlaps,
                 })
             })
@@ -218,19 +294,36 @@ pub enum Problem {
     /// A record of a known kind that this version can't read, for example
     /// one with a newer schema. It is kept but not used.
     Unreadable { key: RecordKey, error: String },
-    /// An untracked Item that is back because one of its Replicas or its
-    /// settings changed without seeing the untrack. Editing the Item's
-    /// settings or untracking it again clears the flag.
-    Resurrected { item: ItemId },
-    /// A Replica whose Item is unknown or unreadable. It is not synced.
-    Orphaned { item: ItemId, node: NodeId },
     /// Items that share a name.
     DuplicateName { name: String, items: Vec<ItemId> },
-    /// An Item none of whose Replicas sends: a one-way Item without a Replica
-    /// at its source, or a two-way Item whose Replicas are all mirrors.
+    /// Replicas of an Item that give it different settings. Each Node uses
+    /// its own.
+    Disagreement { item: ItemId, setting: Setting },
+    /// An Item with a source and another Replica that sends: another
+    /// source, or a peer.
+    MixedRoles { item: ItemId },
+    /// An Item none of whose Replicas sends: all of them are mirrors.
     NoSender { item: ItemId },
     /// Two Replicas on one Node whose paths overlap. Neither may be synced.
     Overlap { node: NodeId, items: [ItemId; 2] },
+}
+
+/// A setting every Replica of an Item should give it alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    Name,
+    Excludes,
+    Retention,
+}
+
+impl fmt::Display for Setting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Name => "names",
+            Self::Excludes => "excludes",
+            Self::Retention => "retention",
+        })
+    }
 }
 
 impl fmt::Display for Problem {
@@ -239,17 +332,17 @@ impl fmt::Display for Problem {
             Self::Unreadable { key, error } => {
                 write!(f, "record {}/{} can't be read: {error}", key.kind, key.id)
             }
-            Self::Resurrected { item } => write!(
-                f,
-                "item {item} was untracked, but an edit made without seeing the untrack brought it back"
-            ),
-            Self::Orphaned { item, node } => write!(
-                f,
-                "the replica on {node} belongs to item {item}, which is unknown or unreadable"
-            ),
             Self::DuplicateName { name, items } => {
                 write!(f, "{} items are named {name:?}", items.len())
             }
+            Self::Disagreement { item, setting } => write!(
+                f,
+                "the replicas of item {item} give it different {setting}; each Node uses its own"
+            ),
+            Self::MixedRoles { item } => write!(
+                f,
+                "item {item} has a source and another replica that sends; make the others mirrors, or the source a peer"
+            ),
             Self::NoSender { item } => write!(f, "no replica of item {item} sends changes"),
             Self::Overlap {
                 node,
@@ -268,58 +361,19 @@ pub struct Config {
     /// Departed Nodes, which have left the Fleet; none syncs with them.
     pub departed: BTreeSet<NodeId>,
     pub problems: Vec<Problem>,
-    /// Replicas whose record is a tombstone, and Items untracked.
+    /// Replicas whose record is a tombstone.
     removed: BTreeSet<(ItemId, NodeId)>,
-    untracked: BTreeSet<ItemId>,
-}
-
-/// The readable settings in an Item record.
-enum ItemSettings {
-    /// `resurrected` if the record holds an untrack these settings didn't see.
-    Live { item: Item, resurrected: bool },
-    /// The record is a tombstone; this is its last live content.
-    Untracked(Item),
 }
 
 impl Config {
     pub fn new(store: &Store) -> Self {
         let mut config = Self::default();
-        let mut settings: BTreeMap<ItemId, ItemSettings> = BTreeMap::new();
-        let mut replicas: BTreeMap<ItemId, BTreeMap<NodeId, Replica>> = BTreeMap::new();
-
         for (key, record) in store.records() {
             let unreadable = |error: String| Problem::Unreadable {
                 key: key.clone(),
                 error,
             };
             match key.kind.as_str() {
-                ITEM_KIND => {
-                    let id = match parse_item_id(&key.id) {
-                        Ok(id) => id,
-                        Err(e) => {
-                            config.problems.push(unreadable(e));
-                            continue;
-                        }
-                    };
-                    match parse_fields::<Item>(record.latest().1) {
-                        Some(Ok(item)) => {
-                            let resurrected = latest_untrack(record)
-                                .is_some_and(|untrack| item.seen_untrack() < Some(untrack));
-                            settings.insert(id, ItemSettings::Live { item, resurrected });
-                        }
-                        Some(Err(e)) => config.problems.push(unreadable(e)),
-                        None => {
-                            config.untracked.insert(id);
-                            let last_live = record
-                                .versions()
-                                .rev()
-                                .find_map(|(_, content)| parse_fields::<Item>(content));
-                            if let Some(Ok(item)) = last_live {
-                                settings.insert(id, ItemSettings::Untracked(item));
-                            }
-                        }
-                    }
-                }
                 REPLICA_KIND => {
                     let (item, node) = match parse_replica_id(&key.id) {
                         Ok(id) => id,
@@ -330,7 +384,14 @@ impl Config {
                     };
                     match parse_fields::<Replica>(record.latest().1) {
                         Some(Ok(replica)) => {
-                            replicas.entry(item).or_default().insert(node, replica);
+                            config
+                                .items
+                                .entry(item)
+                                .or_insert_with(|| ItemEntry {
+                                    replicas: BTreeMap::new(),
+                                })
+                                .replicas
+                                .insert(node, replica);
                         }
                         Some(Err(e)) => config.problems.push(unreadable(e)),
                         None => {
@@ -361,37 +422,13 @@ impl Config {
                     Ok(_) => {}
                     Err(e) => config.problems.push(unreadable(e.to_string())),
                 },
-                // Kinds from newer versions are kept in the store and ignored.
+                // Kinds from newer versions, and the Item records of older
+                // ones, are kept in the store and ignored.
                 _ => {}
             }
         }
-
-        for (id, item_settings) in settings {
-            let item_replicas = replicas.remove(&id).unwrap_or_default();
-            let (item, resurrected) = match item_settings {
-                ItemSettings::Live { item, resurrected } => (item, resurrected),
-                ItemSettings::Untracked(_) if item_replicas.is_empty() => continue,
-                ItemSettings::Untracked(item) => (item, true),
-            };
-            if resurrected {
-                config.problems.push(Problem::Resurrected { item: id });
-            }
-            config.items.insert(
-                id,
-                ItemEntry {
-                    item,
-                    replicas: item_replicas,
-                },
-            );
-        }
-        for (id, item_replicas) in replicas {
-            for node in item_replicas.into_keys() {
-                config.problems.push(Problem::Orphaned { item: id, node });
-            }
-        }
-
         config.find_duplicate_names();
-        config.find_items_without_senders();
+        config.find_item_problems();
         config.find_overlaps();
         config
     }
@@ -399,7 +436,7 @@ impl Config {
     fn find_duplicate_names(&mut self) {
         let mut by_name: BTreeMap<&str, Vec<ItemId>> = BTreeMap::new();
         for (id, entry) in &self.items {
-            by_name.entry(&entry.item.name).or_default().push(*id);
+            by_name.entry(entry.name()).or_default().push(*id);
         }
         for (name, items) in by_name {
             if items.len() > 1 {
@@ -411,10 +448,20 @@ impl Config {
         }
     }
 
-    fn find_items_without_senders(&mut self) {
+    fn find_item_problems(&mut self) {
         for (id, entry) in &self.items {
+            let item = *id;
+            self.problems.extend(
+                entry
+                    .disagreements()
+                    .into_iter()
+                    .map(|setting| Problem::Disagreement { item, setting }),
+            );
+            if entry.direction().is_none() {
+                self.problems.push(Problem::MixedRoles { item });
+            }
             if !entry.has_sender() {
-                self.problems.push(Problem::NoSender { item: *id });
+                self.problems.push(Problem::NoSender { item });
             }
         }
     }
@@ -443,11 +490,28 @@ impl Config {
     }
 }
 
+/// A change to one Replica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Adds it, which starts a new Item if the Item has no other Replica.
+    Add(Replica),
+    Pause(bool),
+    /// Removes it, even if this version can't read it. Its files stay in
+    /// place.
+    Remove,
+}
+
+/// A [`Change`] to the Replica of `item` on `node`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub item: ItemId,
+    pub node: NodeId,
+    pub change: Change,
+}
+
 /// Why a local edit was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditError {
-    ItemExists(ItemId),
-    UnknownItem(ItemId),
     ReplicaExists {
         item: ItemId,
         node: NodeId,
@@ -455,10 +519,6 @@ pub enum EditError {
     UnknownReplica {
         item: ItemId,
         node: NodeId,
-    },
-    /// Removing an Item's last Replica; untrack the Item instead.
-    LastReplica {
-        item: ItemId,
     },
     /// The record exists, but this version can't read it, so it can't be
     /// edited without losing what it holds.
@@ -473,21 +533,15 @@ pub enum EditError {
 impl fmt::Display for EditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ItemExists(item) => write!(f, "item {item} already exists"),
-            Self::UnknownItem(item) => write!(f, "no item {item}"),
             Self::ReplicaExists { item, node } => {
                 write!(f, "item {item} already has a replica on {node}")
             }
             Self::UnknownReplica { item, node } => {
                 write!(f, "item {item} has no replica on {node}")
             }
-            Self::LastReplica { item } => write!(
-                f,
-                "that is the last replica of item {item}; untrack the item instead"
-            ),
             Self::Unreadable(key) => write!(
                 f,
-                "record {}/{} was written by a newer heighliner; upgrade to edit it",
+                "record {}/{} was written by another heighliner version; upgrade to edit it",
                 key.kind, key.id
             ),
             Self::WouldCause(problem) => write!(f, "refused, because {problem}"),
@@ -555,6 +609,20 @@ impl ConfigDb {
             })
     }
 
+    /// The Nodes with a Replica of `item`, including ones this version
+    /// can't read.
+    pub fn replica_nodes(&self, item: ItemId) -> Vec<NodeId> {
+        let prefix = format!("{item}/");
+        self.store
+            .records()
+            .filter(|(key, record)| {
+                key.kind == REPLICA_KIND && key.id.starts_with(&prefix) && is_live(Some(record))
+            })
+            .filter_map(|(key, _)| parse_replica_id(&key.id).ok())
+            .map(|(_, node)| node)
+            .collect()
+    }
+
     pub fn config(&self) -> Config {
         Config::new(&self.store)
     }
@@ -571,153 +639,55 @@ impl ConfigDb {
         rejected
     }
 
-    /// Drops versions and tombstones that expired more than `window` ago. An
-    /// untracked Item's tombstone and last settings are kept while a live
-    /// Replica refers to it, so a resurrected Item keeps its settings.
+    /// Drops versions and tombstones that expired more than `window` ago.
     pub fn prune(&mut self, now: Timestamp, window: Duration) {
-        let referenced: BTreeSet<RecordKey> = self
-            .store
-            .records()
-            .filter(|(key, record)| key.kind == REPLICA_KIND && is_live(Some(record)))
-            .filter_map(|(key, _)| parse_replica_id(&key.id).ok())
-            .map(|(item, _)| item_key(item))
-            .collect();
-        self.store
-            .prune(now, window, |key| referenced.contains(key));
+        self.store.prune(now, window);
     }
 
-    /// Creates an Item with its first Replica, which adopts the files at
-    /// its path: tracking is how existing files become an Item.
-    pub fn track(
-        &mut self,
-        now: Timestamp,
-        id: ItemId,
-        item: Item,
-        node: &NodeId,
-        mut replica: Replica,
-    ) -> Result<(), EditError> {
-        replica.adopt = true;
-        if self.store.get(&item_key(id)).is_some() {
-            return Err(EditError::ItemExists(id));
-        }
+    /// Makes `edits`, all or none. Pausing keeps the fields this version
+    /// doesn't know.
+    pub fn apply(&mut self, now: Timestamp, edits: &[Edit]) -> Result<(), EditError> {
         self.edit(|db| {
-            db.write(now, item_key(id), &item);
-            db.write(now, replica_key(id, node), &replica);
+            for edit in edits {
+                db.apply_one(now, edit)?;
+            }
+            Ok(())
         })
     }
 
-    /// Edits an Item's settings, keeping fields this version doesn't know.
-    /// Editing a resurrected Item restores it.
-    pub fn update_item(
-        &mut self,
-        now: Timestamp,
-        id: ItemId,
-        edit: impl FnOnce(&mut Item),
-    ) -> Result<(), EditError> {
-        let original = self.item(id)?.item;
-        let mut item = original.clone();
-        edit(&mut item);
-        let seen_untrack = self
-            .store
-            .get(&item_key(id))
-            .and_then(latest_untrack)
-            .cloned();
-        item.keep_hidden_fields(original, seen_untrack);
-        self.edit(|db| db.write(now, item_key(id), &item))
-    }
-
-    /// Stops tracking an Item and removes all its Replicas, including ones
-    /// this version can't read. Files stay in place.
-    pub fn untrack(&mut self, now: Timestamp, id: ItemId) -> Result<(), EditError> {
-        let item_key = item_key(id);
-        let prefix = format!("{id}/");
-        let replica_keys: Vec<RecordKey> = self
-            .store
-            .records()
-            .filter(|(key, record)| {
-                key.kind == REPLICA_KIND && key.id.starts_with(&prefix) && is_live(Some(record))
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        if replica_keys.is_empty() && !is_live(self.store.get(&item_key)) {
-            return Err(EditError::UnknownItem(id));
-        }
-        for key in replica_keys {
-            self.delete(now, key);
-        }
-        self.delete(now, item_key);
-        Ok(())
-    }
-
-    /// Adds a Replica. On a one-way Item, a Replica away from the source is
-    /// stored as a mirror, so it stays receive-only if the Item becomes
-    /// two-way.
-    pub fn add_replica(
-        &mut self,
-        now: Timestamp,
-        id: ItemId,
-        node: &NodeId,
-        mut replica: Replica,
-    ) -> Result<(), EditError> {
-        let direction = self.item(id)?.item.direction.clone();
-        let key = replica_key(id, node);
-        if is_live(self.store.get(&key)) {
-            return Err(EditError::ReplicaExists {
-                item: id,
+    fn apply_one(&mut self, now: Timestamp, edit: &Edit) -> Result<(), EditError> {
+        let Edit { item, node, change } = edit;
+        let key = replica_key(*item, node);
+        let unknown = || EditError::UnknownReplica {
+            item: *item,
+            node: node.clone(),
+        };
+        let latest = self.store.get(&key).map(|record| record.latest().1);
+        match (change, latest) {
+            (Change::Add(_), Some(Content::Live { .. })) => Err(EditError::ReplicaExists {
+                item: *item,
                 node: node.clone(),
-            });
+            }),
+            (Change::Add(replica), _) => {
+                self.write(now, key, replica);
+                Ok(())
+            }
+            (Change::Pause(paused), Some(content)) => {
+                let mut replica: Replica = match parse_fields(content) {
+                    Some(Ok(replica)) => replica,
+                    Some(Err(_)) => return Err(EditError::Unreadable(key)),
+                    None => return Err(unknown()),
+                };
+                replica.paused = *paused;
+                self.write(now, key, &replica);
+                Ok(())
+            }
+            (Change::Remove, Some(Content::Live { .. })) => {
+                self.delete(now, key);
+                Ok(())
+            }
+            (Change::Pause(_) | Change::Remove, _) => Err(unknown()),
         }
-        if direction.role(node, replica.mirror) == Role::Mirror {
-            replica.mirror = true;
-        }
-        self.edit(|db| db.write(now, key, &replica))
-    }
-
-    /// Edits a Replica's settings, keeping its path and fields this version
-    /// doesn't know. To move a Replica, remove it and add a new one.
-    pub fn update_replica(
-        &mut self,
-        now: Timestamp,
-        id: ItemId,
-        node: &NodeId,
-        edit: impl FnOnce(&mut Replica),
-    ) -> Result<(), EditError> {
-        let original =
-            self.item(id)?
-                .replicas
-                .remove(node)
-                .ok_or_else(|| EditError::UnknownReplica {
-                    item: id,
-                    node: node.clone(),
-                })?;
-        let mut replica = original.clone();
-        edit(&mut replica);
-        replica.keep_fixed_fields(original);
-        self.edit(|db| db.write(now, replica_key(id, node), &replica))
-    }
-
-    /// Removes a Replica, including one this version can't read. Its files
-    /// stay in place.
-    pub fn remove_replica(
-        &mut self,
-        now: Timestamp,
-        id: ItemId,
-        node: &NodeId,
-    ) -> Result<(), EditError> {
-        let key = replica_key(id, node);
-        if !is_live(self.store.get(&key)) {
-            return Err(EditError::UnknownReplica {
-                item: id,
-                node: node.clone(),
-            });
-        }
-        if let Ok(entry) = self.item(id)
-            && entry.replicas.len() == 1
-            && entry.replicas.contains_key(node)
-        {
-            return Err(EditError::LastReplica { item: id });
-        }
-        self.edit(|db| db.delete(now, key))
     }
 
     /// Publishes this Node's Syncthing device ID and its daemon's user's
@@ -740,7 +710,10 @@ impl ConfigDb {
             None if is_live(self.store.get(&key)) => return Err(EditError::Unreadable(key)),
             None => {}
         }
-        self.edit(|db| db.write(now, key, &info))
+        self.edit(|db| {
+            db.write(now, key, &info);
+            Ok(())
+        })
     }
 
     /// Records that this Node leaves the Fleet, so that no Node syncs with
@@ -755,22 +728,21 @@ impl ConfigDb {
             return Err(EditError::NotJoined);
         }
         let key = departure_key(self.node());
-        self.edit(|db| db.write(now, key, &serde_json::Map::new()))
+        self.edit(|db| {
+            db.write(now, key, &serde_json::Map::new());
+            Ok(())
+        })
     }
 
-    fn item(&self, id: ItemId) -> Result<ItemEntry, EditError> {
-        self.config()
-            .items
-            .remove(&id)
-            .ok_or(EditError::UnknownItem(id))
-    }
-
-    /// Applies `write` unless it would add a Problem. Duplicate names are
-    /// allowed, since names need not be unique.
-    fn edit(&mut self, write: impl FnOnce(&mut Self)) -> Result<(), EditError> {
+    /// Applies `write` unless it fails or would add a Problem. Duplicate
+    /// names are allowed, since names need not be unique.
+    fn edit(
+        &mut self,
+        write: impl FnOnce(&mut Self) -> Result<(), EditError>,
+    ) -> Result<(), EditError> {
         let before = self.config().problems;
         let mut after = self.clone();
-        write(&mut after);
+        write(&mut after)?;
         let added = after.config().problems.into_iter().find(|problem| {
             !matches!(problem, Problem::DuplicateName { .. }) && !before.contains(problem)
         });
@@ -799,6 +771,127 @@ impl ConfigDb {
     fn delete(&mut self, now: Timestamp, key: RecordKey) {
         let hlc = self.clock.tick(now);
         self.store.insert(key, hlc, Content::Deleted);
+    }
+}
+
+/// Shorthands for tests' edits.
+#[cfg(test)]
+impl ConfigDb {
+    fn edit_one(
+        &mut self,
+        now: Timestamp,
+        item: ItemId,
+        node: &NodeId,
+        change: Change,
+    ) -> Result<(), EditError> {
+        let node = node.clone();
+        self.apply(now, &[Edit { item, node, change }])
+    }
+
+    /// Starts `item` with `replica` on `node`, which adopts its files.
+    pub(crate) fn track(
+        &mut self,
+        now: Timestamp,
+        item: ItemId,
+        node: &NodeId,
+        mut replica: Replica,
+    ) -> Result<(), EditError> {
+        replica.adopt = true;
+        self.edit_one(now, item, node, Change::Add(replica))
+    }
+
+    pub(crate) fn add_replica(
+        &mut self,
+        now: Timestamp,
+        item: ItemId,
+        node: &NodeId,
+        replica: Replica,
+    ) -> Result<(), EditError> {
+        self.edit_one(now, item, node, Change::Add(replica))
+    }
+
+    pub(crate) fn remove_replica(
+        &mut self,
+        now: Timestamp,
+        item: ItemId,
+        node: &NodeId,
+    ) -> Result<(), EditError> {
+        self.edit_one(now, item, node, Change::Remove)
+    }
+
+    /// Edits the Replica of `item` on `node`, by removing it and adding it
+    /// again, in one edit.
+    pub(crate) fn update_replica(
+        &mut self,
+        now: Timestamp,
+        item: ItemId,
+        node: &NodeId,
+        edit: impl FnOnce(&mut Replica),
+    ) -> Result<(), EditError> {
+        let mut replica = self
+            .config()
+            .items
+            .get(&item)
+            .and_then(|entry| entry.replicas.get(node))
+            .cloned()
+            .ok_or_else(|| EditError::UnknownReplica {
+                item,
+                node: node.clone(),
+            })?;
+        edit(&mut replica);
+        let edit = |change| Edit {
+            item,
+            node: node.clone(),
+            change,
+        };
+        self.apply(now, &[edit(Change::Remove), edit(Change::Add(replica))])
+    }
+
+    /// Edits every Replica of `item` alike, in one edit.
+    pub(crate) fn update_item(
+        &mut self,
+        now: Timestamp,
+        item: ItemId,
+        edit: impl Fn(&mut Replica),
+    ) -> Result<(), EditError> {
+        let replicas = self
+            .config()
+            .items
+            .remove(&item)
+            .map(|entry| entry.replicas)
+            .unwrap_or_default();
+        let edits: Vec<Edit> = replicas
+            .into_iter()
+            .flat_map(|(node, mut replica)| {
+                edit(&mut replica);
+                [
+                    Edit {
+                        item,
+                        node: node.clone(),
+                        change: Change::Remove,
+                    },
+                    Edit {
+                        item,
+                        node,
+                        change: Change::Add(replica),
+                    },
+                ]
+            })
+            .collect();
+        self.apply(now, &edits)
+    }
+
+    pub(crate) fn untrack(&mut self, now: Timestamp, item: ItemId) -> Result<(), EditError> {
+        let edits: Vec<Edit> = self
+            .replica_nodes(item)
+            .into_iter()
+            .map(|node| Edit {
+                item,
+                node,
+                change: Change::Remove,
+            })
+            .collect();
+        self.apply(now, &edits)
     }
 }
 

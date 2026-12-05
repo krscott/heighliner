@@ -13,14 +13,20 @@ fn node(id: &str) -> NodeId {
     NodeId::new(id).unwrap()
 }
 
-fn replica(p: &str) -> Replica {
-    Replica::new(AbsPath::new(p).unwrap())
+fn with_role(p: &str, role: Role) -> Replica {
+    Replica::new(AbsPath::new(p).unwrap(), "x", role)
+}
+
+fn peer(p: &str) -> Replica {
+    with_role(p, Role::Peer)
 }
 
 fn mirror(p: &str) -> Replica {
-    let mut replica = replica(p);
-    replica.mirror = true;
-    replica
+    with_role(p, Role::Mirror)
+}
+
+fn source(p: &str) -> Replica {
+    with_role(p, Role::Source)
 }
 
 fn t(millis: u64) -> Timestamp {
@@ -43,92 +49,95 @@ fn sync(a: &mut ConfigDb, b: &mut ConfigDb, now: Timestamp) {
     assert_eq!(a.merge(&b_store, now), 0);
 }
 
-fn two_way(name: &str) -> Item {
-    Item::new(name, Direction::TwoWay)
-}
-
-fn one_way(name: &str, source: &str) -> Item {
-    Item::new(
-        name,
-        Direction::OneWay {
-            source: node(source),
-        },
-    )
-}
-
 fn would_cause(problem: Problem) -> Result<(), EditError> {
     Err(EditError::WouldCause(problem))
 }
 
+/// Adds a Replica of `item` on `on`, as the API does.
+fn add(
+    db: &mut ConfigDb,
+    now: Timestamp,
+    item: ItemId,
+    on: &str,
+    p: &str,
+    mirror: bool,
+) -> Result<(), EditError> {
+    let replica = db
+        .config()
+        .new_replica(item, AbsPath::new(p).unwrap(), mirror)
+        .expect("the item exists");
+    db.add_replica(now, item, &node(on), replica)
+}
+
 #[test]
-fn track_and_derive_roles() {
+fn direction_follows_from_the_roles() {
     let mut a = db("a");
-    a.track(
-        t(1),
-        ITEM,
-        one_way("docs", "a"),
-        &node("a"),
-        replica("/srv"),
-    )
-    .unwrap();
-    a.add_replica(t(2), ITEM, &node("b"), replica("/srv"))
-        .unwrap();
+    a.track(t(1), ITEM, &node("a"), source("/srv")).unwrap();
+    add(&mut a, t(2), ITEM, "b", "/srv", false).unwrap();
 
     let config = a.config();
     let entry = &config.items[&ITEM];
     assert_eq!(entry.role(&node("a")), Some(Role::Source));
+    // A new Replica of a one-way Item is a mirror.
     assert_eq!(entry.role(&node("b")), Some(Role::Mirror));
     assert_eq!(entry.role(&node("c")), None);
+    assert_eq!(
+        entry.direction(),
+        Some(Direction::OneWay { source: node("a") })
+    );
     assert_eq!(config.problems, []);
 
-    // The mirror stays a mirror when the Item becomes two-way.
-    a.update_item(t(3), ITEM, |item| item.direction = Direction::TwoWay)
+    // The mirror stays a mirror when the source becomes a peer.
+    a.update_replica(t(3), ITEM, &node("a"), |r| r.role = Role::Peer)
         .unwrap();
     let entry = &a.config().items[&ITEM];
-    assert_eq!(entry.role(&node("a")), Some(Role::Peer));
+    assert_eq!(entry.direction(), Some(Direction::TwoWay));
     assert_eq!(entry.role(&node("b")), Some(Role::Mirror));
+}
+
+#[test]
+fn mixed_roles_are_refused_and_reported() {
+    let mut a = db("a");
+    a.track(t(1), ITEM, &node("a"), source("/x")).unwrap();
+    let mixed = || would_cause(Problem::MixedRoles { item: ITEM });
+    assert_eq!(a.add_replica(t(2), ITEM, &node("b"), peer("/x")), mixed());
+    assert_eq!(a.add_replica(t(2), ITEM, &node("b"), source("/x")), mixed());
+
+    // Merged from Nodes that didn't see each other's Replicas, it's kept.
+    let mut b = db("b");
+    b.add_replica(t(2), ITEM, &node("b"), peer("/x")).unwrap();
+    sync(&mut a, &mut b, t(3));
+    let config = a.config();
+    assert_eq!(config.problems, [Problem::MixedRoles { item: ITEM }]);
+    assert_eq!(config.items[&ITEM].direction(), None);
+    a.update_replica(t(4), ITEM, &node("a"), |r| r.role = Role::Peer)
+        .unwrap();
+    assert_eq!(a.config().problems, []);
 }
 
 #[test]
 fn edits_that_leave_no_sender_are_refused() {
     let mut a = db("a");
     let no_sender = || would_cause(Problem::NoSender { item: ITEM });
-    assert_eq!(
-        a.track(t(1), ITEM, one_way("x", "b"), &node("a"), replica("/x")),
-        no_sender()
-    );
-    assert_eq!(
-        a.track(t(1), ITEM, two_way("x"), &node("a"), mirror("/x")),
-        no_sender()
-    );
+    assert_eq!(a.track(t(1), ITEM, &node("a"), mirror("/x")), no_sender());
 
-    a.track(t(1), ITEM, two_way("x"), &node("a"), replica("/x"))
-        .unwrap();
-    a.add_replica(t(2), ITEM, &node("b"), mirror("/x")).unwrap();
+    a.track(t(1), ITEM, &node("a"), peer("/x")).unwrap();
+    add(&mut a, t(2), ITEM, "b", "/x", true).unwrap();
     assert_eq!(
-        a.update_replica(t(3), ITEM, &node("a"), |r| r.mirror = true),
+        a.update_replica(t(3), ITEM, &node("a"), |r| r.role = Role::Mirror),
         no_sender()
     );
-    let to_one_way = |item: &mut Item| item.direction = Direction::OneWay { source: node("c") };
-    assert_eq!(a.update_item(t(3), ITEM, to_one_way), no_sender());
+    assert_eq!(a.remove_replica(t(3), ITEM, &node("a")), no_sender());
 
-    a.update_item(t(4), ITEM, |item| {
-        item.direction = Direction::OneWay { source: node("b") }
-    })
-    .unwrap();
-    assert_eq!(a.remove_replica(t(5), ITEM, &node("b")), no_sender());
-    a.remove_replica(t(5), ITEM, &node("a")).unwrap();
-    assert_eq!(
-        a.remove_replica(t(6), ITEM, &node("b")),
-        Err(EditError::LastReplica { item: ITEM })
-    );
+    // Removing every Replica untracks the Item instead.
+    a.untrack(t(4), ITEM).unwrap();
+    assert_nothing_tracked(&a.config());
 }
 
 #[test]
 fn edits_that_overlap_are_refused() {
     let mut a = db("a");
-    a.track(t(1), ITEM, two_way("x"), &node("a"), replica("/srv"))
-        .unwrap();
+    a.track(t(1), ITEM, &node("a"), peer("/srv")).unwrap();
     let overlap = || {
         would_cause(Problem::Overlap {
             node: node("a"),
@@ -136,204 +145,162 @@ fn edits_that_overlap_are_refused() {
         })
     };
     assert_eq!(
-        a.track(t(2), OTHER, two_way("y"), &node("a"), replica("/srv/sub")),
+        a.track(t(2), OTHER, &node("a"), peer("/srv/sub")),
         overlap()
     );
-    a.track(t(2), OTHER, two_way("y"), &node("b"), replica("/srv/sub"))
-        .unwrap();
-    assert_eq!(
-        a.add_replica(t(3), OTHER, &node("a"), replica("/")),
-        overlap()
-    );
-    a.add_replica(t(3), OTHER, &node("a"), replica("/other"))
-        .unwrap();
+    a.track(t(2), OTHER, &node("b"), peer("/srv/sub")).unwrap();
+    assert_eq!(add(&mut a, t(3), OTHER, "a", "/", false), overlap());
+    add(&mut a, t(3), OTHER, "a", "/other", false).unwrap();
 }
 
 #[test]
 fn merged_overlap_is_reported_and_editable() {
     let (mut a, mut b) = (db("a"), db("b"));
-    a.track(t(1), ITEM, two_way("x"), &node("a"), replica("/srv"))
-        .unwrap();
-    b.track(t(1), OTHER, two_way("y"), &node("a"), replica("/srv/sub"))
-        .unwrap();
+    a.track(t(1), ITEM, &node("a"), peer("/srv")).unwrap();
+    b.track(t(1), OTHER, &node("a"), peer("/srv/sub")).unwrap();
     sync(&mut a, &mut b, t(2));
     assert_eq!(
         a.config().problems,
-        [Problem::Overlap {
-            node: node("a"),
-            items: [ITEM, OTHER],
-        }]
+        [
+            Problem::DuplicateName {
+                name: "x".into(),
+                items: vec![ITEM, OTHER]
+            },
+            Problem::Overlap {
+                node: node("a"),
+                items: [ITEM, OTHER],
+            }
+        ]
     );
     // Edits that don't add a Problem are still allowed.
-    a.update_replica(t(3), OTHER, &node("a"), |r| r.paused = true)
-        .unwrap();
+    a.apply(
+        t(3),
+        &[Edit {
+            item: OTHER,
+            node: node("a"),
+            change: Change::Pause(true),
+        }],
+    )
+    .unwrap();
+}
+
+#[test]
+fn replicas_that_disagree_are_reported() {
+    let (mut a, mut c) = (db("a"), db("c"));
+    a.track(t(1), ITEM, &node("a"), peer("/x")).unwrap();
+    add(&mut a, t(2), ITEM, "b", "/x", false).unwrap();
+    // c adds its Replica without having seen the others.
+    let mut other = peer("/x");
+    other.name = "y".into();
+    other.excludes = vec![ExcludePattern::new("*.tmp").unwrap()];
+    other.retention_days = NonZeroU32::new(7);
+    c.add_replica(t(3), ITEM, &node("c"), other).unwrap();
+    let disagreement = |setting| Problem::Disagreement {
+        item: ITEM,
+        setting,
+    };
+    // Renaming one Replica alone is refused.
+    assert_eq!(
+        a.update_replica(t(3), ITEM, &node("a"), |r| r.name = "z".into()),
+        would_cause(disagreement(Setting::Name))
+    );
+    sync(&mut a, &mut c, t(4));
+    let config = c.config();
+    assert_eq!(
+        config.problems,
+        [
+            disagreement(Setting::Name),
+            disagreement(Setting::Excludes),
+            disagreement(Setting::Retention),
+        ]
+    );
+    // The Item is shown with the settings most of its Replicas give it.
+    let entry = &config.items[&ITEM];
+    assert_eq!(entry.name(), "x");
+    assert_eq!(entry.excludes(), []);
+    assert_eq!(entry.retention_days(), None);
 }
 
 #[test]
 fn concurrent_edits_last_write_wins() {
     let (mut a, mut b) = (db("a"), db("b"));
-    a.track(t(1), ITEM, two_way("x"), &node("a"), replica("/x"))
-        .unwrap();
+    a.track(t(1), ITEM, &node("a"), peer("/x")).unwrap();
     sync(&mut a, &mut b, t(2));
-    b.update_item(t(20), ITEM, |item| item.name = "from b".into())
+    b.update_item(t(20), ITEM, |r| r.name = "from b".into())
         .unwrap();
-    a.update_item(t(10), ITEM, |item| item.name = "from a".into())
+    a.update_item(t(10), ITEM, |r| r.name = "from a".into())
         .unwrap();
     sync(&mut a, &mut b, t(21));
     assert_eq!(a.config(), b.config());
-    assert_eq!(a.config().items[&ITEM].item.name, "from b");
+    assert_eq!(a.config().items[&ITEM].name(), "from b");
 }
 
 #[test]
-fn concurrent_rename_and_untrack_is_flagged() {
+fn concurrent_removals_untrack_the_item() {
     let (mut a, mut b) = (db("a"), db("b"));
-    a.track(t(1), ITEM, two_way("x"), &node("a"), replica("/x"))
-        .unwrap();
-    sync(&mut a, &mut b, t(2));
-    a.untrack(t(10), ITEM).unwrap();
-    b.update_item(t(20), ITEM, |item| item.name = "renamed".into())
-        .unwrap();
-    sync(&mut a, &mut b, t(21));
-
-    // The rename wins the settings, but the untrack removed the Replicas.
-    let config = a.config();
-    assert_eq!(config.items[&ITEM].item.name, "renamed");
-    assert!(config.items[&ITEM].replicas.is_empty());
-    assert_eq!(
-        config.problems,
-        [
-            Problem::Resurrected { item: ITEM },
-            Problem::NoSender { item: ITEM }
-        ]
-    );
-    a.untrack(t(22), ITEM).unwrap();
-    assert_nothing_tracked(&a.config());
-}
-
-#[test]
-fn unseen_settings_edit_keeps_resurrection_flagged() {
-    let (mut a, mut b) = (db("a"), db("b"));
-    a.track(t(1), ITEM, two_way("x"), &node("a"), replica("/x"))
-        .unwrap();
-    sync(&mut a, &mut b, t(2));
-    b.add_replica(t(5), ITEM, &node("b"), replica("/x"))
-        .unwrap();
-    b.update_item(t(20), ITEM, |item| item.name = "renamed".into())
-        .unwrap();
-    a.untrack(t(10), ITEM).unwrap();
-    sync(&mut a, &mut b, t(21));
-    assert_eq!(b.config().problems, [Problem::Resurrected { item: ITEM }]);
-
-    // The flag stays until someone acts on it.
-    let later = t(21).saturating_add(DAY * 100);
-    b.prune(later, DAY * 30);
-    assert_eq!(b.config().problems, [Problem::Resurrected { item: ITEM }]);
-
-    // An edit that has seen the untrack restores the Item.
-    b.update_item(later, ITEM, |_| {}).unwrap();
-    sync(&mut a, &mut b, later);
-    assert_eq!(a.config().problems, []);
-    assert_eq!(a.config().items[&ITEM].item.name, "renamed");
-}
-
-#[test]
-fn pruning_keeps_the_untrack_a_restore_acknowledged() {
-    let (mut a, mut b) = (db("a"), db("b"));
-    a.track(t(1), ITEM, two_way("x"), &node("a"), replica("/x"))
-        .unwrap();
-    sync(&mut a, &mut b, t(2));
-    b.add_replica(t(5), ITEM, &node("b"), replica("/x"))
-        .unwrap();
-    a.untrack(t(10), ITEM).unwrap();
-    sync(&mut a, &mut b, t(11));
-    a.update_item(t(12), ITEM, |_| {}).unwrap();
-    sync(&mut a, &mut b, t(13));
-
-    // Pruning on a must keep the untrack, or the rename would not have
-    // seen it once b sends it back.
-    let later = t(13).saturating_add(DAY * 31);
-    a.prune(later, DAY * 30);
-    a.update_item(later, ITEM, |item| item.name = "renamed".into())
-        .unwrap();
-    sync(&mut a, &mut b, later);
-    assert_eq!(a.config().problems, []);
-}
-
-#[test]
-fn concurrent_removals_leave_an_item_to_fix() {
-    let (mut a, mut b) = (db("a"), db("b"));
-    a.track(t(1), ITEM, two_way("x"), &node("a"), replica("/x"))
-        .unwrap();
-    a.add_replica(t(2), ITEM, &node("b"), replica("/x"))
-        .unwrap();
+    a.track(t(1), ITEM, &node("a"), peer("/x")).unwrap();
+    add(&mut a, t(2), ITEM, "b", "/x", false).unwrap();
     sync(&mut a, &mut b, t(3));
     a.remove_replica(t(4), ITEM, &node("a")).unwrap();
     b.remove_replica(t(4), ITEM, &node("b")).unwrap();
     sync(&mut a, &mut b, t(5));
-    assert_eq!(a.config().problems, [Problem::NoSender { item: ITEM }]);
-    a.add_replica(t(6), ITEM, &node("a"), replica("/x"))
-        .unwrap();
-    assert_eq!(a.config().problems, []);
+    assert_nothing_tracked(&a.config());
 }
 
 #[test]
-fn edits_keep_fixed_and_unknown_fields() {
-    let future = foreign_store(vec![
-        (
-            item_key(ITEM),
-            live(1, json!({"name": "x", "direction": "two-way", "future": 1})),
+fn pausing_keeps_fixed_and_unknown_fields() {
+    let future = foreign_store(vec![(
+        replica_key(ITEM, &node("a")),
+        live(
+            SCHEMA,
+            json!({"path": "/x", "name": "x", "role": "peer", "future": 2}),
         ),
-        (
-            replica_key(ITEM, &node("a")),
-            live(1, json!({"path": "/x", "future": 2})),
-        ),
-    ]);
+    )]);
     let mut a = db("a");
     a.merge(&future, t(2));
-    a.update_item(t(3), ITEM, |item| *item = two_way("y"))
-        .unwrap();
-    a.update_replica(t(3), ITEM, &node("a"), |r| *r = mirror("/elsewhere"))
-        .unwrap_err();
-    a.update_replica(t(3), ITEM, &node("a"), |r| {
-        *r = replica("/elsewhere");
-        r.paused = true;
-    })
+    a.apply(
+        t(3),
+        &[Edit {
+            item: ITEM,
+            node: node("a"),
+            change: Change::Pause(true),
+        }],
+    )
     .unwrap();
 
-    let fields = |key| match a.store().get(&key).unwrap().latest().1 {
-        Content::Live { fields, .. } => Value::Object(fields.clone()),
-        Content::Deleted => panic!("deleted"),
+    let Content::Live { fields, .. } = a
+        .store()
+        .get(&replica_key(ITEM, &node("a")))
+        .unwrap()
+        .latest()
+        .1
+    else {
+        panic!("deleted");
     };
-    assert_eq!(fields(item_key(ITEM))["name"], "y");
-    assert_eq!(fields(item_key(ITEM))["future"], 1);
-    let replica_fields = fields(replica_key(ITEM, &node("a")));
-    assert_eq!(replica_fields["path"], "/x");
-    assert_eq!(replica_fields["paused"], true);
-    assert_eq!(replica_fields["future"], 2);
+    assert_eq!(fields["path"], "/x");
+    assert_eq!(fields["paused"], true);
+    assert_eq!(fields["future"], 2);
 }
 
 #[test]
 fn edits_after_a_merge_supersede_what_was_merged() {
     let (mut a, mut b) = (db("a"), db("b"));
     // a's wall clock is a minute ahead of b's.
-    a.track(t(60_000), ITEM, two_way("x"), &node("a"), replica("/x"))
-        .unwrap();
+    a.track(t(60_000), ITEM, &node("a"), peer("/x")).unwrap();
     sync(&mut a, &mut b, t(5));
-    b.update_item(t(5), ITEM, |item| item.name = "renamed".into())
+    b.update_item(t(5), ITEM, |r| r.name = "renamed".into())
         .unwrap();
     sync(&mut a, &mut b, t(6));
-    assert_eq!(a.config().items[&ITEM].item.name, "renamed");
+    assert_eq!(a.config().items[&ITEM].name(), "renamed");
 }
 
 #[test]
 fn merge_leaves_out_versions_from_far_ahead() {
     let mut ahead = db("ahead");
     let far = MAX_CLOCK_DRIFT.as_millis() as u64 + 1;
-    ahead
-        .track(t(far), ITEM, two_way("x"), &node("a"), replica("/x"))
-        .unwrap();
+    ahead.track(t(far), ITEM, &node("a"), peer("/x")).unwrap();
     let mut a = db("a");
-    assert_eq!(a.merge(ahead.store(), t(0)), 2);
+    assert_eq!(a.merge(ahead.store(), t(0)), 1);
     assert_nothing_tracked(&a.config());
     assert_eq!(a.merge(ahead.store(), t(1)), 0);
     assert!(a.config().items.contains_key(&ITEM));
@@ -342,8 +309,7 @@ fn merge_leaves_out_versions_from_far_ahead() {
 #[test]
 fn reopening_resumes_after_the_saved_clock_reading() {
     let mut a = db("a");
-    a.track(t(1_000), ITEM, two_way("x"), &node("a"), replica("/x"))
-        .unwrap();
+    a.track(t(1_000), ITEM, &node("a"), peer("/x")).unwrap();
     a.untrack(t(1_001), ITEM).unwrap();
     let reading = a.last_reading();
     // Pruning drops every version, so only the saved reading remains.
@@ -351,10 +317,9 @@ fn reopening_resumes_after_the_saved_clock_reading() {
     assert_eq!(a.store(), &Store::default());
 
     let mut reopened = ConfigDb::resume(node("a"), a.store().clone(), &reading);
-    reopened
-        .track(t(5), OTHER, two_way("y"), &node("a"), replica("/y"))
-        .unwrap();
-    let (hlc, _) = reopened.store().get(&item_key(OTHER)).unwrap().latest();
+    reopened.track(t(5), OTHER, &node("a"), peer("/y")).unwrap();
+    let key = replica_key(OTHER, &node("a"));
+    let (hlc, _) = reopened.store().get(&key).unwrap().latest();
     assert!(*hlc > reading);
 }
 
@@ -422,55 +387,22 @@ fn an_unreadable_node_record_is_not_overwritten() {
 #[test]
 fn reopening_a_store_continues_its_clock() {
     let mut a = db("a");
-    a.track(t(1_000), ITEM, two_way("x"), &node("a"), replica("/x"))
-        .unwrap();
+    a.track(t(1_000), ITEM, &node("a"), peer("/x")).unwrap();
     let mut reopened = ConfigDb::new(node("a"), a.store().clone());
     reopened
-        .update_item(t(5), ITEM, |item| item.name = "renamed".into())
+        .update_item(t(5), ITEM, |r| r.name = "renamed".into())
         .unwrap();
-    assert_eq!(reopened.config().items[&ITEM].item.name, "renamed");
-}
-
-#[test]
-fn replica_unseen_by_untrack_resurrects_the_item() {
-    let (mut a, mut b) = (db("a"), db("b"));
-    a.track(t(1), ITEM, two_way("x"), &node("a"), replica("/x"))
-        .unwrap();
-    sync(&mut a, &mut b, t(2));
-    b.add_replica(t(5), ITEM, &node("b"), replica("/x"))
-        .unwrap();
-    a.untrack(t(10), ITEM).unwrap();
-    sync(&mut a, &mut b, t(11));
-
-    let resurrected = |db: &ConfigDb| {
-        let config = db.config();
-        assert_eq!(config.problems, [Problem::Resurrected { item: ITEM }]);
-        let entry = &config.items[&ITEM];
-        assert_eq!(entry.item.name, "x");
-        assert_eq!(entry.replicas.keys().collect::<Vec<_>>(), [&node("b")]);
-    };
-    resurrected(&a);
-
-    // The Item's settings outlive the Retention Window while it has Replicas.
-    let later = t(11).saturating_add(DAY * 100);
-    a.prune(later, DAY * 30);
-    resurrected(&a);
-
-    // Editing the Item restores it.
-    a.update_item(later, ITEM, |_| {}).unwrap();
-    assert_eq!(a.config().problems, []);
+    assert_eq!(reopened.config().items[&ITEM].name(), "renamed");
 }
 
 #[test]
 fn untrack_removes_every_replica() {
     let mut a = db("a");
-    a.track(t(1), ITEM, two_way("x"), &node("a"), replica("/x"))
-        .unwrap();
-    a.add_replica(t(2), ITEM, &node("b"), replica("/x"))
-        .unwrap();
+    a.track(t(1), ITEM, &node("a"), peer("/x")).unwrap();
+    add(&mut a, t(2), ITEM, "b", "/x", false).unwrap();
     a.untrack(t(3), ITEM).unwrap();
     assert_nothing_tracked(&a.config());
-    assert_eq!(a.untrack(t(4), ITEM), Err(EditError::UnknownItem(ITEM)));
+    assert!(a.replica_nodes(ITEM).is_empty());
     a.prune(t(4).saturating_add(DAY * 31), DAY * 30);
     assert_eq!(a.store(), &Store::default());
 }
@@ -504,74 +436,88 @@ fn unknown_fields_and_kinds_are_preserved() {
         kind: "gadget".into(),
         id: "g".into(),
     };
+    // An older heighliner's Item record is a kind this one doesn't use.
+    let item = RecordKey {
+        kind: "item".into(),
+        id: ITEM.to_string(),
+    };
     let future = foreign_store(vec![
         (
-            item_key(ITEM),
-            live(
-                1,
-                json!({"name": "x", "direction": "two-way", "future": true}),
-            ),
+            item.clone(),
+            live(1, json!({"name": "x", "direction": "two-way"})),
         ),
         (
             replica_key(ITEM, &node("a")),
-            live(1, json!({"path": "/x"})),
+            live(
+                SCHEMA,
+                json!({"path": "/x", "name": "x", "role": "peer", "future": true}),
+            ),
         ),
         (gadget.clone(), live(7, json!({"a": 1}))),
     ]);
 
     let mut a = db("a");
     a.merge(&future, t(2));
-    a.update_item(t(2), ITEM, |item| item.name = "renamed".into())
+    a.update_item(t(2), ITEM, |r| r.name = "renamed".into())
         .unwrap();
 
-    let (_, content) = a.store().get(&item_key(ITEM)).unwrap().latest();
+    let (_, content) = a
+        .store()
+        .get(&replica_key(ITEM, &node("a")))
+        .unwrap()
+        .latest();
     assert_eq!(
         content,
         &live(
-            1,
+            SCHEMA,
             json!({
+                "path": "/x",
                 "name": "renamed",
-                "direction": "two-way",
+                "role": "peer",
                 "excludes": [],
                 "paused": false,
+                "adopt": false,
                 "future": true,
             })
         )
     );
     assert_eq!(a.store().get(&gadget), future.get(&gadget));
+    assert_eq!(a.store().get(&item), future.get(&item));
 }
 
 #[test]
 fn unreadable_records_are_kept_but_not_used() {
-    for item in [
-        live(SCHEMA + 1, json!({"name": "x", "direction": "two-way"})),
-        live(1, json!({"name": "x", "direction": "n-way"})),
+    for replica in [
         live(
-            1,
-            json!({"name": "x", "direction": "two-way", "excludes": ["(?d)x"]}),
+            SCHEMA + 1,
+            json!({"path": "/x", "name": "x", "role": "peer"}),
+        ),
+        // Written before Replicas held their Item's settings.
+        live(1, json!({"path": "/x"})),
+        live(SCHEMA, json!({"path": "/x", "name": "x", "role": "n-way"})),
+        live(
+            SCHEMA,
+            json!({"path": "/x", "name": "x", "role": "peer", "excludes": ["(?d)x"]}),
         ),
     ] {
-        let future = foreign_store(vec![
-            (item_key(ITEM), item),
-            (
-                replica_key(ITEM, &node("a")),
-                live(1, json!({"path": "/x"})),
-            ),
-        ]);
+        let future = foreign_store(vec![(replica_key(ITEM, &node("a")), replica)]);
         let mut a = db("a");
         a.merge(&future, t(2));
         let config = a.config();
         assert!(config.items.is_empty());
         assert!(matches!(
             config.problems.as_slice(),
-            [
-                Problem::Unreadable { .. },
-                Problem::Orphaned { item: ITEM, .. }
-            ]
+            [Problem::Unreadable { .. }]
         ));
+        assert_eq!(config.unusable_on(&node("a")), BTreeSet::from([ITEM]));
+        let pause = Edit {
+            item: ITEM,
+            node: node("a"),
+            change: Change::Pause(true),
+        };
         assert_eq!(
-            a.update_item(t(2), ITEM, |_| {}),
-            Err(EditError::UnknownItem(ITEM))
+            a.apply(t(2), &[pause]),
+            Err(EditError::Unreadable(replica_key(ITEM, &node("a"))))
         );
         a.untrack(t(2), ITEM).unwrap();
         assert_nothing_tracked(&a.config());
@@ -581,41 +527,34 @@ fn unreadable_records_are_kept_but_not_used() {
 #[test]
 fn non_canonical_keys_are_unreadable() {
     let upper = ItemId::from_u128(0xabcdef).to_string().to_uppercase();
-    let future = foreign_store(vec![
-        (
-            RecordKey {
-                kind: ITEM_KIND.into(),
-                id: upper.clone(),
-            },
-            live(1, json!({"name": "x", "direction": "two-way"})),
-        ),
-        (
-            RecordKey {
-                kind: REPLICA_KIND.into(),
-                id: format!("{upper}/a"),
-            },
-            live(1, json!({"path": "/x"})),
-        ),
-    ]);
+    let future = foreign_store(vec![(
+        RecordKey {
+            kind: REPLICA_KIND.into(),
+            id: format!("{upper}/a"),
+        },
+        live(SCHEMA, json!({"path": "/x", "name": "x", "role": "peer"})),
+    )]);
     let config = Config::new(&future);
     assert!(config.items.is_empty());
-    assert_eq!(config.problems.len(), 2);
-    assert!(
-        config
-            .problems
-            .iter()
-            .all(|p| matches!(p, Problem::Unreadable { .. }))
-    );
+    assert!(matches!(
+        config.problems.as_slice(),
+        [Problem::Unreadable { .. }]
+    ));
 }
 
 #[test]
 fn excludes_are_validated_when_set() {
     assert!(ExcludePattern::new("(?d)*").is_err());
-    let mut item = two_way("x");
-    item.excludes = vec![ExcludePattern::new("*.tmp").unwrap()];
-    let mut a = db("a");
-    a.track(t(1), ITEM, item, &node("a"), replica("/x"))
-        .unwrap();
+    let mut replica = peer("/x");
+    replica.excludes = vec![ExcludePattern::new("*.tmp").unwrap()];
+    db("a").track(t(1), ITEM, &node("a"), replica).unwrap();
+}
+
+#[test]
+fn most_common_prefers_the_least_of_equals() {
+    assert_eq!(most_common([2, 1, 2, 1].iter()), Some(&1));
+    assert_eq!(most_common([3, 1, 3].iter()), Some(&3));
+    assert_eq!(most_common(std::iter::empty::<&u8>()), None);
 }
 
 // Simulation: random edits on random Nodes with skewed clocks, interleaved
@@ -623,6 +562,7 @@ fn excludes_are_validated_when_set() {
 
 const NODES: [&str; 3] = ["a", "b", "c"];
 const PATHS: [&str; 4] = ["/a", "/a/b", "/c", "/d"];
+const ROLES: [Role; 3] = [Role::Source, Role::Mirror, Role::Peer];
 
 #[derive(Clone, Debug)]
 enum Op {
@@ -630,16 +570,11 @@ enum Op {
         item: u8,
         node: usize,
         path: usize,
-        one_way: bool,
-        mirror: bool,
+        role: usize,
     },
     Rename {
         item: u8,
         name: u8,
-    },
-    SetDirection {
-        item: u8,
-        source: Option<usize>,
     },
     PauseItem {
         item: u8,
@@ -657,7 +592,7 @@ enum Op {
     UpdateReplica {
         item: u8,
         node: usize,
-        mirror: bool,
+        role: usize,
         paused: bool,
     },
     RemoveReplica {
@@ -680,24 +615,17 @@ fn arb_op() -> impl Strategy<Value = Op> {
     let item = 0..3u8;
     let node = 0..NODES.len();
     let path = 0..PATHS.len();
+    let role = 0..ROLES.len();
     prop_oneof![
-        (
-            item.clone(),
-            node.clone(),
-            path.clone(),
-            any::<bool>(),
-            any::<bool>()
-        )
-            .prop_map(|(item, node, path, one_way, mirror)| Op::Track {
+        (item.clone(), node.clone(), path.clone(), role.clone()).prop_map(
+            |(item, node, path, role)| Op::Track {
                 item,
                 node,
                 path,
-                one_way,
-                mirror
-            }),
+                role
+            }
+        ),
         (item.clone(), 0..2u8).prop_map(|(item, name)| Op::Rename { item, name }),
-        (item.clone(), prop::option::of(node.clone()))
-            .prop_map(|(item, source)| Op::SetDirection { item, source }),
         (item.clone(), any::<bool>()).prop_map(|(item, paused)| Op::PauseItem { item, paused }),
         item.clone().prop_map(|item| Op::Untrack { item }),
         (item.clone(), node.clone(), path, any::<bool>()).prop_map(|(item, node, path, mirror)| {
@@ -708,14 +636,14 @@ fn arb_op() -> impl Strategy<Value = Op> {
                 mirror,
             }
         }),
-        (item.clone(), node.clone(), any::<bool>(), any::<bool>()).prop_map(
-            |(item, node, mirror, paused)| Op::UpdateReplica {
+        (item.clone(), node.clone(), role, any::<bool>()).prop_map(|(item, node, role, paused)| {
+            Op::UpdateReplica {
                 item,
                 node,
-                mirror,
-                paused
+                role,
+                paused,
             }
-        ),
+        }),
         (item, node.clone()).prop_map(|(item, node)| Op::RemoveReplica { item, node }),
         node.prop_map(|to| Op::Sync { to }),
         (0..20u64).prop_map(|window| Op::Prune { window }),
@@ -741,38 +669,23 @@ fn apply(dbs: &mut [ConfigDb], on: usize, now: impl Fn(usize) -> Timestamp, op: 
             item,
             node,
             path,
-            one_way,
-            mirror,
+            role,
         } => {
-            let direction = if one_way {
-                Direction::OneWay {
-                    source: nodes[node].clone(),
-                }
+            let new = Replica::new(
+                AbsPath::new(PATHS[path]).unwrap(),
+                format!("item {item}"),
+                ROLES[role],
+            );
+            if db.replica_nodes(item_id(item)).is_empty() {
+                db.track(at, item_id(item), &nodes[node], new)
             } else {
-                Direction::TwoWay
-            };
-            let mut new = replica(PATHS[path]);
-            new.mirror = mirror;
-            db.track(
-                at,
-                item_id(item),
-                Item::new(format!("item {item}"), direction),
-                &nodes[node],
-                new,
-            )
+                Ok(())
+            }
         }
         Op::Rename { item, name } => {
-            db.update_item(at, item_id(item), |i| i.name = format!("name {name}"))
+            db.update_item(at, item_id(item), |r| r.name = format!("name {name}"))
         }
-        Op::SetDirection { item, source } => db.update_item(at, item_id(item), |i| {
-            i.direction = match source {
-                Some(source) => Direction::OneWay {
-                    source: nodes[source].clone(),
-                },
-                None => Direction::TwoWay,
-            }
-        }),
-        Op::PauseItem { item, paused } => db.update_item(at, item_id(item), |i| i.paused = paused),
+        Op::PauseItem { item, paused } => db.update_item(at, item_id(item), |r| r.paused = paused),
         Op::Untrack { item } => db.untrack(at, item_id(item)),
         Op::AddReplica {
             item,
@@ -780,17 +693,19 @@ fn apply(dbs: &mut [ConfigDb], on: usize, now: impl Fn(usize) -> Timestamp, op: 
             path,
             mirror,
         } => {
-            let mut new = replica(PATHS[path]);
-            new.mirror = mirror;
-            db.add_replica(at, item_id(item), &nodes[node], new)
+            let path = AbsPath::new(PATHS[path]).unwrap();
+            match db.config().new_replica(item_id(item), path, mirror) {
+                Some(new) => db.add_replica(at, item_id(item), &nodes[node], new),
+                None => Ok(()),
+            }
         }
         Op::UpdateReplica {
             item,
             node,
-            mirror,
+            role,
             paused,
         } => db.update_replica(at, item_id(item), &nodes[node], |r| {
-            r.mirror = mirror;
+            r.role = ROLES[role];
             r.paused = paused;
         }),
         Op::RemoveReplica { item, node } => db.remove_replica(at, item_id(item), &nodes[node]),
@@ -859,8 +774,7 @@ fn run(nodes: usize, skew: u64, steps: &[Step]) -> Result<Vec<ConfigDb>, TestCas
 fn check_valid(store: &Store) -> Result<Config, TestCaseError> {
     let config = Config::new(store);
 
-    // Every live, readable Replica record is either in the configuration or
-    // reported as orphaned.
+    // Every live Replica record is in the configuration.
     for (key, record) in store.records() {
         if key.kind != REPLICA_KIND || !is_live(Some(record)) {
             continue;
@@ -870,31 +784,30 @@ fn check_valid(store: &Store) -> Result<Config, TestCaseError> {
             .items
             .get(&item)
             .is_some_and(|entry| entry.replicas.contains_key(&node));
-        let orphaned = config.problems.contains(&Problem::Orphaned {
-            item,
-            node: node.clone(),
-        });
-        prop_assert!(listed != orphaned, "{key:?}");
+        prop_assert!(listed, "{key:?}");
     }
 
     for (id, entry) in &config.items {
-        let roles: Vec<Role> = entry
-            .replicas
-            .iter()
-            .map(|(node, r)| entry.item.direction.role(node, r.mirror))
-            .collect();
-        let count = |role| roles.iter().filter(|r| **r == role).count();
-        match &entry.item.direction {
-            Direction::OneWay { .. } => {
-                prop_assert!(count(Role::Source) <= 1);
-                prop_assert_eq!(count(Role::Peer), 0);
-            }
-            Direction::TwoWay => prop_assert_eq!(count(Role::Source), 0),
-        }
-        if count(Role::Source) + count(Role::Peer) == 0 {
-            let no_sender = Problem::NoSender { item: *id };
-            prop_assert!(config.problems.contains(&no_sender));
-        }
+        prop_assert!(!entry.replicas.is_empty());
+        let count = |role| {
+            entry
+                .replicas
+                .values()
+                .filter(|replica| replica.role == role)
+                .count()
+        };
+        let has = |problem: Problem| config.problems.contains(&problem);
+        let (sources, peers) = (count(Role::Source), count(Role::Peer));
+        let mixed = sources > 1 || (sources == 1 && peers > 0);
+        prop_assert_eq!(has(Problem::MixedRoles { item: *id }), mixed);
+        prop_assert_eq!(entry.direction().is_none(), mixed);
+        prop_assert_eq!(has(Problem::NoSender { item: *id }), sources + peers == 0);
+        let names: BTreeSet<&str> = entry.replicas.values().map(|r| r.name.as_str()).collect();
+        let disagreement = Problem::Disagreement {
+            item: *id,
+            setting: Setting::Name,
+        };
+        prop_assert_eq!(has(disagreement), names.len() > 1);
     }
 
     for (a, a_entry) in &config.items {
@@ -915,12 +828,6 @@ fn check_valid(store: &Store) -> Result<Config, TestCaseError> {
                     prop_assert!(config.problems.contains(&overlap));
                 }
             }
-        }
-    }
-
-    for problem in &config.problems {
-        if let Problem::Resurrected { item } = problem {
-            prop_assert!(config.items.contains_key(item));
         }
     }
     Ok(config)

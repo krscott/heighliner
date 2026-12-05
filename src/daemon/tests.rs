@@ -2,7 +2,7 @@ use axum::Router;
 use axum::routing::get;
 
 use super::*;
-use crate::model::{AbsPath, Direction, Item, ItemId, Replica, ReplicaState};
+use crate::model::{AbsPath, ItemId, Replica, ReplicaState, Role};
 use crate::tailscale::UserId;
 use crate::tailscale::fake::{Fake, device};
 
@@ -36,15 +36,19 @@ async fn reopen(api: Fake, dir: &std::path::Path) -> Result<Daemon<Fake>, Error>
     Daemon::open(api, dir, 1).await
 }
 
+/// A peer of `ITEM` named as every test's Replicas name it.
+fn replica(at: AbsPath) -> Replica {
+    Replica::new(at, "docs", Role::Peer)
+}
+
 fn track(daemon: &Daemon<Fake>, name: &str) {
     let mut db = daemon.db().lock().unwrap();
     let node = db.node().clone();
     db.track(
         Timestamp::now(),
         ITEM,
-        Item::new(name, Direction::TwoWay),
         &node,
-        Replica::new(AbsPath::new("/srv/x").unwrap()),
+        Replica::new(AbsPath::new("/srv/x").unwrap(), name, Role::Peer),
     )
     .unwrap();
 }
@@ -71,11 +75,13 @@ async fn daemons_pull_each_others_records() {
     b.db()
         .lock()
         .unwrap()
-        .update_item(Timestamp::now(), ITEM, |item| item.name = "renamed".into())
+        .update_item(Timestamp::now(), ITEM, |replica| {
+            replica.name = "renamed".into()
+        })
         .unwrap();
     a.pull_round().await.unwrap();
     assert_eq!(
-        a.db().lock().unwrap().config().items[&ITEM].item.name,
+        a.db().lock().unwrap().config().items[&ITEM].name(),
         "renamed"
     );
 }
@@ -329,9 +335,8 @@ async fn the_daemon_drives_syncthing() {
         db.track(
             Timestamp::now(),
             ITEM,
-            Item::new("docs", Direction::TwoWay),
             &node,
-            Replica::new(syncthing.dir("docs")),
+            Replica::new(syncthing.dir("docs"), "docs", Role::Peer),
         )
         .unwrap();
     }
@@ -366,7 +371,7 @@ async fn the_daemon_remembers_when_replicas_were_current() {
             .with_driver(syncthing.driver.clone())
     };
     let elsewhere = NodeId::new("n-elsewhere").unwrap();
-    let sender = || Replica::new(AbsPath::new("/srv/docs").unwrap());
+    let sender = || replica(AbsPath::new("/srv/docs").unwrap());
     let daemon = open().await;
     {
         let mut db = daemon.db().lock().unwrap();
@@ -374,9 +379,8 @@ async fn the_daemon_remembers_when_replicas_were_current() {
         db.track(
             Timestamp::now(),
             ITEM,
-            Item::new("docs", Direction::TwoWay),
             &me,
-            Replica::new(syncthing.dir("docs")),
+            Replica::new(syncthing.dir("docs"), "docs", Role::Peer),
         )
         .unwrap();
     }
@@ -449,13 +453,8 @@ async fn the_daemon_remembers_when_replicas_were_current() {
         db.add_replica(Timestamp::now(), ITEM, &elsewhere, sender())
             .unwrap();
         db.remove_replica(Timestamp::now(), ITEM, &me).unwrap();
-        db.add_replica(
-            Timestamp::now(),
-            ITEM,
-            &me,
-            Replica::new(syncthing.dir("moved")),
-        )
-        .unwrap();
+        db.add_replica(Timestamp::now(), ITEM, &me, replica(syncthing.dir("moved")))
+            .unwrap();
         db.remove_replica(Timestamp::now(), ITEM, &elsewhere)
             .unwrap();
     }
@@ -491,12 +490,11 @@ async fn a_replica_added_again_is_checked_afresh() {
         db.track(
             Timestamp::now(),
             ITEM,
-            Item::new("docs", Direction::TwoWay),
             &elsewhere,
-            Replica::new(AbsPath::new("/srv/docs").unwrap()),
+            Replica::new(AbsPath::new("/srv/docs").unwrap(), "docs", Role::Peer),
         )
         .unwrap();
-        db.add_replica(Timestamp::now(), ITEM, &me, Replica::new(at.clone()))
+        db.add_replica(Timestamp::now(), ITEM, &me, replica(at.clone()))
             .unwrap();
     }
     daemon.pull_round().await.unwrap();
@@ -514,7 +512,7 @@ async fn a_replica_added_again_is_checked_afresh() {
         .db()
         .lock()
         .unwrap()
-        .add_replica(Timestamp::now(), ITEM, &me, Replica::new(at.clone()))
+        .add_replica(Timestamp::now(), ITEM, &me, replica(at.clone()))
         .unwrap();
     let round = daemon.pull_round().await.unwrap();
     assert_eq!(
@@ -539,9 +537,8 @@ async fn the_daemon_collects_keeps_and_swaps_data_conflicts() {
         db.track(
             Timestamp::now(),
             ITEM,
-            Item::new("docs", Direction::TwoWay),
             &me,
-            Replica::new(at.clone()),
+            Replica::new(at.clone(), "docs", Role::Peer),
         )
         .unwrap();
     }
@@ -624,7 +621,7 @@ async fn status_shows_the_other_nodes_states_as_last_read() {
                 Timestamp::now(),
                 ITEM,
                 &b_node,
-                Replica::new(AbsPath::new("/srv/b").unwrap()),
+                replica(AbsPath::new("/srv/b").unwrap()),
             )
             .unwrap();
         let mut replicas = b.replicas.lock().unwrap();
@@ -743,9 +740,8 @@ async fn conflicts_are_listed_and_kept_through_the_api() {
         db.track(
             Timestamp::now(),
             ITEM,
-            Item::new("docs", Direction::TwoWay),
             &me,
-            Replica::new(at.clone()),
+            Replica::new(at.clone(), "docs", Role::Peer),
         )
         .unwrap();
     }
@@ -827,7 +823,7 @@ async fn an_item_is_fully_replicated_only_while_every_replica_is_seen_current() 
             Timestamp::now(),
             ITEM,
             &b_node,
-            Replica::new(AbsPath::new("/srv/b").unwrap()),
+            replica(AbsPath::new("/srv/b").unwrap()),
         )
         .unwrap();
     a.pull_round().await.unwrap();
@@ -874,7 +870,7 @@ async fn an_item_is_fully_replicated_only_while_every_replica_is_seen_current() 
             Timestamp::now(),
             ITEM,
             &c_node,
-            Replica::new(AbsPath::new("/srv/c").unwrap()),
+            replica(AbsPath::new("/srv/c").unwrap()),
         )
         .unwrap();
     let mut with_c = a_senders;
@@ -962,9 +958,8 @@ async fn status_flags_shared_names_and_names_nodes_to_upgrade() {
         db.track(
             Timestamp::now(),
             ItemId::from_u128(2),
-            Item::new("docs", Direction::TwoWay),
             &node,
-            Replica::new(AbsPath::new("/srv/y").unwrap()),
+            Replica::new(AbsPath::new("/srv/y").unwrap(), "docs", Role::Peer),
         )
         .unwrap();
     }

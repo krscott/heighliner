@@ -433,6 +433,14 @@ async fn pages_offer_their_actions() {
     merge(&nas_db);
     daemon.api().pause_item("docs", false).await.unwrap();
     assert_eq!(item_buttons(&daemon).await, ["Pause"]);
+
+    // Held only by a departed Node, it can be neither paused nor resumed.
+    daemon
+        .api()
+        .remove_replica("docs", "n-laptop")
+        .await
+        .unwrap();
+    assert!(item_buttons(&daemon).await.is_empty());
 }
 
 #[tokio::test]

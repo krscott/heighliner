@@ -597,9 +597,9 @@ async fn item<T: LocalApi + Clone>(State(api): State<Api<T>>, Path(id): Path<Str
         }
         p { (replication(now, &item.replication)) }
         div.actions {
-            // As far as the Replicas on Nodes that haven't departed go, which
-            // are the ones that can be paused: so both when it is partly
-            // paused, and neither when only departed Nodes hold it.
+            // Only Replicas on Nodes that haven't departed can be paused or
+            // resumed: Pause if any of them is running, Resume if any is
+            // paused.
             @for paused in [false, true] {
                 @if item.replicas.iter().any(|replica| !replica.departed && replica.paused == paused) {
                     (pause_button(&actions::item_paused(item.id), paused, &item_href(item.id)))

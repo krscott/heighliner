@@ -3,10 +3,13 @@
 //! between Nodes, and takes Remote Input from the web UI.
 
 pub mod api;
+mod atomic;
 pub mod auth;
+pub mod backup;
 pub mod bluetooth;
 pub mod cli;
 pub mod config;
+pub mod config_file;
 pub mod daemon;
 pub mod discovery;
 pub mod hlc;

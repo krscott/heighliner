@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bluetooth::Address;
 use crate::hlc::Timestamp;
-use crate::model::{ItemId, NodeId, ReplicaState, Role};
+use crate::model::{AbsPath, Direction, ItemId, NodeId, ReplicaState, Role};
 
 /// `path`, absolute, with `.` and empty components dropped. A `..` is
 /// kept, since resolving it by name alone would be wrong after a symlink;
@@ -25,6 +25,21 @@ pub fn normalize(path: &str) -> String {
         .filter(|part| !part.is_empty() && *part != ".")
         .collect();
     format!("/{}", parts.join("/"))
+}
+
+/// `path` written as a Replica's path is: absolute and normalized, without
+/// a `..`, which only the Node the path is on can resolve.
+pub fn replica_path(path: &str) -> Result<AbsPath, String> {
+    if !path.starts_with('/') {
+        return Err(format!("{path} isn't absolute"));
+    }
+    let path = normalize(path);
+    if path.split('/').any(|part| part == "..") {
+        return Err(format!(
+            "{path} has a .. in it, which only its Node can resolve; give the path without it"
+        ));
+    }
+    AbsPath::new(path).map_err(|error| error.to_string())
 }
 
 /// This Node's view of the Fleet's configuration.
@@ -114,22 +129,41 @@ impl Default for Replication {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemStatus {
     pub id: ItemId,
+    /// Its name, as most of its Replicas give it, as for its excludes and
+    /// retention.
     pub name: String,
-    /// The source's Node, for a one-way Item.
-    pub source: Option<NodeId>,
+    /// Its Direction, unless its Replicas' Roles fit neither.
+    pub direction: Option<Direction>,
     pub excludes: Vec<String>,
+    /// Whether every Replica is paused, leaving out a Departed Node's
+    /// unless only those are left.
     pub paused: bool,
     pub retention_days: Option<NonZeroU32>,
-    /// Whether it was untracked, then brought back by an edit made
-    /// without seeing that.
+    /// Whether its Replicas give it different settings, or Roles that
+    /// don't fit together; the problems say how.
     #[serde(default)]
-    pub resurrected: bool,
+    pub inconsistent: bool,
     /// Whether another Item has its name.
     #[serde(default)]
     pub duplicate_name: bool,
     #[serde(default)]
     pub replication: Replication,
     pub replicas: Vec<ReplicaStatus>,
+}
+
+impl ItemStatus {
+    /// Why it has no Direction, for one that has none.
+    pub fn no_direction(&self) -> &'static str {
+        if self
+            .replicas
+            .iter()
+            .all(|replica| replica.role == Role::Mirror)
+        {
+            "no replica sends"
+        } else {
+            "roles that don't fit together"
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,7 +173,7 @@ pub struct ReplicaStatus {
     pub node_name: Option<String>,
     pub path: String,
     pub role: Role,
-    /// Whether the Replica itself is paused; its Item may be too.
+    /// Whether the Replica is paused.
     pub paused: bool,
     /// Whether its Node left the Fleet.
     #[serde(default)]

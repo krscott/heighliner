@@ -23,9 +23,9 @@ _Avoid_: Removed node, dead node
 ## Data
 
 **Item**:
-A directory tree that the Fleet tracks, with a permanent identity and an
-editable name; names are not guaranteed unique. It may exclude some of its
-contents, which is also how a single file is tracked.
+A directory tree that the Fleet tracks, with a permanent identity. Its
+Replicas give it a name, which is not guaranteed unique, and may exclude some
+of its contents, which is also how a single file is tracked.
 _Avoid_: Tracked Item, share, folder, resource, sync
 
 **Replica**:
@@ -39,7 +39,8 @@ _Avoid_: Mode, direction
 
 **Direction**:
 Whether an Item is **one-way** (one source; every other Replica is a mirror)
-or **two-way** (one or more peers and any number of mirrors).
+or **two-way** (one or more peers and any number of mirrors). It follows from
+the Roles of the Item's Replicas.
 _Avoid_: Sync mode, sync type
 
 ## Replication state
@@ -72,6 +73,23 @@ How long Displaced Versions and the losing side of a Data Conflict are kept and
 can be restored.
 _Avoid_: TTL, grace period
 
+## Backups
+
+**Backup**:
+Snapshots of chosen paths on a Node, taken with restic on a schedule and kept
+at each of its Destinations, where the Node can add snapshots but not delete
+them. Declared in the Node's config file.
+_Avoid_: Archive, sync (a Backup keeps history; replication doesn't)
+
+**Destination**:
+A directory on a Node, written `node:path`, holding a restic repository for
+each Node whose Backups name it.
+_Avoid_: Target, remote
+
+**Receiver**:
+A Node serving its Destinations to the Nodes whose Backups name them.
+_Avoid_: Backup server
+
 ## Peripherals
 
 **Peripheral**:
@@ -95,7 +113,10 @@ _Avoid_: Remote control, remote desktop (implies the screen), KVM, virtual keybo
 
 - An **Item** has one or more **Replicas**; each **Replica** is on exactly one **Node** and has exactly one **Role**.
 - Tracking a path creates an **Item** with its first **Replica**; syncing it somewhere adds another **Replica**.
-- An **Item**'s **Direction** limits which **Roles** its **Replicas** may have: a source exists only in a one-way **Item**, and a peer only in a two-way one.
+- An **Item** exists while it has a **Replica**; removing its last **Replica** untracks it.
+- Each **Replica** gives its **Item** a name, excludes and retention, which every **Replica** of the **Item** should give alike; where they differ, each **Node** uses its own.
+- An **Item**'s **Direction** follows from its **Replicas**' **Roles**; a source alongside another **Replica** that sends fits neither **Direction**.
+- Each **Node** declares its **Replicas** in its own config file, and only that **Node** edits them, except that any **Node** may remove a **Departed Node**'s.
 - The **Replicas** of a **Departed Node** stay until they are removed explicitly.
 - Removing a **Replica** or untracking an **Item** never deletes files.
 - Every data movement is ongoing replication between **Replicas**; there is no one-shot copy or move.

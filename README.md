@@ -7,9 +7,10 @@ touchpad and keyboard. See [GLOSSARY.md](GLOSSARY.md) for the vocabulary
 and [docs/adr](docs/adr) for the foundational decisions.
 
 Each Node runs a heighliner daemon and a Syncthing instance that heighliner
-configures completely. Nodes find each other over Tailscale, share the Fleet's
-configuration, and keep accepting edits while they can't reach each other.
-Syncthing only talks over the tailnet.
+configures completely. Each Node declares its Replicas in a config file of its
+own, and Nodes find each other over Tailscale and share what they declare.
+Replication keeps going while Nodes can't reach each other. Syncthing only
+talks over the tailnet.
 
 ## Install
 
@@ -38,9 +39,10 @@ Heighliner ships as a NixOS module. Add it to each Node's configuration:
 ```
 
 Heighliner and Syncthing run as `user`, and only that user's Tailscale devices
-can use them. The module opens heighliner's port (7130) and Syncthing's (22000)
-on `tailscale0` only. See [nix/module.nix](nix/module.nix) for the other
-options, such as `retentionDays`.
+can use them. The module opens heighliner's ports (7130, and 7131 for
+[Backups](#backups)) and Syncthing's (22000) on `tailscale0` only. See
+[nix/module.nix](nix/module.nix) for the other options, such as
+`retentionDays`.
 
 ## Tailscale setup
 
@@ -52,7 +54,7 @@ options, such as `retentionDays`.
 
   ```json
   "grants": [
-    { "src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["tcp:7130", "tcp:22000"] }
+    { "src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["tcp:7130", "tcp:7131", "tcp:22000"] }
   ]
   ```
 
@@ -128,6 +130,98 @@ oldest confirmation instead. Files that sync replaced or deleted are kept in
 each Replica's `.stversions`, and the other side of each Data Conflict in its
 `.heighliner`, for the Retention Window (30 days by default).
 
+## Config file
+
+Each Node's Replicas and [Backups](#backups) are declared in its config file,
+TOML at `services.heighliner.configFile` (`/var/lib/heighliner/config.toml` by
+default). It's the source of truth for them: the daemon rereads
+it when it changes, and the CLI and web UI edit it, on any Node, by asking the
+Node that owns the Replica to edit its own file. Edits keep the file's comments
+and order.
+
+```toml
+[replicas.0f8fad5b-d9cb-469f-a165-70867728950e]  # the Item's ID
+name = "docs"
+path = "~/docs"          # absolute, or under the user's home
+role = "peer"            # source, peer or mirror
+excludes = ["*.tmp"]     # optional
+paused = true            # optional
+retention_days = 90      # optional; the Retention Window otherwise
+adopt = true             # optional; may start where files already are
+```
+
+An Item's name, excludes and retention come from its Replicas, and its
+direction from their roles: one-way with one `source` and the rest `mirror`,
+two-way with `peer`s and any `mirror`s. When the Nodes' files disagree,
+`status` and the web UI say so. A file the daemon can't read, or a missing one,
+keeps the Node's Replicas as they were and shows up in `status`; until it's
+fixed, edits to it are refused.
+
+The file may be a symlink, say into a checkout of your configuration. An edit
+writes a new file beside its target and renames it over the target, so the
+user heighliner runs as must be able to write both the file and its directory.
+If the file doesn't exist when the daemon starts, the daemon writes it after its
+first pull of the other Nodes' records, from its saved state and what the Nodes
+it reached know of its Replicas, so a Node whose state directory was lost gets
+its Replicas back; until then, its Replicas can't be edited. A change to the file
+takes effect once two reads, two seconds apart, find it the same, so a file
+caught halfway through being saved isn't used, and an edit from the CLI or web
+UI is refused while a change is still being read.
+
+## Backups
+
+Replication copies a deletion to every Replica, so Backups keep history: restic
+snapshots of a Node's paths, kept on the Nodes it names. Each is declared in the
+config file of the Node it backs up, keyed by its name:
+
+```toml
+[backups.docs]
+paths = ["~/docs", "/srv/db-dumps"]  # absolute, or under the user's home
+destinations = ["nas:/srv/backups"]   # node:path, by machine name
+excludes = ["*.tmp"]                  # optional; restic exclude patterns
+hook = "/run/current-system/sw/bin/dump-db"  # optional; runs before each
+schedule = "daily"                    # optional; a systemd calendar event
+```
+
+A Node named as a Destination, the Node itself included, is its Receiver: it
+serves a restic repository there for each Node that backs up to it,
+`/srv/backups/<node ID>`, append-only, so the Node backing up can add snapshots
+but can't delete them. A Destination's path may only have letters, digits, `/`,
+`-`, `_`, `.` and `~`. The directory must exist and be writable by heighliner's
+user on the Receiver. It isn't made, and a repository that a Node has used isn't
+made again, since either may be on a disk that isn't mounted. So name a
+directory on the disk, not its mount point, and don't have it made at boot, as
+`systemd.tmpfiles.rules` would. To start a repository afresh where one is gone,
+take its Destination out of the Node's Backups for a few minutes, then put it
+back. A repository with keys but no `config`, as when making it stopped
+partway or its `config` was lost, can't be made again: restic says it "already
+contains keys". Restore its `config` from a copy if there is one; otherwise
+move the repository's directory aside on the Receiver, keeping it in case a copy
+of its `config` turns up, and a new one will be made. The Receiver marks each
+repository with a `.heighliner-repository` file, and snapshots leave out
+directories holding one, so no Node backs up the repositories it keeps, even
+once no Backup sends to them.
+
+A Backup first runs as soon as it's declared, then at each Destination whenever
+its schedule has come due since its last try there ended, so a Node that was off
+catches up when it starts. A Destination added later is tried at once. A
+Destination missed is tried again a minute later, then after twice as long each
+time, up to an hour. If the hook fails or takes over an hour, no snapshot is
+taken. When the hook exits, takes over an hour, or its run is stopped, whatever
+it started in its process group is stopped too. A run whose Backup is changed
+or removed is stopped. Each snapshot is tagged
+`heighliner-backup=<name>` and has the Node's ID as its host. The daemon logs
+each run.
+
+restic and the hook run as heighliner's user, in its service's sandbox, which
+can only reach the tailnet. Files that user can't read are left out of a
+snapshot, and the daemon logs them.
+
+Give every Node the same restic password, in
+`services.heighliner.backups.passwordFile`. It encrypts the repositories, and
+restoring a snapshot needs it. A Node without one takes no snapshots, though it
+still receives other Nodes'.
+
 ## Partition limits
 
 Heighliner tolerates partitions only as far as Tailscale does:
@@ -138,8 +232,10 @@ Heighliner tolerates partitions only as far as Tailscale does:
   (see [Tailscale setup](#tailscale-setup)), a DERP relay is.
 - There's no LAN fallback outside Tailscale.
 
-Configuration edits are accepted on any Node at any time and merge when Nodes
-reconnect; the latest edit of each Item or Replica wins.
+Each Node's Replicas are edited in its own config file, so an edit made from
+another Node fails while that Node can't be reached; edit its file directly
+instead. A Node's edits reach the others when they reconnect. The Replicas of a
+Node that has left the Fleet, or the tailnet, can be removed from any Node.
 
 ## Development
 

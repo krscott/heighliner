@@ -1,10 +1,9 @@
 use std::path::PathBuf;
 
-use tokio::net::TcpListener;
-
 use super::*;
 use crate::api::{AddReplica, Track};
 use crate::daemon::Daemon;
+use crate::syncthing::test_instance::free_port;
 use crate::tailscale::UserId;
 use crate::tailscale::fake::{Fake, device};
 
@@ -41,6 +40,16 @@ fn node_paths_split() {
     );
 }
 
+/// The nas Node's daemon, on `port`, which laptop sends nas's edits to.
+async fn nas(port: u16) -> (Daemon<Fake>, impl Sized, tempfile::TempDir) {
+    let fake = Fake::new(device("nas", OWNER, "127.0.0.2"));
+    fake.add_device(device("laptop", OWNER, "127.0.0.1"));
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(fake, state.path(), port).await.unwrap();
+    let servers = daemon.listen().await.unwrap();
+    (daemon, servers, state)
+}
+
 fn track(path: &str) -> Track {
     Track {
         node: None,
@@ -54,12 +63,7 @@ fn track(path: &str) -> Track {
 
 #[tokio::test]
 async fn the_cli_edits_through_the_daemon() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let fake = Fake::new(device("laptop", OWNER, "127.0.0.1"));
     fake.add_device(device("nas", OWNER, "127.0.0.2"));
     let state = tempfile::tempdir().unwrap();
@@ -68,6 +72,7 @@ async fn the_cli_edits_through_the_daemon() {
         .unwrap();
     let _servers = daemon.listen().await.unwrap();
     let client = Client::connect(&fake, port, None).await.unwrap();
+    let _nas = nas(port).await;
 
     let docs = tempfile::tempdir().unwrap();
     let docs = docs.path().join("docs");
@@ -145,12 +150,7 @@ async fn a_tilde_is_the_daemons_users_home() {
     let Some(home) = std::env::var_os("HOME") else {
         return;
     };
-    let port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let fake = Fake::new(device("laptop", OWNER, "127.0.0.1"));
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::open(fake.clone(), state.path(), port)
@@ -166,12 +166,7 @@ async fn a_tilde_is_the_daemons_users_home() {
 
 #[tokio::test]
 async fn a_tilde_on_another_node_is_its_users_home() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let fake = Fake::new(device("laptop", OWNER, "127.0.0.1"));
     fake.add_device(device("nas", OWNER, "127.0.0.2"));
     let state = tempfile::tempdir().unwrap();
@@ -180,6 +175,7 @@ async fn a_tilde_on_another_node_is_its_users_home() {
         .unwrap();
     let _servers = daemon.listen().await.unwrap();
     let client = Client::connect(&fake, port, None).await.unwrap();
+    let _nas = nas(port).await;
     let docs = tempfile::tempdir().unwrap();
     client
         .track(&track(docs.path().to_str().unwrap()))
@@ -230,12 +226,7 @@ async fn a_tilde_on_another_node_is_its_users_home() {
 
 #[tokio::test]
 async fn edits_are_saved_and_ids_are_only_ids() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     // The first address isn't this machine's, so the daemon skips it.
     let mut me = device("laptop", OWNER, "192.0.2.1");
     me.ips.push("127.0.0.1".parse().unwrap());
@@ -327,11 +318,11 @@ fn status_names_flags_replication_and_nodes() {
         items: vec![ItemStatus {
             id: ItemId::from_u128(1),
             name: "docs".into(),
-            source: None,
+            direction: Some(crate::model::Direction::TwoWay),
             excludes: Vec::new(),
             paused: false,
             retention_days: None,
-            resurrected: true,
+            inconsistent: true,
             duplicate_name: true,
             replication: Replication::Unconfirmed { oldest: Some(at) },
             replicas: vec![ReplicaStatus {
@@ -347,17 +338,21 @@ fn status_names_flags_replication_and_nodes() {
                 every_sender: false,
             }],
         }],
-        problems: Vec::new(),
+        problems: vec!["config file can't be used: line 2\n  | x\n  ^".into()],
     };
     let text = format_status(&status);
     let expected = format!(
-        "docs ({}, two-way, resurrected, name shared)
+        "docs ({}, two-way, replicas disagree, name shared)
   not confirmed fully replicated; the oldest confirmation is from 1970-01-01T00:00:00Z
   nas:/srv/docs peer, is current with only the senders it reaches (as of 1970-01-01T00:00:00Z)
 Nodes:
   laptop: this Node
   nas: unreachable; last read at 1970-01-01T00:00:00Z
   old: speaks protocol {}, not {}; upgrade it
+Problems:
+  config file can't be used: line 2
+      | x
+      ^
 ",
         ItemId::from_u128(1),
         crate::protocol::MAJOR - 1,

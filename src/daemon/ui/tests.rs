@@ -6,9 +6,10 @@ use tower::ServiceExt;
 use std::sync::Arc;
 
 use super::*;
+use crate::config::{Change, ConfigDb};
 use crate::daemon::Daemon;
 use crate::input::{RemoteInput, VirtualInput};
-use crate::model::{AbsPath, Direction, Item, Replica};
+use crate::model::{AbsPath, Direction, Replica, Role};
 use crate::tailscale::UserId;
 use crate::tailscale::fake::{Fake, device};
 
@@ -20,16 +21,12 @@ async fn daemon(dir: &std::path::Path) -> Daemon<Fake> {
 }
 
 fn track(daemon: &Daemon<Fake>, name: &str) {
-    let mut db = daemon.db().lock().unwrap();
-    let node = db.node().clone();
-    db.track(
-        Timestamp::now(),
-        ITEM,
-        Item::new(name, Direction::TwoWay),
-        &node,
-        Replica::new(AbsPath::new("/srv/docs").unwrap()),
-    )
-    .unwrap();
+    let mut replica = Replica::new(AbsPath::new("/srv/docs").unwrap(), name, Role::Peer);
+    replica.adopt = true;
+    daemon
+        .api()
+        .edit_for_another(&[(ITEM, Change::Add(replica))])
+        .unwrap();
 }
 
 /// The status, headers and body of the page at `path`.
@@ -204,20 +201,12 @@ async fn only_the_daemons_own_pages_can_post() {
         let (code, _, _) = post_form(&daemon, &path, "paused=true", origin).await;
         assert_eq!(code, StatusCode::FORBIDDEN, "{origin:?}");
     }
-    assert!(
-        !daemon.db().lock().unwrap().config().items[&ITEM]
-            .item
-            .paused
-    );
+    assert!(!daemon.db().lock().unwrap().config().paused(ITEM));
 
     let (code, location, _) = post_form(&daemon, &path, "paused=true", OURS).await;
     assert_eq!(code, StatusCode::SEE_OTHER);
     assert_eq!(location.as_deref(), Some(format!("/items/{ITEM}").as_str()));
-    assert!(
-        daemon.db().lock().unwrap().config().items[&ITEM]
-            .item
-            .paused
-    );
+    assert!(daemon.db().lock().unwrap().config().paused(ITEM));
 }
 
 #[tokio::test]
@@ -230,30 +219,22 @@ async fn a_directory_is_tracked_and_edited_through_forms() {
     let config = daemon.db().lock().unwrap().config();
     let (id, entry) = config.items.iter().next().unwrap();
     assert_eq!(location, Some(item_href(*id)));
-    assert_eq!(entry.item.name, "photos");
-    assert!(matches!(entry.item.direction, Direction::OneWay { .. }));
-    let excludes: Vec<&str> = entry.item.excludes.iter().map(|p| p.as_str()).collect();
+    assert_eq!(entry.name(), "photos");
+    assert!(matches!(entry.direction(), Some(Direction::OneWay { .. })));
+    let excludes: Vec<&str> = entry.excludes().iter().map(|p| p.as_str()).collect();
     assert_eq!(excludes, ["*.tmp", "cache"]);
-    assert_eq!(entry.item.retention_days.map(|days| days.get()), Some(7));
+    assert_eq!(entry.retention_days().map(|days| days.get()), Some(7));
     let id = *id;
-
-    // A replica elsewhere, paused, then removed, coming back to the page
-    // the button was on.
-    daemon
-        .db()
-        .lock()
-        .unwrap()
-        .add_replica(
-            Timestamp::now(),
-            id,
-            &crate::model::NodeId::new("n-nas").unwrap(),
-            Replica::new(AbsPath::new("/srv/nas").unwrap()),
-        )
+    let nas = config
+        .new_replica(id, AbsPath::new("/srv/nas").unwrap(), false)
         .unwrap();
-    let back = format!("/items/{id}/replicas/n-nas");
+
+    // This Node's replica, paused, coming back to the page the button was
+    // on.
+    let back = format!("/items/{id}/replicas/n-laptop");
     let (code, location, _) = post_form(
         &daemon,
-        &actions::replica_paused(id, "n-nas"),
+        &actions::replica_paused(id, "n-laptop"),
         &format!("paused=true&back={}", percent_encode(&back)),
         OURS,
     )
@@ -262,17 +243,57 @@ async fn a_directory_is_tracked_and_edited_through_forms() {
         (code, location.as_deref()),
         (StatusCode::SEE_OTHER, Some(back.as_str()))
     );
-    let paused = |daemon: &Daemon<Fake>| {
+    assert!(daemon.db().lock().unwrap().config().paused(id));
+
+    // A replica on a Node that has left the Fleet can only be removed.
+    let nas_node = crate::model::NodeId::new("n-nas").unwrap();
+    let mut nas_db = ConfigDb::new(nas_node.clone(), crate::record::Store::default());
+    nas_db.merge(daemon.db().lock().unwrap().store(), Timestamp::now());
+    nas_db
+        .publish(
+            Timestamp::now(),
+            crate::model::DeviceId::new(
+                "MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD",
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+    nas_db
+        .add_replica(Timestamp::now(), id, &nas_node, nas)
+        .unwrap();
+    nas_db.leave(Timestamp::now()).unwrap();
+    daemon
+        .db()
+        .lock()
+        .unwrap()
+        .merge(nas_db.store(), Timestamp::now());
+    let on_nas = |daemon: &Daemon<Fake>| {
         let config = daemon.db().lock().unwrap().config();
-        config.items[&id]
-            .replicas
-            .get(&crate::model::NodeId::new("n-nas").unwrap())
-            .map(|replica| replica.paused)
+        config.items[&id].replicas.contains_key(&nas_node)
     };
-    assert_eq!(paused(&daemon), Some(true));
+    assert!(on_nas(&daemon));
+    let (code, _, body) = post_form(
+        &daemon,
+        &actions::replica_paused(id, "n-nas"),
+        "paused=true",
+        OURS,
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("has left the Fleet"), "{body}");
+    // The item can still be resumed, leaving it out.
+    let (code, _, body) = post_form(
+        &daemon,
+        &format!("/ui/items/{id}/paused"),
+        "paused=false",
+        OURS,
+    )
+    .await;
+    assert_eq!(code, StatusCode::SEE_OTHER, "{body}");
     let (code, _, _) = post_form(&daemon, &actions::remove(id, "n-nas"), "", OURS).await;
     assert_eq!(code, StatusCode::SEE_OTHER);
-    assert_eq!(paused(&daemon), None);
+    assert!(!on_nas(&daemon));
 
     let (code, location, _) = post_form(&daemon, &actions::untrack(id), "", OURS).await;
     assert_eq!(
@@ -346,6 +367,80 @@ async fn pages_offer_their_actions() {
             "{action}: {item}"
         );
     }
+
+    /// The labels of the Item page's pause buttons.
+    async fn item_buttons(daemon: &Daemon<Fake>) -> Vec<String> {
+        let (_, _, page) = get_page(daemon, &format!("/items/{ITEM}")).await;
+        let form = format!("action=\"{}\"", actions::item_paused(ITEM));
+        page.split(&form)
+            .skip(1)
+            .map(|rest| {
+                let label = &rest[rest.find("<button>").unwrap() + "<button>".len()..];
+                label[..label.find("</button>").unwrap()].to_owned()
+            })
+            .collect()
+    }
+    assert_eq!(item_buttons(&daemon).await, ["Pause"]);
+
+    // Partly paused, it can be paused or resumed.
+    let nas = crate::model::NodeId::new("n-nas").unwrap();
+    let mut nas_db = ConfigDb::new(nas.clone(), crate::record::Store::default());
+    nas_db.merge(daemon.db().lock().unwrap().store(), Timestamp::now());
+    let replica = nas_db
+        .config()
+        .new_replica(ITEM, AbsPath::new("/srv/nas").unwrap(), false)
+        .unwrap();
+    nas_db
+        .add_replica(Timestamp::now(), ITEM, &nas, replica)
+        .unwrap();
+    let merge = |nas_db: &ConfigDb| {
+        daemon
+            .db()
+            .lock()
+            .unwrap()
+            .merge(nas_db.store(), Timestamp::now());
+    };
+    merge(&nas_db);
+    daemon
+        .api()
+        .pause_replica("docs", "n-laptop", true)
+        .await
+        .unwrap();
+    assert_eq!(item_buttons(&daemon).await, ["Pause", "Resume"]);
+
+    // Wholly paused, only resumed.
+    let pause = crate::config::Edit {
+        item: ITEM,
+        node: nas.clone(),
+        change: Change::Pause(true),
+    };
+    nas_db.apply(Timestamp::now(), &[pause]).unwrap();
+    merge(&nas_db);
+    assert_eq!(item_buttons(&daemon).await, ["Resume"]);
+
+    // A departed Node's paused Replica doesn't count.
+    nas_db
+        .publish(
+            Timestamp::now(),
+            crate::model::DeviceId::new(
+                "MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD",
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+    nas_db.leave(Timestamp::now()).unwrap();
+    merge(&nas_db);
+    daemon.api().pause_item("docs", false).await.unwrap();
+    assert_eq!(item_buttons(&daemon).await, ["Pause"]);
+
+    // Held only by a departed Node, it can be neither paused nor resumed.
+    daemon
+        .api()
+        .remove_replica("docs", "n-laptop")
+        .await
+        .unwrap();
+    assert!(item_buttons(&daemon).await.is_empty());
 }
 
 #[tokio::test]

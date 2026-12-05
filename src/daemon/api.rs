@@ -13,21 +13,20 @@ use axum::{Json, Router};
 use tokio::sync::Notify;
 
 use super::conflicts::{ActionError, Conflicts};
-use super::{Changes, Remote, Replicas, StateFile, signal};
+use super::{Changes, Declarations, Remote, Replicas, StateFile, signal};
 use crate::api::{
     self, AddReplica, Conflict, ItemStatus, NodeStatus, Reach, Refused, ReplicaStatus, Replication,
     Resolve, SetPaused, Status, Track, Tracked,
 };
 use crate::bluetooth::Bluetooth;
-use crate::config::{Config, ConfigDb, EditError, Problem};
+use crate::config::{Change, Config, ConfigDb, Edit, EditError, Problem};
+use crate::config_file;
 use crate::hlc::Timestamp;
 use crate::input::RemoteInput;
-use crate::model::{
-    AbsPath, Direction, ExcludePattern, Item, ItemId, NodeId, Replica, ReplicaState,
-};
-use crate::protocol::{self, NodeState, NodeStates};
+use crate::model::{AbsPath, ExcludePattern, ItemId, NodeId, Replica, ReplicaState, Role};
+use crate::protocol::{self, NodeState, NodeStates, ReplicaEdits};
 use crate::syncthing::conflicts::DataConflict;
-use crate::tailscale::LocalApi;
+use crate::tailscale::{self, LocalApi, Tailnet};
 
 /// What the API's handlers share.
 pub(super) struct Api<T> {
@@ -40,6 +39,8 @@ pub(super) struct Api<T> {
     pub(super) remote: Arc<Mutex<Remote>>,
     pub(super) conflicts: Conflicts,
     pub(super) state: Arc<StateFile>,
+    /// Locked before `db` where both are.
+    pub(super) declarations: Arc<Mutex<Declarations>>,
     /// The daemon's user's home, which `~` in a path on this Node stands
     /// for.
     pub(super) home: Option<AbsPath>,
@@ -60,6 +61,7 @@ impl<T: Clone> Clone for Api<T> {
             remote: self.remote.clone(),
             conflicts: self.conflicts.clone(),
             state: self.state.clone(),
+            declarations: self.declarations.clone(),
             home: self.home.clone(),
             port: self.port,
             changes: self.changes.clone(),
@@ -68,6 +70,9 @@ impl<T: Clone> Clone for Api<T> {
         }
     }
 }
+
+/// How long another Node may take to edit its config file.
+const EDIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
     Router::new()
@@ -87,10 +92,12 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
         .route(api::SWAP, post(swap::<T>))
         .route(api::LEAVE, post(leave::<T>))
         .route(protocol::STATES_PATH, get(node_states::<T>))
+        .route(protocol::REPLICAS_PATH, post(node_edit::<T>))
         .with_state(api)
 }
 
 /// A refused request: its status, and why, as a sentence.
+#[derive(Debug)]
 pub(super) struct Refusal(pub(super) StatusCode, pub(super) String);
 
 impl IntoResponse for Refusal {
@@ -158,6 +165,12 @@ impl<T: LocalApi + Clone> Api<T> {
             });
         let device = |node: &NodeId| devices.as_ref().and_then(|devices| devices.get(node));
         let name_of = |node: &NodeId| device(node).map(|(name, _)| name.clone());
+        let file_error = self
+            .declarations
+            .lock()
+            .unwrap()
+            .error()
+            .map(|error| format!("this Node's config file can't be used: {error}"));
         let (config, me) = {
             let db = self.db.lock().unwrap();
             (db.config(), db.node().clone())
@@ -210,7 +223,7 @@ impl<T: LocalApi + Clone> Api<T> {
                             node: node.clone(),
                             node_name: name_of(node),
                             path: path.as_str().to_owned(),
-                            role: entry.item.direction.role(node, replica.mirror),
+                            role: replica.role,
                             paused: replica.paused,
                             departed: config.departed.contains(node),
                             state,
@@ -235,21 +248,17 @@ impl<T: LocalApi + Clone> Api<T> {
                 };
                 ItemStatus {
                     id: *id,
-                    name: entry.item.name.clone(),
-                    source: match &entry.item.direction {
-                        Direction::OneWay { source } => Some(source.clone()),
-                        Direction::TwoWay => None,
-                    },
+                    name: entry.name().to_owned(),
+                    direction: entry.direction(),
                     excludes: entry
-                        .item
-                        .excludes
+                        .excludes()
                         .iter()
                         .map(|pattern| pattern.as_str().to_owned())
                         .collect(),
-                    paused: entry.item.paused,
-                    retention_days: entry.item.retention_days,
-                    resurrected: config.problems.iter().any(|problem| {
-                        matches!(problem, Problem::Resurrected { item } if item == id)
+                    paused: config.paused(*id),
+                    retention_days: entry.retention_days(),
+                    inconsistent: config.problems.iter().any(|problem| {
+                        matches!(problem, Problem::Disagreement { item, .. } | Problem::MixedRoles { item } if item == id)
                     }),
                     duplicate_name: config.problems.iter().any(|problem| {
                         matches!(problem, Problem::DuplicateName { items, .. } if items.contains(id))
@@ -320,24 +329,33 @@ impl<T: LocalApi + Clone> Api<T> {
             node: me,
             nodes,
             items,
-            problems: config.problems.iter().map(ToString::to_string).collect(),
+            problems: file_error
+                .into_iter()
+                .chain(config.problems.iter().map(ToString::to_string))
+                .collect(),
         }
     }
 
     /// This Node's Data Conflicts.
     pub(super) async fn list_conflicts(&self) -> api::Conflicts {
-        let config = self.db.lock().unwrap().config();
+        let (config, me) = {
+            let db = self.db.lock().unwrap();
+            (db.config(), db.node().clone())
+        };
         let mut listed = api::Conflicts {
             conflicts: Vec::new(),
             errors: Vec::new(),
         };
         for (item, found) in self.conflicts.list().await {
-            let entry = config.items.get(&item);
-            let item_name = entry.map_or_else(String::new, |entry| entry.item.name.clone());
+            let replica = config
+                .items
+                .get(&item)
+                .and_then(|entry| entry.replicas.get(&me));
+            let item_name = replica.map_or_else(String::new, |replica| replica.name.clone());
             match found {
                 Ok(found) => {
                     let default = self.conflicts.retention;
-                    let retention = entry.map_or(default, |entry| entry.item.retention(default));
+                    let retention = replica.map_or(default, |replica| replica.retention(default));
                     listed.conflicts.extend(found.into_iter().map(|conflict| {
                         let DataConflict {
                             path,
@@ -438,38 +456,250 @@ impl<T: LocalApi + Clone> Api<T> {
         } else {
             path.to_owned()
         };
-        let path = api::normalize(&path);
-        if path.split('/').any(|part| part == "..") {
-            return Err(invalid(format!(
-                "{path} has a .. in it, which only its Node can resolve; give the path without it"
-            )));
-        }
-        AbsPath::new(path).map_err(invalid)
+        api::replica_path(&path).map_err(invalid)
     }
 
-    /// Applies `edit` to the records, saves them, and has it applied to
-    /// Syncthing. Names in it are resolved under the same lock, so that
-    /// they can't change meaning before it is made.
-    fn edit<R>(
+    /// Makes the edits `edits` returns, each on the Node that owns its
+    /// Replica: this Node's in its config file, another Node's by asking it
+    /// to edit its own, and those of a Node that has left, which can only
+    /// be removed, in the records. Names in them are resolved, and the edits
+    /// checked against the Problems they'd add, under one lock. If some
+    /// Nodes can't make theirs, the others' stay made.
+    async fn edit(
         &self,
-        edit: impl FnOnce(&mut ConfigDb, Timestamp) -> Result<R, Refusal>,
-    ) -> Result<R, Refusal> {
-        let done = edit(&mut self.db.lock().unwrap(), Timestamp::now())?;
+        edits: impl FnOnce(&ConfigDb) -> Result<Vec<Edit>, Refusal>,
+    ) -> Result<(), Refusal> {
+        let (me, departed, by_node) = {
+            let db = self.db.lock().unwrap();
+            let edits = edits(&db)?;
+            db.check(Timestamp::now(), &edits)?;
+            let mut by_node: BTreeMap<NodeId, Vec<(ItemId, Change)>> = BTreeMap::new();
+            for Edit { item, node, change } in edits {
+                by_node.entry(node).or_default().push((item, change));
+            }
+            (db.node().clone(), db.config().departed, by_node)
+        };
+        let tailnet = if by_node.keys().any(|node| *node != me) {
+            Some(self.tailscale.status().await)
+        } else {
+            None
+        };
+        // A Node that has left the Fleet, or the tailnet, won't come back
+        // to edit its config file.
+        let left = |node: &NodeId| {
+            departed.contains(node)
+                || matches!(&tailnet, Some(Ok(tailnet))
+                    if *node != me && !tailnet.owned_devices().any(|device| device.id == *node))
+        };
+        let (mut leaving, staying): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            by_node.into_iter().partition(|(node, _)| left(node));
+        // A Node that has left syncs nothing, so it only matters that its
+        // Replicas can be removed: other edits of them are left out of an
+        // edit that changes other Nodes too, and refused otherwise.
+        for (node, changes) in &mut leaving {
+            if staying.is_empty()
+                && let Some((item, _)) = changes
+                    .iter()
+                    .find(|(_, change)| !matches!(change, Change::Remove))
+            {
+                return Err(Refusal(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{node} has left the Fleet or the tailnet, so its replica of {item} can only be removed"
+                    ),
+                ));
+            }
+            changes.retain(|(_, change)| matches!(change, Change::Remove));
+        }
+        let mut results = Vec::new();
+        let mut others = Vec::new();
+        for (node, changes) in staying {
+            if node == me {
+                results.push(self.edit_here(&changes));
+            } else {
+                others.push((node, changes));
+            }
+        }
+        // At once, so that Nodes that can't be reached don't add up.
+        let tailnet = tailnet.as_ref();
+        results.extend(
+            futures_util::future::join_all(others.into_iter().map(|(node, changes)| async move {
+                let tailnet = tailnet.expect("asked for another Node's edits");
+                self.edit_on(&node, tailnet, changes).await
+            }))
+            .await,
+        );
+        let (mut made, mut failed) = (0, Vec::new());
+        for result in results {
+            match result {
+                Ok(()) => made += 1,
+                Err(refusal) => failed.push(refusal),
+            }
+        }
+        // Last, and together, since removing them may need the others'
+        // removed first, so as not to leave a mirror with no sender.
+        let removals: Vec<Edit> = leaving
+            .into_iter()
+            .flat_map(|(node, changes)| {
+                changes.into_iter().map(move |(item, change)| Edit {
+                    item,
+                    node: node.clone(),
+                    change,
+                })
+            })
+            .collect();
+        if !removals.is_empty() {
+            match self.db.lock().unwrap().apply(Timestamp::now(), &removals) {
+                Ok(()) => made += 1,
+                Err(error) => failed.push(error.into()),
+            }
+        }
+        if made > 0 {
+            self.applied()?;
+        }
+        if failed.is_empty() {
+            return Ok(());
+        }
+        let status = failed[0].0;
+        let mut message = failed
+            .into_iter()
+            .map(|refusal| refusal.1)
+            .collect::<Vec<_>>()
+            .join("; ");
+        if made > 0 {
+            message.push_str("; the edits on the other Nodes were made");
+        }
+        Err(Refusal(status, message))
+    }
+
+    /// Makes `changes` to this Node's Replicas, in its config file.
+    fn edit_here(&self, changes: &[(ItemId, Change)]) -> Result<(), Refusal> {
+        let conflict = |message: String| Refusal(StatusCode::CONFLICT, message);
+        let mut declarations = self.declarations.lock().unwrap();
+        if let Some(error) = declarations.error() {
+            return Err(conflict(format!(
+                "this Node's config file can't be edited until it can be used: {error}"
+            )));
+        }
+        if declarations.awaiting_pull() {
+            return Err(conflict(
+                "this Node started without its config file, so its replicas can be edited once it has pulled the other Nodes' records and written the file".to_owned(),
+            ));
+        }
+        let mut db = self.db.lock().unwrap();
+        if db.config().departed.contains(db.node()) {
+            return Err(conflict(
+                "this Node has left the Fleet, so its replicas can't be edited".to_owned(),
+            ));
+        }
+        declarations.edit(&mut db, changes).map_err(|error| {
+            let status = match error {
+                config_file::Error::Read { .. } | config_file::Error::Write { .. } => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+                config_file::Error::Changed(_)
+                | config_file::Error::Unsupported
+                | config_file::Error::Invalid { .. }
+                | config_file::Error::Declared(_)
+                | config_file::Error::Undeclared(_) => StatusCode::CONFLICT,
+            };
+            Refusal(status, error.to_string())
+        })
+    }
+
+    /// Makes `changes` to this Node's Replicas for another Node, and has
+    /// them applied.
+    pub(super) fn edit_for_another(&self, changes: &[(ItemId, Change)]) -> Result<(), Refusal> {
+        self.edit_here(changes)?;
+        self.applied()
+    }
+
+    /// Has an edit applied by a round now, shown, and saved.
+    fn applied(&self) -> Result<(), Refusal> {
         self.edited.notify_one();
         signal(&self.changes);
+        self.save()
+    }
+
+    /// Asks `node` to make `changes` to its Replicas, in its config file,
+    /// finding it in `tailnet`.
+    async fn edit_on(
+        &self,
+        node: &NodeId,
+        tailnet: &Result<Tailnet, tailscale::Error>,
+        changes: Vec<(ItemId, Change)>,
+    ) -> Result<(), Refusal> {
+        let unavailable = |message: String| Refusal(StatusCode::SERVICE_UNAVAILABLE, message);
+        let tailnet = tailnet.as_ref().map_err(|error| {
+            unavailable(format!(
+                "can't ask Tailscale where {node} is, so its config file can't be edited from here; edit it on that Node directly: {error}"
+            ))
+        })?;
+        let device = tailnet.owned_devices().find(|device| device.id == *node);
+        let name = device.map_or(node.as_str(), |device| device.name.as_str());
+        let ips = device.map(|device| device.ips.clone()).unwrap_or_default();
+        let edits = ReplicaEdits { edits: changes };
+        for ip in ips {
+            let addr = std::net::SocketAddr::new(ip, self.port);
+            match protocol::edit_replicas(addr, &edits, EDIT_TIMEOUT).await {
+                Ok(()) => {
+                    // So that the edit shows here at once, rather than after
+                    // the next round.
+                    match protocol::pull(addr, &protocol::Hello::ours(), EDIT_TIMEOUT).await {
+                        Ok((store, _)) => {
+                            super::merge(&self.declarations, &self.db, &store);
+                        }
+                        Err(error) => {
+                            tracing::warn!(node = %name, %error, "can't pull the records of a Node just edited");
+                        }
+                    }
+                    return Ok(());
+                }
+                // Not sent, so it can be sent to another address.
+                Err(protocol::Error::Connect { .. }) => {}
+                Err(protocol::Error::Timeout { .. }) => {
+                    return Err(Refusal(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        format!(
+                            "{name} didn't answer in time, so its replicas may or may not have been edited; check its status"
+                        ),
+                    ));
+                }
+                Err(error) if error.is_not_found() => {
+                    return Err(Refusal(
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "{name} runs a heighliner too old to take edits from other Nodes; upgrade it, or edit its replicas there"
+                        ),
+                    ));
+                }
+                Err(protocol::Error::Refused {
+                    status, message, ..
+                }) => return Err(Refusal(status, format!("{name}: {message}"))),
+                Err(error) => {
+                    return Err(Refusal(StatusCode::BAD_GATEWAY, format!("{name}: {error}")));
+                }
+            }
+        }
+        Err(unavailable(format!(
+            "{name} can't be reached, so its replicas can't be edited from here; edit its config file on {name} directly"
+        )))
+    }
+
+    /// Saves the records after an edit.
+    fn save(&self) -> Result<(), Refusal> {
         self.state.save().map_err(|error| {
             Refusal(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("the edit was made, but saving it failed: {error}"),
             )
-        })?;
-        Ok(done)
+        })
     }
 }
 
-/// The Item `name` names, by ID or, when only one has it, by name. An ID
-/// is only ever an ID, so retrying an edit by ID can't reach another Item
-/// named with it.
+/// The Item `name` names, by ID or, when only one has it, by its name as
+/// most of its Replicas give it. An ID is only ever an ID, so retrying an
+/// edit by ID can't reach another Item named with it.
 fn item(config: &Config, name: &str) -> Result<ItemId, Refusal> {
     if let Ok(id) = name.parse::<ItemId>() {
         return if config.items.contains_key(&id) {
@@ -481,7 +711,7 @@ fn item(config: &Config, name: &str) -> Result<ItemId, Refusal> {
     let matching: Vec<ItemId> = config
         .items
         .iter()
-        .filter(|(_, entry)| entry.item.name == name)
+        .filter(|(_, entry)| entry.name() == name)
         .map(|(id, _)| *id)
         .collect();
     match &matching[..] {
@@ -526,57 +756,102 @@ impl<T: LocalApi + Clone> Api<T> {
                 .unwrap_or("/")
                 .to_owned(),
         };
-        let direction = if track.one_way {
-            Direction::OneWay {
-                source: node.clone(),
-            }
+        let role = if track.one_way {
+            Role::Source
         } else {
-            Direction::TwoWay
+            Role::Peer
         };
-        let mut item = Item::new(name, direction);
-        item.excludes = track
+        let mut replica = Replica::new(path, name, role);
+        replica.excludes = track
             .excludes
             .into_iter()
             .map(ExcludePattern::new)
             .collect::<Result<_, _>>()
             .map_err(invalid)?;
-        item.retention_days = track.retention_days;
-        let id = ItemId::generate();
-        self.edit(|db, now| Ok(db.track(now, id, item, &node, Replica::new(path))?))?;
-        Ok(id)
+        replica.retention_days = track.retention_days;
+        // Tracking is how existing files become an Item.
+        replica.adopt = true;
+        let item = ItemId::generate();
+        self.edit(|_| {
+            Ok(vec![Edit {
+                item,
+                node,
+                change: Change::Add(replica),
+            }])
+        })
+        .await?;
+        Ok(item)
     }
 
+    /// Adds a Replica that gives the Item the settings most of its
+    /// Replicas give it. On a one-way Item, it is a mirror.
     pub(super) async fn add_replica(&self, name: &str, add: AddReplica) -> Result<(), Refusal> {
         let node = self.node(add.node.as_deref(), true).await?;
-        let mut replica = Replica::new(self.path(&node, &add.path)?);
-        replica.mirror = add.mirror;
-        replica.adopt = add.adopt;
-        self.edit(|db, now| {
-            let id = item(&db.config(), name)?;
-            Ok(db.add_replica(now, id, &node, replica)?)
+        let path = self.path(&node, &add.path)?;
+        self.edit(|db| {
+            let config = db.config();
+            let item = item(&config, name)?;
+            let mut replica = config
+                .new_replica(item, path, add.mirror)
+                .expect("the item exists");
+            replica.adopt = add.adopt;
+            Ok(vec![Edit {
+                item,
+                node,
+                change: Change::Add(replica),
+            }])
         })
+        .await
     }
 
     pub(super) async fn remove_replica(&self, name: &str, node: &str) -> Result<(), Refusal> {
         let node = self.node(Some(node), false).await?;
-        self.edit(|db, now| {
-            let id = item(&db.config(), name)?;
-            Ok(db.remove_replica(now, id, &node)?)
+        self.edit(|db| {
+            let item = item(&db.config(), name)?;
+            Ok(vec![Edit {
+                item,
+                node,
+                change: Change::Remove,
+            }])
         })
+        .await
     }
 
-    pub(super) fn untrack(&self, name: &str) -> Result<(), Refusal> {
-        self.edit(|db, now| {
-            let id = item(&db.config(), name)?;
-            Ok(db.untrack(now, id)?)
+    /// Removes every Replica of the Item, including ones this version
+    /// can't read.
+    pub(super) async fn untrack(&self, name: &str) -> Result<(), Refusal> {
+        self.edit(|db| {
+            let item = item(&db.config(), name)?;
+            Ok(db
+                .replica_nodes(item)
+                .into_iter()
+                .map(|node| Edit {
+                    item,
+                    node,
+                    change: Change::Remove,
+                })
+                .collect())
         })
+        .await
     }
 
-    pub(super) fn pause_item(&self, name: &str, paused: bool) -> Result<(), Refusal> {
-        self.edit(|db, now| {
-            let id = item(&db.config(), name)?;
-            Ok(db.update_item(now, id, |item| item.paused = paused)?)
+    /// Pauses or resumes every Replica of the Item that this version can
+    /// read.
+    pub(super) async fn pause_item(&self, name: &str, paused: bool) -> Result<(), Refusal> {
+        self.edit(|db| {
+            let config = db.config();
+            let item = item(&config, name)?;
+            Ok(config.items[&item]
+                .replicas
+                .keys()
+                .map(|node| Edit {
+                    item,
+                    node: node.clone(),
+                    change: Change::Pause(paused),
+                })
+                .collect())
         })
+        .await
     }
 
     pub(super) async fn pause_replica(
@@ -586,12 +861,15 @@ impl<T: LocalApi + Clone> Api<T> {
         paused: bool,
     ) -> Result<(), Refusal> {
         let node = self.node(Some(node), false).await?;
-        self.edit(|db, now| {
-            let id = item(&db.config(), name)?;
-            Ok(db.update_replica(now, id, &node, |replica| {
-                replica.paused = paused;
-            })?)
+        self.edit(|db| {
+            let item = item(&db.config(), name)?;
+            Ok(vec![Edit {
+                item,
+                node,
+                change: Change::Pause(paused),
+            }])
         })
+        .await
     }
 
     pub(super) async fn keep(&self, resolve: &Resolve) -> Result<(), Refusal> {
@@ -610,7 +888,11 @@ impl<T: LocalApi + Clone> Api<T> {
         if !leave.confirm {
             return Err(invalid("leaving can't be undone; confirm it"));
         }
-        self.edit(|db, now| Ok(db.leave(now)?))
+        {
+            let mut db = self.db.lock().unwrap();
+            db.leave(Timestamp::now())?;
+        }
+        self.applied()
     }
 }
 
@@ -643,7 +925,7 @@ async fn untrack<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
     Path(name): Path<String>,
 ) -> Answer<()> {
-    Ok(Json(api.untrack(&name)?))
+    Ok(Json(api.untrack(&name).await?))
 }
 
 async fn pause_item<T: LocalApi + Clone>(
@@ -652,7 +934,7 @@ async fn pause_item<T: LocalApi + Clone>(
     set: Result<Json<SetPaused>, JsonRejection>,
 ) -> Answer<()> {
     let Json(set) = set.map_err(rejected)?;
-    Ok(Json(api.pause_item(&name, set.paused)?))
+    Ok(Json(api.pause_item(&name, set.paused).await?))
 }
 
 async fn pause_replica<T: LocalApi + Clone>(
@@ -662,6 +944,15 @@ async fn pause_replica<T: LocalApi + Clone>(
 ) -> Answer<()> {
     let Json(set) = set.map_err(rejected)?;
     Ok(Json(api.pause_replica(&name, &node, set.paused).await?))
+}
+
+/// Edits this Node's Replicas for another Node (Node protocol).
+async fn node_edit<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    edits: Result<Json<ReplicaEdits>, JsonRejection>,
+) -> Answer<()> {
+    let Json(ReplicaEdits { edits }) = edits.map_err(rejected)?;
+    Ok(Json(api.edit_for_another(&edits)?))
 }
 
 /// This Node's Replicas' states, for the other Nodes (Node protocol).

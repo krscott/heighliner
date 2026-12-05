@@ -1,0 +1,936 @@
+//! Taking this Node's Backups' snapshots on their schedules, with restic.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::TcpStream;
+use tokio::process::Command;
+
+use super::{Backup, BackupName, Destination, REPOSITORY_MARKER, schedule, snapshot_tag};
+use crate::hlc::Timestamp;
+use crate::model::{AbsPath, NodeId};
+use crate::tailscale::Tailnet;
+
+/// The exit code with which restic says it saved a snapshot without some
+/// files it couldn't read.
+const INCOMPLETE: i32 = 3;
+
+/// How much of a command's output a failure keeps, from its end.
+const KEPT_OUTPUT: usize = 2000;
+
+/// How long after a destination is missed it is first tried again, if its
+/// Backup's schedule doesn't come due sooner; each further failure there
+/// doubles it, up to [`MAX_RETRY_AFTER`]. A Backup's first run often
+/// fails at a receiver that hasn't pulled the Backup's record yet.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// How long a hook may run before it, and whatever it started, is stopped
+/// and the run fails.
+const HOOK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// How long a receiver has to say whether a repository exists. restic
+/// itself retries an unreachable receiver for many minutes, so it is asked
+/// only once this answers.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How the latest try at one of a Backup's destinations went.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestinationRun {
+    /// When the try there ended, which its schedule and retries count
+    /// from.
+    pub at: Timestamp,
+    /// Why no snapshot was taken there, if none was.
+    pub error: Option<String>,
+    /// What the snapshot taken there is missing, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    /// How many tries in a row, this one included, took no snapshot there.
+    pub failures: u32,
+}
+
+impl DestinationRun {
+    /// When the destination is tried again, if it was missed.
+    fn retry_at(&self) -> Option<Timestamp> {
+        let doublings = self.failures.checked_sub(1)?.min(16);
+        let delay = RETRY_AFTER
+            .saturating_mul(1 << doublings)
+            .min(MAX_RETRY_AFTER);
+        Some(self.at.saturating_add(delay))
+    }
+}
+
+/// How the latest try at each of a Backup's destinations went.
+pub type Runs = BTreeMap<Destination, DestinationRun>;
+
+/// What a Runner keeps in its state file.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct State {
+    runs: BTreeMap<BackupName, Runs>,
+    /// This Node's repositories that have been found or made, by their
+    /// Node and path. One missing later isn't made again: it may be on a
+    /// disk that isn't mounted.
+    found: BTreeSet<Destination>,
+}
+
+/// Runs this Node's Backups, and keeps how each last went at each
+/// destination in a file in the state directory, so that a restart neither
+/// repeats a snapshot nor skips one that came due meanwhile.
+pub struct Runner {
+    /// The restic repositories' password, if this Node was given one.
+    password_file: Option<PathBuf>,
+    /// The port receivers serve their repositories on.
+    port: u16,
+    state_file: PathBuf,
+    cache_dir: PathBuf,
+    state: Mutex<State>,
+    /// Held while looking for a repository not yet found and making it, so
+    /// two Backups sending to one don't both make it.
+    making: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Runner {
+    /// A Runner keeping its state in `state_dir`, as it last saved it there.
+    pub fn open(state_dir: &Path, password_file: Option<PathBuf>, port: u16) -> io::Result<Self> {
+        let state_file = state_dir.join("backups.json");
+        let state = match fs::read(&state_file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                tracing::warn!(%error, path = %state_file.display(), "can't read when backups last ran; running them now");
+                State::default()
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => State::default(),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            password_file,
+            port,
+            state_file,
+            cache_dir: state_dir.join("restic-cache"),
+            state: Mutex::new(state),
+            making: Arc::default(),
+        })
+    }
+
+    /// How each Backup last went at each destination.
+    pub fn last_runs(&self) -> BTreeMap<BackupName, Runs> {
+        self.state.lock().unwrap().runs.clone()
+    }
+
+    /// Forgets the runs of Backups, and destinations, other than
+    /// `declared`, this Node's, `me`'s, and the repositories none of them
+    /// sends to, so that one declared again starts afresh.
+    pub fn forget_others(&self, declared: &BTreeMap<BackupName, Backup>, me: &NodeId) {
+        let repositories: BTreeSet<Destination> = declared
+            .values()
+            .flat_map(|backup| &backup.destinations)
+            .filter_map(|destination| repository_of(destination, me).ok())
+            .collect();
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
+        let mut forgot = false;
+        state.runs.retain(|name, runs| {
+            let Some(backup) = declared.get(name) else {
+                forgot = true;
+                return false;
+            };
+            let before = runs.len();
+            runs.retain(|destination, _| backup.destinations.contains(destination));
+            forgot |= runs.len() != before;
+            true
+        });
+        let before = state.found.len();
+        state.found.retain(|found| repositories.contains(found));
+        if forgot || state.found.len() != before {
+            self.save(state);
+        }
+    }
+
+    /// The destinations `backup`, named `name`, is due to take snapshots
+    /// at, at `now`: those never tried, those its schedule has elapsed at
+    /// since they last were, and those last missed, once they are to be
+    /// tried again.
+    pub async fn due(
+        &self,
+        name: &BackupName,
+        backup: &Backup,
+        now: Timestamp,
+    ) -> Result<Vec<Destination>, String> {
+        let runs = self.state.lock().unwrap().runs.get(name).cloned();
+        let runs = runs.unwrap_or_default();
+        let mut due = Vec::new();
+        for destination in &backup.destinations {
+            let is_due = match runs.get(destination) {
+                None => true,
+                Some(run) if run.retry_at().is_some_and(|at| at <= now) => true,
+                Some(run) => schedule::next_after(&backup.schedule, run.at)
+                    .await?
+                    .is_some_and(|next| next <= now),
+            };
+            if is_due {
+                due.push(destination.clone());
+            }
+        }
+        Ok(due)
+    }
+
+    /// Runs `backup`, named `name`, from this Node, `me`, at `destinations`,
+    /// and keeps how it went at each as soon as it's known, so a run
+    /// stopped partway keeps what it took.
+    pub async fn run(
+        &self,
+        name: &BackupName,
+        backup: &Backup,
+        destinations: &[Destination],
+        me: &NodeId,
+        tailnet: &Tailnet,
+    ) -> Runs {
+        tracing::info!(backup = %name, "taking a backup's snapshots");
+        let blocked = match &backup.hook {
+            _ if self.password_file.is_none() => {
+                Some("this Node has no restic password file, so it can't take snapshots".to_owned())
+            }
+            Some(hook) => run_hook(hook).await.err(),
+            None => None,
+        };
+        let mut tried = Runs::new();
+        for destination in destinations {
+            let taken = match &blocked {
+                Some(error) => Err(error.clone()),
+                None => match receiver_address(destination, tailnet, self.port) {
+                    Ok(addr) => self.snapshot_to(addr, destination, name, backup, me).await,
+                    Err(error) => Err(error),
+                },
+            };
+            let run = self.keep(name, destination, taken);
+            tried.insert(destination.clone(), run);
+        }
+        tried
+    }
+
+    /// Keeps that `name`'s try at `destination` just took a snapshot,
+    /// missing what it says, if anything, or why it didn't.
+    fn keep(
+        &self,
+        name: &BackupName,
+        destination: &Destination,
+        taken: Result<Option<String>, String>,
+    ) -> DestinationRun {
+        match &taken {
+            Ok(None) => tracing::info!(backup = %name, %destination, "took a snapshot"),
+            Ok(Some(missing)) => {
+                tracing::warn!(backup = %name, %destination, %missing, "took a snapshot without files it couldn't read")
+            }
+            Err(error) => {
+                tracing::warn!(backup = %name, %destination, %error, "couldn't take a snapshot")
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        let runs = state.runs.entry(name.clone()).or_default();
+        let at = Timestamp::now();
+        let run = match taken {
+            Ok(missing) => DestinationRun {
+                at,
+                error: None,
+                missing,
+                failures: 0,
+            },
+            Err(error) => DestinationRun {
+                at,
+                error: Some(error),
+                missing: None,
+                failures: runs
+                    .get(destination)
+                    .map_or(0, |run| run.failures)
+                    .saturating_add(1),
+            },
+        };
+        runs.insert(destination.clone(), run.clone());
+        self.save(&state);
+        run
+    }
+
+    fn save(&self, state: &State) {
+        let saved = serde_json::to_vec(state).expect("the state serializes");
+        if let Err(error) = crate::atomic::write(&self.state_file, &saved, 0o600) {
+            tracing::warn!(%error, path = %self.state_file.display(), "can't save when backups last ran");
+        }
+    }
+
+    /// Takes a snapshot in `me`'s repository at `destination`, served at
+    /// `addr`, made first if it doesn't exist and never has, and says what
+    /// it is missing, if anything.
+    async fn snapshot_to(
+        &self,
+        addr: SocketAddr,
+        destination: &Destination,
+        name: &BackupName,
+        backup: &Backup,
+        me: &NodeId,
+    ) -> Result<Option<String>, String> {
+        let found = repository_of(destination, me)?;
+        let path = found.path.as_str();
+        let repository = format!("rest:http://{addr}{path}/");
+        let is_known = || self.state.lock().unwrap().found.contains(&found);
+        // Only a repository not yet found may be made, by one Backup at a
+        // time, so whether it's been found is asked again on this one's turn.
+        let mut making = None;
+        if !is_known() {
+            let turn = self.making.clone().lock_owned().await;
+            if !is_known() {
+                making = Some(turn);
+            }
+        }
+        match (probe(addr, path).await?, making) {
+            (true, None) => {}
+            (false, None) => {
+                return Err(format!(
+                    "the repository it took snapshots in at {destination} is gone; if it was on a disk, is the disk mounted? To start one afresh there, take {destination} out of this Node's Backups for a few minutes, then put it back"
+                ));
+            }
+            (found_there, Some(making)) => {
+                let making = if found_there {
+                    making
+                } else {
+                    // Made in a task of its own, which a stopped run
+                    // doesn't stop, since a repository half made can't be
+                    // made again.
+                    let init = self.restic_command(&repository, &["init"]);
+                    let (making, init) = tokio::spawn(async move {
+                        let init = restic_output(init).await;
+                        (making, init)
+                    })
+                    .await
+                    .map_err(|error| format!("can't make the repository: {error}"))?;
+                    let init = init?;
+                    if !init.status.success() {
+                        let output = tail(&init);
+                        let hint = match output.contains("already contains keys") {
+                            true => format!(
+                                "; {path} on {node} has keys but no config, as when making it stopped partway or its config was lost. Restore {path}/config from a copy if there is one; else move {path} aside on {node}, and a new repository will be made",
+                                node = destination.node
+                            ),
+                            false => String::new(),
+                        };
+                        return Err(format!("can't make the repository: {output}{hint}"));
+                    }
+                    making
+                };
+                let mut state = self.state.lock().unwrap();
+                state.found.insert(found);
+                self.save(&state);
+                drop(making);
+            }
+        }
+        let tag = snapshot_tag(name);
+        let mut args = vec!["backup", "--host", me.as_str(), "--tag", &tag];
+        args.extend(["--exclude-if-present", REPOSITORY_MARKER]);
+        for exclude in &backup.excludes {
+            args.extend(["--exclude", exclude]);
+        }
+        args.push("--");
+        args.extend(backup.paths.iter().map(|path| path.as_str()));
+        let output = self.restic(&repository, &args).await?;
+        match output.status.code() {
+            Some(0) => Ok(None),
+            Some(INCOMPLETE) => Ok(Some(tail(&output))),
+            _ => Err(tail(&output)),
+        }
+    }
+
+    async fn restic(&self, repository: &str, args: &[&str]) -> Result<Output, String> {
+        restic_output(self.restic_command(repository, args)).await
+    }
+
+    fn restic_command(&self, repository: &str, args: &[&str]) -> Command {
+        let mut command = Command::new("restic");
+        command
+            .arg("--quiet")
+            .args(args)
+            .env("RESTIC_REPOSITORY", repository)
+            .envs(
+                self.password_file
+                    .iter()
+                    .map(|path| ("RESTIC_PASSWORD_FILE", path)),
+            )
+            .env("RESTIC_CACHE_DIR", &self.cache_dir)
+            .kill_on_drop(true);
+        command
+    }
+}
+
+/// What restic, run as `command`, said.
+async fn restic_output(mut command: Command) -> Result<Output, String> {
+    command
+        .output()
+        .await
+        .map_err(|error| format!("can't run restic: {error}"))
+}
+
+/// `me`'s repository at `destination`, as a Node and path.
+fn repository_of(destination: &Destination, me: &NodeId) -> Result<Destination, String> {
+    let path = AbsPath::new(destination.repository(me)).map_err(|error| error.to_string())?;
+    Ok(Destination {
+        node: destination.node.clone(),
+        path,
+    })
+}
+
+/// Runs `hook` in a process group of its own, which is killed when it
+/// exits, takes longer than [`HOOK_TIMEOUT`] or the run is stopped, so that
+/// nothing it started, such as a database dump, outlives it.
+async fn run_hook(hook: &str) -> Result<(), String> {
+    /// The process group led by the hook, killed once.
+    struct Group(Option<rustix::process::Pid>);
+    impl Group {
+        fn kill(&mut self) {
+            if let Some(group) = self.0.take() {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
+        }
+    }
+    impl Drop for Group {
+        fn drop(&mut self) {
+            self.kill();
+        }
+    }
+    let mut child = Command::new(hook)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("can't run its hook {hook}: {error}"))?;
+    let mut group = Group(
+        child
+            .id()
+            .and_then(|id| rustix::process::Pid::from_raw(id.try_into().ok()?)),
+    );
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let ran = async {
+        let wait = async {
+            let status = child.wait().await;
+            // What it left running goes with it, so its output ends. While
+            // any of it runs, the group's ID can't be another's.
+            group.kill();
+            status
+        };
+        let (status, stdout, stderr) = tokio::join!(wait, read_tail(stdout), read_tail(stderr));
+        status.map(|status| Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    let output = match tokio::time::timeout(HOOK_TIMEOUT, ran).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return Err(format!("can't run its hook {hook}: {error}")),
+        Err(_) => {
+            return Err(format!(
+                "its hook {hook} didn't finish within {} minutes",
+                HOOK_TIMEOUT.as_secs() / 60
+            ));
+        }
+    };
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "its hook {hook} failed ({}): {}",
+            output.status,
+            tail(&output)
+        ))
+    }
+}
+
+/// The end of what `pipe` gives, if there is one, as much as [`tail`]
+/// keeps, so a hook that writes a dump to its output isn't held in memory.
+async fn read_tail(pipe: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
+    // A character takes up to 4 bytes.
+    const KEPT: usize = KEPT_OUTPUT * 4;
+    let mut kept = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let mut read = [0; 8192];
+        while let Ok(n @ 1..) = pipe.read(&mut read).await {
+            kept.extend_from_slice(&read[..n]);
+            kept.drain(..kept.len().saturating_sub(KEPT));
+        }
+    }
+    kept
+}
+
+/// Where the receiver of `destination`, which may be this Node, serves its
+/// repositories.
+pub fn receiver_address(
+    destination: &Destination,
+    tailnet: &Tailnet,
+    port: u16,
+) -> Result<SocketAddr, String> {
+    let device = std::iter::once(tailnet.me())
+        .chain(tailnet.owned_devices())
+        .find(|device| device.name == destination.node)
+        .ok_or_else(|| format!("no Node named {} is on the tailnet", destination.node))?;
+    let ip = device
+        .ips
+        .iter()
+        .find(|ip| ip.is_ipv4())
+        .or(device.ips.first())
+        .ok_or_else(|| format!("{} has no Tailscale address", destination.node))?;
+    Ok(SocketAddr::new(*ip, port))
+}
+
+/// Whether the repository at `path` exists on the receiver at `addr`. A
+/// receiver that refuses says why here, which restic wouldn't show.
+async fn probe(addr: SocketAddr, path: &str) -> Result<bool, String> {
+    let ask = async {
+        let stream = TcpStream::connect(addr).await?;
+        crate::http::get(stream, &addr.to_string(), &format!("{path}/config")).await
+    };
+    let (status, body) = tokio::time::timeout(PROBE_TIMEOUT, ask)
+        .await
+        .map_err(|_| format!("the receiver at {addr} isn't answering"))?
+        .map_err(|error| format!("can't reach the receiver at {addr}: {error}"))?;
+    match status.as_u16() {
+        200 => Ok(true),
+        404 => Ok(false),
+        _ => Err(format!(
+            "the receiver refused ({status}): {}",
+            String::from_utf8_lossy(&body).trim()
+        )),
+    }
+}
+
+/// The end of what a command wrote, errors last.
+fn tail(output: &Output) -> String {
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = text.trim();
+    match text.char_indices().rev().nth(KEPT_OUTPUT) {
+        Some((start, _)) => format!("…{}", &text[start..]),
+        None if text.is_empty() => "it said nothing".to_owned(),
+        None => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::backup::receiver::{self, Receiver};
+    use crate::tailscale::fake::device;
+    use crate::tailscale::{Identity, UserId};
+
+    /// Serves `receiver` as if every caller were `node`.
+    async fn serve_as(receiver: &Arc<Receiver>, node: &NodeId) -> SocketAddr {
+        let identity = Identity {
+            node: node.clone(),
+            name: node.as_str().to_owned(),
+            user: UserId::new(1),
+            tagged: false,
+        };
+        let router = receiver::router(receiver.clone()).layer(axum::Extension(identity));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        addr
+    }
+
+    /// alpha, with nas at 127.0.0.1, where tests serve a receiver.
+    fn tailnet() -> Tailnet {
+        let me = device("alpha", UserId::new(1), "100.64.0.1");
+        let nas = device("nas", UserId::new(1), "127.0.0.1");
+        Tailnet::new(me, vec![nas]).unwrap()
+    }
+
+    async fn status(addr: SocketAddr, path: &str) -> u16 {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (status, _) = crate::http::get(stream, "localhost", path).await.unwrap();
+        status.as_u16()
+    }
+
+    async fn wait_for(socket: &Path) {
+        for _ in 0..100 {
+            if socket.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{} never appeared", socket.display());
+    }
+
+    /// Writes a shell script at `path` from another process: a file this
+    /// one held open for writing would be inherited by any child forked
+    /// meanwhile on another thread, and couldn't be run ("Text file busy").
+    fn script(path: &Path, body: &str) {
+        let written = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s' "$1" >"$2" && chmod 755 "$2""#,
+            ])
+            .args(["sh", body])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(written.success());
+    }
+
+    fn abs(path: &Path) -> AbsPath {
+        AbsPath::new(path.to_str().unwrap()).unwrap()
+    }
+
+    fn errors(runs: &Runs) -> Vec<(String, Option<String>)> {
+        runs.iter()
+            .map(|(destination, run)| (destination.to_string(), run.error.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn snapshots_go_through_the_receiver_append_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, data) = (dir.path().join("s"), dir.path().join("data"));
+        // The repositories are in the paths backed up, and left out, but
+        // nothing else beside them.
+        let dest = data.join("dest");
+        for dir in [&state, &data, &dest] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(data.join("notes"), "hello").unwrap();
+        fs::write(dest.join("beside"), "kept").unwrap();
+        let password = dir.path().join("password");
+        fs::write(&password, "secret").unwrap();
+        let dest = abs(&dest);
+        let tailnet = tailnet();
+        let alpha = tailnet.me().id.clone();
+        let beta = NodeId::new("n-beta").unwrap();
+
+        let receiver = Arc::new(Receiver::new(state.clone()));
+        receiver.serve(BTreeMap::from([(
+            dest.clone(),
+            BTreeSet::from([alpha.clone()]),
+        )]));
+        wait_for(&state.join("receiver-0.sock")).await;
+        let as_alpha = serve_as(&receiver, &alpha).await;
+        let as_beta = serve_as(&receiver, &beta).await;
+
+        let runner = Runner::open(&state, Some(password), as_alpha.port()).unwrap();
+        let name = BackupName::new("docs").unwrap();
+        let mut backup = Backup::new(
+            vec![abs(&data)],
+            vec![
+                format!("nas:{dest}").parse().unwrap(),
+                "laptop:/b".parse().unwrap(),
+            ],
+        );
+        // Past, so only first tries and retries are due.
+        backup.schedule = "2000-01-01".into();
+        let (nas, laptop) = (
+            backup.destinations[0].clone(),
+            backup.destinations[1].clone(),
+        );
+        let run = |destinations: Vec<Destination>| {
+            let (runner, name, backup, alpha, tailnet) =
+                (&runner, &name, &backup, &alpha, &tailnet);
+            async move {
+                runner
+                    .run(name, backup, &destinations, alpha, tailnet)
+                    .await
+            }
+        };
+        // The first makes the repository; laptop isn't on the tailnet.
+        let first = run(backup.destinations.clone()).await;
+        assert_eq!(
+            errors(&first),
+            [
+                (
+                    laptop.to_string(),
+                    Some("no Node named laptop is on the tailnet".to_owned())
+                ),
+                (nas.to_string(), None),
+            ]
+        );
+        assert_eq!(first[&laptop].failures, 1);
+        let repository = repository_of(&nas, &alpha).unwrap();
+        assert!(runner.state.lock().unwrap().found.contains(&repository));
+        // A destination added since is due at once; laptop's retry isn't
+        // put off by the added one's run.
+        let mut added = backup.clone();
+        let new: Destination = "nas:/new".parse().unwrap();
+        added.destinations.push(new.clone());
+        let at = first[&nas].at;
+        let due = runner.due(&name, &added, at).await.unwrap();
+        assert_eq!(due, std::slice::from_ref(&new));
+        runner.run(&name, &added, &due, &alpha, &tailnet).await;
+        assert_eq!(runner.last_runs()[&name][&laptop], first[&laptop]);
+        // Taken out again, it is forgotten, so it's new if put back.
+        runner.forget_others(&BTreeMap::from([(name.clone(), backup.clone())]), &alpha);
+        assert_eq!(runner.last_runs()[&name], first);
+        // Only laptop is tried again, and nas keeps its snapshot's run.
+        let retry = first[&laptop].at.saturating_add(RETRY_AFTER);
+        let due = runner.due(&name, &backup, retry).await.unwrap();
+        assert_eq!(due, std::slice::from_ref(&laptop));
+        let second = run(due).await;
+        assert_eq!(runner.last_runs()[&name][&nas], first[&nas]);
+        let missed = &second[&laptop];
+        assert_eq!(missed.failures, 2);
+        assert_eq!(
+            missed.retry_at(),
+            Some(missed.at.saturating_add(RETRY_AFTER * 2))
+        );
+        // A hook failing on a retry fails only the destinations retried.
+        let mut hooked = backup.clone();
+        hooked.hook = Some("false".into());
+        let third = runner
+            .run(
+                &name,
+                &hooked,
+                std::slice::from_ref(&laptop),
+                &alpha,
+                &tailnet,
+            )
+            .await;
+        assert_eq!(runner.last_runs()[&name][&nas], first[&nas]);
+        let error = third[&laptop].error.as_deref().unwrap();
+        assert!(error.contains("hook false failed"), "{error}");
+        assert_eq!(third[&laptop].failures, 3);
+        // Found, the repository takes another snapshot.
+        run(vec![nas.clone()]).await;
+
+        let on_disk = crate::backup::repository(&dest, &alpha);
+        let listed = runner
+            .restic(&on_disk, &["snapshots", "--json"])
+            .await
+            .unwrap();
+        assert!(listed.status.success(), "{}", tail(&listed));
+        let snapshots: Vec<serde_json::Value> = serde_json::from_slice(&listed.stdout).unwrap();
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0]["hostname"], alpha.as_str());
+        assert_eq!(
+            snapshots[0]["tags"],
+            serde_json::json!(["heighliner-backup=docs"])
+        );
+        let files = runner.restic(&on_disk, &["ls", "latest"]).await.unwrap();
+        let files = String::from_utf8_lossy(&files.stdout);
+        assert!(files.contains("/notes"), "{files}");
+        assert!(files.contains("/dest/beside"), "{files}");
+        assert!(!files.contains(&format!("/dest/{alpha}/config")), "{files}");
+
+        // The source can't delete what it sent.
+        let id = snapshots[0]["id"].as_str().unwrap();
+        let remote = format!("rest:http://{as_alpha}{on_disk}/");
+        let forget = runner.restic(&remote, &["forget", id]).await.unwrap();
+        assert!(!forget.status.success(), "{}", tail(&forget));
+        assert!(tail(&forget).contains("403"), "{}", tail(&forget));
+
+        // Nor can another Node reach it, or a path out of it.
+        let config = format!("{on_disk}/config");
+        assert_eq!(status(as_alpha, &config).await, 200);
+        assert_eq!(status(as_beta, &config).await, 403);
+        for beyond in [
+            format!("{on_disk}/../{beta}/config"),
+            format!("{on_disk}/{beta}/config"),
+            format!("{on_disk}/data/ab/{id}"),
+            format!("{on_disk}/keys/x"),
+        ] {
+            assert_eq!(status(as_alpha, &beyond).await, 400, "{beyond}");
+        }
+        assert_eq!(
+            status(as_alpha, &format!("/elsewhere/{alpha}/config")).await,
+            403
+        );
+
+        // A repository it found, gone, isn't made again, as on a disk that
+        // isn't mounted.
+        fs::rename(&on_disk, dir.path().join("away")).unwrap();
+        let gone = run(vec![nas.clone()]).await;
+        assert!(
+            errors(&gone)[0].1.as_ref().unwrap().contains("is gone"),
+            "{gone:?}"
+        );
+        assert!(!Path::new(&on_disk).exists());
+
+        // A directory no Backup sends to any more is no longer served.
+        receiver.serve(BTreeMap::new());
+        assert_eq!(status(as_alpha, &config).await, 403);
+    }
+
+    #[tokio::test]
+    async fn a_missing_directory_is_reported_not_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = NodeId::new("n-alpha").unwrap();
+        let missing = abs(&dir.path().join("missing"));
+        let receiver = Arc::new(Receiver::new(dir.path().to_owned()));
+        receiver.serve(BTreeMap::from([(
+            missing.clone(),
+            BTreeSet::from([alpha.clone()]),
+        )]));
+        let as_alpha = serve_as(&receiver, &alpha).await;
+        let repository = crate::backup::repository(&missing, &alpha);
+        let error = probe(as_alpha, &repository).await.unwrap_err();
+        assert!(
+            error.contains("503") && error.contains("isn't a directory"),
+            "{error}"
+        );
+        assert!(!Path::new(missing.as_str()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_failing_hook_takes_no_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let password = dir.path().join("password");
+        fs::write(&password, "secret").unwrap();
+        let runner = Runner::open(dir.path(), Some(password), 1).unwrap();
+        let mut backup = Backup::new(
+            vec![AbsPath::new("/nonexistent").unwrap()],
+            vec!["nas:/b".parse().unwrap()],
+        );
+        backup.hook = Some("false".into());
+        let tailnet = tailnet();
+        let me = tailnet.me().id.clone();
+        let name = BackupName::new("docs").unwrap();
+        let runs = runner
+            .run(&name, &backup, &backup.destinations, &me, &tailnet)
+            .await;
+        let run = &runs[&backup.destinations[0]];
+        let error = run.error.as_deref().unwrap();
+        assert!(error.contains("hook false failed"), "{error}");
+        // Kept, and read back by the next Runner.
+        let reopened = Runner::open(dir.path(), None, 1).unwrap();
+        assert_eq!(reopened.last_runs()[&name], runs);
+        // Tried again RETRY_AFTER later, whatever the schedule says.
+        let retry = run.at.saturating_add(RETRY_AFTER);
+        assert_eq!(
+            reopened.due(&name, &backup, retry).await.unwrap(),
+            backup.destinations
+        );
+        // Forgotten once it isn't declared.
+        reopened.forget_others(&BTreeMap::new(), &me);
+        assert!(
+            Runner::open(dir.path(), None, 1)
+                .unwrap()
+                .last_runs()
+                .is_empty()
+        );
+        let many = DestinationRun {
+            failures: 40,
+            ..run.clone()
+        };
+        assert_eq!(
+            many.retry_at(),
+            Some(many.at.saturating_add(MAX_RETRY_AFTER))
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_password_no_snapshot_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner::open(dir.path(), None, 1).unwrap();
+        let backup = Backup::new(
+            vec![AbsPath::new("/a").unwrap()],
+            vec!["nas:/b".parse().unwrap()],
+        );
+        let tailnet = tailnet();
+        let me = tailnet.me().id.clone();
+        let name = BackupName::new("docs").unwrap();
+        let runs = runner
+            .run(&name, &backup, &backup.destinations, &me, &tailnet)
+            .await;
+        let error = runs[&backup.destinations[0]].error.as_deref().unwrap();
+        assert!(error.contains("no restic password file"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_hook_takes_what_it_started_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hook, pid) = (dir.path().join("hook"), dir.path().join("pid"));
+        script(
+            &hook,
+            &format!("sleep 1000 &\necho $! >{}\nwait\n", pid.display()),
+        );
+        let hook = hook.to_str().unwrap();
+        let started = async {
+            while !fs::read_to_string(&pid).is_ok_and(|pid| pid.ends_with('\n')) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = run_hook(hook) => panic!("the hook finished"),
+            () = started => {}
+        }
+        // The run was stopped, so the sleep it started is gone too.
+        dies(&pid).await;
+    }
+
+    /// Waits for the process whose ID is in the file at `pid` to die.
+    async fn dies(pid: &Path) {
+        let pid = fs::read_to_string(pid).unwrap();
+        let stat = format!("/proc/{}/stat", pid.trim());
+        for _ in 0..100 {
+            let state = fs::read_to_string(&stat).unwrap_or_default();
+            // Gone, or dead and waiting to be reaped.
+            if state
+                .split_whitespace()
+                .nth(2)
+                .is_none_or(|state| state == "Z")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the hook's sleep outlived it");
+    }
+
+    #[tokio::test]
+    async fn only_the_end_of_a_hooks_output_is_kept() {
+        let mut output = vec![b'a'; 100_000];
+        output.extend_from_slice(b"the end");
+        let kept = read_tail(Some(output.as_slice())).await;
+        assert_eq!(kept.len(), KEPT_OUTPUT * 4);
+        assert!(kept.ends_with(b"the end"));
+    }
+
+    #[tokio::test]
+    async fn a_hook_takes_what_it_left_running_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hook, pid) = (dir.path().join("hook"), dir.path().join("pid"));
+        script(
+            &hook,
+            &format!("sleep 1000 &\necho $! >{}\n", pid.display()),
+        );
+        // Done once it exits, though the sleep it left holds its output.
+        let ran = tokio::time::timeout(Duration::from_secs(10), run_hook(hook.to_str().unwrap()));
+        assert_eq!(ran.await, Ok(Ok(())));
+        dies(&pid).await;
+    }
+
+    #[test]
+    fn receivers_are_found_by_machine_name() {
+        let tailnet = tailnet();
+        let addr =
+            |destination: &str| receiver_address(&destination.parse().unwrap(), &tailnet, 7131);
+        assert_eq!(
+            addr("nas:/srv/backups"),
+            Ok("127.0.0.1:7131".parse().unwrap())
+        );
+        // This Node receives its own, append-only too.
+        assert_eq!(addr("alpha:/b"), Ok("100.64.0.1:7131".parse().unwrap()));
+        assert!(
+            addr("laptop:/b")
+                .unwrap_err()
+                .contains("no Node named laptop")
+        );
+    }
+}

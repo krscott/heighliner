@@ -114,16 +114,19 @@ impl Default for Replication {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemStatus {
     pub id: ItemId,
+    /// Its name, as most of its Replicas give it, as for its excludes and
+    /// retention.
     pub name: String,
     /// The source's Node, for a one-way Item.
     pub source: Option<NodeId>,
     pub excludes: Vec<String>,
+    /// Whether every Replica is paused.
     pub paused: bool,
     pub retention_days: Option<NonZeroU32>,
-    /// Whether it was untracked, then brought back by an edit made
-    /// without seeing that.
+    /// Whether its Replicas give it different settings, or Roles that
+    /// don't fit together; the problems say how.
     #[serde(default)]
-    pub resurrected: bool,
+    pub inconsistent: bool,
     /// Whether another Item has its name.
     #[serde(default)]
     pub duplicate_name: bool,
@@ -139,7 +142,7 @@ pub struct ReplicaStatus {
     pub node_name: Option<String>,
     pub path: String,
     pub role: Role,
-    /// Whether the Replica itself is paused; its Item may be too.
+    /// Whether the Replica is paused.
     pub paused: bool,
     /// Whether its Node left the Fleet.
     #[serde(default)]

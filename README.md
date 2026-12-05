@@ -139,7 +139,7 @@ Heighliner tolerates partitions only as far as Tailscale does:
 - There's no LAN fallback outside Tailscale.
 
 Configuration edits are accepted on any Node at any time and merge when Nodes
-reconnect; the latest edit of each Item or Replica wins.
+reconnect; the latest edit of each Replica wins.
 
 ## Development
 

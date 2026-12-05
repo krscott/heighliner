@@ -19,11 +19,11 @@ use crate::api::{
     Resolve, SetPaused, Status, Track, Tracked,
 };
 use crate::bluetooth::Bluetooth;
-use crate::config::{Config, ConfigDb, EditError, Problem};
+use crate::config::{Change, Config, ConfigDb, Edit, EditError, Problem};
 use crate::hlc::Timestamp;
 use crate::input::RemoteInput;
 use crate::model::{
-    AbsPath, Direction, ExcludePattern, Item, ItemId, NodeId, Replica, ReplicaState,
+    AbsPath, Direction, ExcludePattern, ItemId, NodeId, Replica, ReplicaState, Role,
 };
 use crate::protocol::{self, NodeState, NodeStates};
 use crate::syncthing::conflicts::DataConflict;
@@ -210,7 +210,7 @@ impl<T: LocalApi + Clone> Api<T> {
                             node: node.clone(),
                             node_name: name_of(node),
                             path: path.as_str().to_owned(),
-                            role: entry.item.direction.role(node, replica.mirror),
+                            role: replica.role,
                             paused: replica.paused,
                             departed: config.departed.contains(node),
                             state,
@@ -235,21 +235,20 @@ impl<T: LocalApi + Clone> Api<T> {
                 };
                 ItemStatus {
                     id: *id,
-                    name: entry.item.name.clone(),
-                    source: match &entry.item.direction {
-                        Direction::OneWay { source } => Some(source.clone()),
-                        Direction::TwoWay => None,
+                    name: entry.name().to_owned(),
+                    source: match entry.direction() {
+                        Some(Direction::OneWay { source }) => Some(source),
+                        Some(Direction::TwoWay) | None => None,
                     },
                     excludes: entry
-                        .item
-                        .excludes
+                        .excludes()
                         .iter()
                         .map(|pattern| pattern.as_str().to_owned())
                         .collect(),
-                    paused: entry.item.paused,
-                    retention_days: entry.item.retention_days,
-                    resurrected: config.problems.iter().any(|problem| {
-                        matches!(problem, Problem::Resurrected { item } if item == id)
+                    paused: entry.paused(),
+                    retention_days: entry.retention_days(),
+                    inconsistent: config.problems.iter().any(|problem| {
+                        matches!(problem, Problem::Disagreement { item, .. } | Problem::MixedRoles { item } if item == id)
                     }),
                     duplicate_name: config.problems.iter().any(|problem| {
                         matches!(problem, Problem::DuplicateName { items, .. } if items.contains(id))
@@ -326,18 +325,24 @@ impl<T: LocalApi + Clone> Api<T> {
 
     /// This Node's Data Conflicts.
     pub(super) async fn list_conflicts(&self) -> api::Conflicts {
-        let config = self.db.lock().unwrap().config();
+        let (config, me) = {
+            let db = self.db.lock().unwrap();
+            (db.config(), db.node().clone())
+        };
         let mut listed = api::Conflicts {
             conflicts: Vec::new(),
             errors: Vec::new(),
         };
         for (item, found) in self.conflicts.list().await {
-            let entry = config.items.get(&item);
-            let item_name = entry.map_or_else(String::new, |entry| entry.item.name.clone());
+            let replica = config
+                .items
+                .get(&item)
+                .and_then(|entry| entry.replicas.get(&me));
+            let item_name = replica.map_or_else(String::new, |replica| replica.name.clone());
             match found {
                 Ok(found) => {
                     let default = self.conflicts.retention;
-                    let retention = entry.map_or(default, |entry| entry.item.retention(default));
+                    let retention = replica.map_or(default, |replica| replica.retention(default));
                     listed.conflicts.extend(found.into_iter().map(|conflict| {
                         let DataConflict {
                             path,
@@ -447,23 +452,31 @@ impl<T: LocalApi + Clone> Api<T> {
         AbsPath::new(path).map_err(invalid)
     }
 
-    /// Applies `edit` to the records, saves them, and has it applied to
-    /// Syncthing. Names in it are resolved under the same lock, so that
-    /// they can't change meaning before it is made.
-    fn edit<R>(
+    /// Makes the edits `edits` returns, saves them, and has them applied
+    /// to Syncthing. Names in them are resolved under the same lock, so that
+    /// they can't change meaning before they are made.
+    fn edit(
         &self,
-        edit: impl FnOnce(&mut ConfigDb, Timestamp) -> Result<R, Refusal>,
-    ) -> Result<R, Refusal> {
-        let done = edit(&mut self.db.lock().unwrap(), Timestamp::now())?;
+        edits: impl FnOnce(&ConfigDb) -> Result<Vec<Edit>, Refusal>,
+    ) -> Result<(), Refusal> {
+        {
+            let mut db = self.db.lock().unwrap();
+            let edits = edits(&db)?;
+            db.apply(Timestamp::now(), &edits)?;
+        }
         self.edited.notify_one();
         signal(&self.changes);
+        self.save()
+    }
+
+    /// Saves the records after an edit.
+    fn save(&self) -> Result<(), Refusal> {
         self.state.save().map_err(|error| {
             Refusal(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("the edit was made, but saving it failed: {error}"),
             )
-        })?;
-        Ok(done)
+        })
     }
 }
 
@@ -481,7 +494,7 @@ fn item(config: &Config, name: &str) -> Result<ItemId, Refusal> {
     let matching: Vec<ItemId> = config
         .items
         .iter()
-        .filter(|(_, entry)| entry.item.name == name)
+        .filter(|(_, entry)| entry.replicas.values().any(|replica| replica.name == name))
         .map(|(id, _)| *id)
         .collect();
     match &matching[..] {
@@ -526,56 +539,96 @@ impl<T: LocalApi + Clone> Api<T> {
                 .unwrap_or("/")
                 .to_owned(),
         };
-        let direction = if track.one_way {
-            Direction::OneWay {
-                source: node.clone(),
-            }
+        let role = if track.one_way {
+            Role::Source
         } else {
-            Direction::TwoWay
+            Role::Peer
         };
-        let mut item = Item::new(name, direction);
-        item.excludes = track
+        let mut replica = Replica::new(path, name, role);
+        replica.excludes = track
             .excludes
             .into_iter()
             .map(ExcludePattern::new)
             .collect::<Result<_, _>>()
             .map_err(invalid)?;
-        item.retention_days = track.retention_days;
-        let id = ItemId::generate();
-        self.edit(|db, now| Ok(db.track(now, id, item, &node, Replica::new(path))?))?;
-        Ok(id)
+        replica.retention_days = track.retention_days;
+        // Tracking is how existing files become an Item.
+        replica.adopt = true;
+        let item = ItemId::generate();
+        self.edit(|_| {
+            Ok(vec![Edit {
+                item,
+                node,
+                change: Change::Add(replica),
+            }])
+        })?;
+        Ok(item)
     }
 
+    /// Adds a Replica that gives the Item the settings most of its
+    /// Replicas give it. On a one-way Item, it is a mirror.
     pub(super) async fn add_replica(&self, name: &str, add: AddReplica) -> Result<(), Refusal> {
         let node = self.node(add.node.as_deref(), true).await?;
-        let mut replica = Replica::new(self.path(&node, &add.path)?);
-        replica.mirror = add.mirror;
-        replica.adopt = add.adopt;
-        self.edit(|db, now| {
-            let id = item(&db.config(), name)?;
-            Ok(db.add_replica(now, id, &node, replica)?)
+        let path = self.path(&node, &add.path)?;
+        self.edit(|db| {
+            let config = db.config();
+            let item = item(&config, name)?;
+            let mut replica = config
+                .new_replica(item, path, add.mirror)
+                .expect("the item exists");
+            replica.adopt = add.adopt;
+            Ok(vec![Edit {
+                item,
+                node,
+                change: Change::Add(replica),
+            }])
         })
     }
 
     pub(super) async fn remove_replica(&self, name: &str, node: &str) -> Result<(), Refusal> {
         let node = self.node(Some(node), false).await?;
-        self.edit(|db, now| {
-            let id = item(&db.config(), name)?;
-            Ok(db.remove_replica(now, id, &node)?)
+        self.edit(|db| {
+            let item = item(&db.config(), name)?;
+            Ok(vec![Edit {
+                item,
+                node,
+                change: Change::Remove,
+            }])
         })
     }
 
+    /// Removes every Replica of the Item, including ones this version
+    /// can't read.
     pub(super) fn untrack(&self, name: &str) -> Result<(), Refusal> {
-        self.edit(|db, now| {
-            let id = item(&db.config(), name)?;
-            Ok(db.untrack(now, id)?)
+        self.edit(|db| {
+            let item = item(&db.config(), name)?;
+            Ok(db
+                .replica_nodes(item)
+                .into_iter()
+                .map(|node| Edit {
+                    item,
+                    node,
+                    change: Change::Remove,
+                })
+                .collect())
         })
     }
 
+    /// Pauses or resumes every Replica of the Item that this version can
+    /// read.
     pub(super) fn pause_item(&self, name: &str, paused: bool) -> Result<(), Refusal> {
-        self.edit(|db, now| {
-            let id = item(&db.config(), name)?;
-            Ok(db.update_item(now, id, |item| item.paused = paused)?)
+        self.edit(|db| {
+            let config = db.config();
+            let item = item(&config, name)?;
+            Ok(config.items[&item]
+                .replicas
+                .keys()
+                .map(|node| Edit {
+                    item,
+                    node: node.clone(),
+                    change: Change::Pause(paused),
+                })
+                .collect())
         })
     }
 
@@ -586,11 +639,13 @@ impl<T: LocalApi + Clone> Api<T> {
         paused: bool,
     ) -> Result<(), Refusal> {
         let node = self.node(Some(node), false).await?;
-        self.edit(|db, now| {
-            let id = item(&db.config(), name)?;
-            Ok(db.update_replica(now, id, &node, |replica| {
-                replica.paused = paused;
-            })?)
+        self.edit(|db| {
+            let item = item(&db.config(), name)?;
+            Ok(vec![Edit {
+                item,
+                node,
+                change: Change::Pause(paused),
+            }])
         })
     }
 
@@ -610,7 +665,13 @@ impl<T: LocalApi + Clone> Api<T> {
         if !leave.confirm {
             return Err(invalid("leaving can't be undone; confirm it"));
         }
-        self.edit(|db, now| Ok(db.leave(now)?))
+        {
+            let mut db = self.db.lock().unwrap();
+            db.leave(Timestamp::now())?;
+        }
+        self.edited.notify_one();
+        signal(&self.changes);
+        self.save()
     }
 }
 

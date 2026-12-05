@@ -787,7 +787,8 @@ impl<T: LocalApi + Clone> Daemon<T> {
             let name = config
                 .items
                 .get(item)
-                .map_or("", |entry| entry.item.name.as_str());
+                .and_then(|entry| entry.replicas.get(&me))
+                .map_or("", |replica| replica.name.as_str());
             let path = path.map_or("", AbsPath::as_str);
             if matches!(state, ReplicaState::Error { .. }) {
                 tracing::warn!(%item, %name, %path, "this Node's replica {state}");

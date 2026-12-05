@@ -4,7 +4,7 @@ use super::test_instance::{Syncthing, free_port};
 use super::*;
 use crate::config::ConfigDb;
 use crate::hlc::Timestamp;
-use crate::model::{Direction, ExcludePattern, Item, Replica, ReplicaState};
+use crate::model::{Direction, ExcludePattern, Replica, ReplicaState, Role};
 use crate::record::Store;
 use crate::tailscale::UserId;
 use crate::tailscale::fake::device;
@@ -22,10 +22,12 @@ fn alone() -> Tailnet {
     Tailnet::new(device("a", OWNER, "127.0.0.1"), vec![]).unwrap()
 }
 
-fn item(direction: Direction) -> Item {
-    let mut item = Item::new("docs", direction);
-    item.excludes = vec![ExcludePattern::new("*.tmp").unwrap()];
-    item
+/// A peer of `ITEM`, which gives it the name and excludes every test's
+/// Replicas give it.
+fn replica(at: AbsPath) -> Replica {
+    let mut replica = Replica::new(at, "docs", Role::Peer);
+    replica.excludes = vec![ExcludePattern::new("*.tmp").unwrap()];
+    replica
 }
 
 fn path(path: impl AsRef<Path>) -> AbsPath {
@@ -35,14 +37,8 @@ fn path(path: impl AsRef<Path>) -> AbsPath {
 /// Tracks the two-way Item `id` with a Replica at `at` on `on`.
 fn tracked_as(id: ItemId, on: &str, at: &AbsPath) -> ConfigDb {
     let mut db = ConfigDb::new(node(on), Store::default());
-    db.track(
-        Timestamp::now(),
-        id,
-        item(Direction::TwoWay),
-        &node(on),
-        Replica::new(at.clone()),
-    )
-    .unwrap();
+    db.track(Timestamp::now(), id, &node(on), replica(at.clone()))
+        .unwrap();
     db
 }
 
@@ -53,7 +49,7 @@ fn tracked(on: &str, at: &AbsPath) -> ConfigDb {
 /// `ITEM`, tracked on another Node, with a Replica at `at` on this one.
 fn added(at: &AbsPath, adopt: bool) -> ConfigDb {
     let mut db = tracked("x", &path("/srv/docs"));
-    let mut replica = Replica::new(at.clone());
+    let mut replica = replica(at.clone());
     replica.adopt = adopt;
     db.add_replica(Timestamp::now(), ITEM, &node("a"), replica)
         .unwrap();
@@ -233,12 +229,13 @@ async fn an_unreadable_replica_pauses_its_folder() {
     let db = tracked("a", &at);
     syncthing.reconcile(&db.config(), &alone()).await;
 
-    // A newer heighliner rewrites the Item in a schema this one can't read.
+    // A newer heighliner rewrites the Replica in a schema this one can't
+    // read.
     let mut newer = db.store().clone();
     newer.insert(
         crate::record::RecordKey {
-            kind: crate::config::ITEM_KIND.to_owned(),
-            id: ITEM.to_string(),
+            kind: crate::config::REPLICA_KIND.to_owned(),
+            id: format!("{ITEM}/{}", node("a")),
         },
         crate::hlc::Hlc {
             wall: Timestamp::from_millis(u64::MAX / 2),
@@ -319,7 +316,7 @@ async fn only_the_owners_devices_with_addresses_are_configured() {
             .publish(Timestamp::now(), DeviceId::new(SOME_ID).unwrap(), None)
             .unwrap();
         db.merge(other.store(), Timestamp::now());
-        db.add_replica(Timestamp::now(), ITEM, &node(name), Replica::new(path(at)))
+        db.add_replica(Timestamp::now(), ITEM, &node(name), replica(path(at)))
             .unwrap();
     }
     // "gone" isn't on the tailnet; "tagged" is, but isn't the owner's.
@@ -350,16 +347,17 @@ impl Pair {
         let b = Syncthing::start("127.0.0.2", port).await;
         let (a_path, b_path) = (a.dir("a"), b.dir("b"));
         let mut db = ConfigDb::new(node("a"), Store::default());
-        db.track(
-            Timestamp::now(),
-            ITEM,
-            item(direction),
-            &node("a"),
-            Replica::new(a_path.clone()),
-        )
-        .unwrap();
-        let mut replica = Replica::new(b_path.clone());
-        replica.mirror = b_mirror;
+        let one_way = matches!(direction, Direction::OneWay { .. });
+        let mut a_replica = replica(a_path.clone());
+        if one_way {
+            a_replica.role = Role::Source;
+        }
+        db.track(Timestamp::now(), ITEM, &node("a"), a_replica)
+            .unwrap();
+        let mut replica = replica(b_path.clone());
+        if one_way || b_mirror {
+            replica.role = Role::Mirror;
+        }
         db.add_replica(Timestamp::now(), ITEM, &node("b"), replica)
             .unwrap();
         db.publish(
@@ -482,7 +480,7 @@ async fn a_mirror_with_local_changes_doesnt_start_sending() {
     assert!(changed, "Syncthing saw the local change");
     pair.db
         .update_replica(Timestamp::now(), ITEM, &node("b"), |replica| {
-            replica.mirror = false
+            replica.role = Role::Peer
         })
         .unwrap();
     let (_, b_report) = pair.reconcile().await;
@@ -503,13 +501,8 @@ async fn moving_a_replica_starts_afresh_at_the_new_path() {
     // Removed and added again elsewhere, both seen in one round.
     db.remove_replica(Timestamp::now(), ITEM, &node("a"))
         .unwrap();
-    db.add_replica(
-        Timestamp::now(),
-        ITEM,
-        &node("a"),
-        Replica::new(second.clone()),
-    )
-    .unwrap();
+    db.add_replica(Timestamp::now(), ITEM, &node("a"), replica(second.clone()))
+        .unwrap();
     let report = syncthing.reconcile(&db.config(), &alone()).await;
     assert_eq!(
         report.replicas[&ITEM],
@@ -545,7 +538,7 @@ async fn a_paused_mirror_isnt_promoted_until_scanned() {
     pair.db
         .update_replica(Timestamp::now(), ITEM, &node("b"), |replica| {
             replica.paused = false;
-            replica.mirror = false;
+            replica.role = Role::Peer;
         })
         .unwrap();
     pair.reconcile().await;
@@ -788,7 +781,7 @@ async fn a_mirror_is_scanned_with_its_new_excludes_before_promotion() {
         .unwrap();
     pair.db
         .update_replica(Timestamp::now(), ITEM, &node("b"), |replica| {
-            replica.mirror = false
+            replica.role = Role::Peer
         })
         .unwrap();
     let (_, b_report) = pair.reconcile().await;
@@ -854,7 +847,7 @@ async fn replica_states_follow_syncthing() {
             Timestamp::now(),
             ITEM,
             &node("x"),
-            Replica::new(AbsPath::new("/srv/x").unwrap()),
+            replica(AbsPath::new("/srv/x").unwrap()),
         )
         .unwrap();
     assert_eq!(pair.b_state(current).await, ReplicaState::Current);
@@ -983,7 +976,7 @@ async fn a_mirror_with_no_sender_is_an_error() {
     let base = added(&syncthing.dir("docs"), false);
     let mut db = ConfigDb::new(node("a"), base.store().clone());
     db.update_replica(Timestamp::now(), ITEM, &node("a"), |replica| {
-        replica.mirror = true
+        replica.role = Role::Mirror
     })
     .unwrap();
     let mut other = ConfigDb::new(node("x"), base.store().clone());
@@ -1158,7 +1151,7 @@ async fn a_replica_removed_and_added_again_starts_cleanly() {
         "{names:?}"
     );
 
-    db.add_replica(Timestamp::now(), ITEM, &node("a"), Replica::new(at.clone()))
+    db.add_replica(Timestamp::now(), ITEM, &node("a"), replica(at.clone()))
         .unwrap();
     let report = syncthing.reconcile(&db.config(), &alone()).await;
     assert_eq!(report.replicas[&ITEM], Outcome::Configured);

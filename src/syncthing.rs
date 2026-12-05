@@ -370,7 +370,8 @@ pub enum Outcome {
     Missing,
     /// Its path can't be used.
     PathError(String),
-    /// It or its Item was written by a newer heighliner and can't be read.
+    /// Its record was written by another heighliner version and can't be
+    /// read.
     Unreadable,
     /// Syncthing has a folder for it, but this Node doesn't know its Item,
     /// for example before it has pulled the other Nodes' records.
@@ -409,7 +410,7 @@ impl fmt::Display for Outcome {
             ),
             Self::PathError(error) => write!(f, "can't be synced: {error}"),
             Self::Unreadable => f.write_str(
-                "can't be synced: its records were written by a newer heighliner; upgrade this Node",
+                "can't be synced: its record was written by another heighliner version; see the problems for which",
             ),
             Self::Unknown => f.write_str(
                 "is paused: this Node doesn't know its item, for example before it has pulled the other Nodes' records",
@@ -514,7 +515,7 @@ impl Driver {
                     .in_blocking(|path| check_initialized(&path), path.clone())
                     .await
                 {
-                    Ok(()) if !local.paused => {
+                    Ok(()) if !local.replica.paused => {
                         self.sync_ignores(local, !was_paused, &mut report.changed)
                             .await
                     }
@@ -550,17 +551,17 @@ impl Driver {
                 report.replicas.insert(local.item_id, outcome);
                 continue;
             }
-            if in_place.is_none() || local.paused {
+            if in_place.is_none() || local.replica.paused {
                 ignores_after.push(local);
             }
             let mut outcome = Outcome::Configured;
-            let mut folder_type = folder_type(local.role);
+            let mut folder_type = folder_type(local.replica.role);
             if in_place.is_some_and(|folder| folder["type"] == "receiveonly")
                 && folder_type != "receiveonly"
             {
                 // A paused folder isn't scanned, so its local changes can't
                 // be known until it runs again.
-                if was_paused || local.paused {
+                if was_paused || local.replica.paused {
                     folder_type = "receiveonly";
                 } else {
                     let scanned = self
@@ -658,7 +659,7 @@ impl Driver {
                 .get(local.item_id.to_string().as_str())
                 .is_none_or(|folder| folder["path"] != local.replica.path().as_str());
             let mut synced = self.sync_ignores(local, false, &mut report.changed).await;
-            if synced.is_ok() && fresh && !local.paused {
+            if synced.is_ok() && fresh && !local.replica.paused {
                 synced = self.resume(local).await;
             }
             if let Err(outcome) = synced {
@@ -848,12 +849,12 @@ impl Driver {
         devices.extend(shared_with.iter().map(|node| entry(peers[node].0)));
         let mut folder = template.clone();
         folder["id"] = json!(local.item_id.to_string());
-        folder["label"] = json!(local.entry.item.name);
+        folder["label"] = json!(local.replica.name);
         folder["path"] = json!(local.replica.path().as_str());
         folder["filesystemType"] = json!("basic");
         folder["type"] = json!(folder_type);
         folder["devices"] = Value::Array(devices);
-        folder["paused"] = json!(local.paused);
+        folder["paused"] = json!(local.replica.paused);
         folder["markerName"] = json!(MARKER);
         folder["ignoreDelete"] = json!(false);
         // Syncthing never deletes a conflict's copy; heighliner moves it
@@ -863,8 +864,7 @@ impl Driver {
         // content, as a swapped conflict needs.
         folder["modTimeWindowS"] = json!(0);
         let retention_days = local
-            .entry
-            .item
+            .replica
             .retention_days
             .map_or(self.retention_days, |days| u64::from(days.get()));
         folder["versioning"] = json!({
@@ -940,11 +940,10 @@ const STAGED_IGNORE_FILE: &str = ".stignore.heighliner";
 const IGNORE_HEADER: &str =
     "// Written by heighliner from the item's excludes; edit those instead.";
 
-/// An Item's exclude patterns.
+/// The exclude patterns the Replica gives its Item.
 fn excludes(local: &LocalReplica<'_>) -> Vec<String> {
     local
-        .entry
-        .item
+        .replica
         .excludes
         .iter()
         .map(|pattern| pattern.as_str().to_owned())

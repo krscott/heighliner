@@ -122,6 +122,7 @@ pkgs.testers.runNixOSTest {
     headscale.succeed("headscale users create alice")
     key = headscale.succeed("headscale preauthkeys -u 1 create --reusable").strip()
     for machine in [alpha, beta]:
+        machine.wait_for_unit("tailscaled.service")
         machine.succeed(f"tailscale up --login-server https://headscale --auth-key {key}")
     alpha.wait_until_succeeds("tailscale ping beta")
 

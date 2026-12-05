@@ -951,6 +951,6 @@ fn an_unusable_backup_record_is_a_problem() {
     a.merge(&store, t(1));
     let config = a.config();
     assert!(config.backups.is_empty());
-    assert_eq!(config.unreadable_backups, BTreeSet::from([node("b")]));
+    assert!(config.has_unreadable_backups());
     assert_eq!(config.problems.len(), 1, "{:?}", config.problems);
 }

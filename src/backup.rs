@@ -249,7 +249,7 @@ impl Backups {
         let mut waiting = false;
         loop {
             checks.tick().await;
-            let unreadable = has_unreadable_backups(&db.lock().unwrap().config());
+            let unreadable = db.lock().unwrap().config().has_unreadable_backups();
             if unreadable != waiting {
                 waiting = unreadable;
                 match waiting {
@@ -275,20 +275,12 @@ impl Backups {
             let declared = || {
                 let db = db.lock().unwrap();
                 let config = db.config();
-                (!has_unreadable_backups(&config))
+                (!config.has_unreadable_backups())
                     .then(|| receiver::kept(&config, db.node(), &me.name))
             };
             self.retention.apply_due(Timestamp::now(), declared).await;
         }
     }
-}
-
-/// Whether a Node in the Fleet has a Backup whose record can't be read.
-fn has_unreadable_backups(config: &crate::config::Config) -> bool {
-    config
-        .unreadable_backups
-        .iter()
-        .any(|node| !config.departed.contains(node))
 }
 
 /// The tag on every snapshot a Backup takes, naming it, so that a

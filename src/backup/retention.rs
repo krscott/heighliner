@@ -144,7 +144,7 @@ impl Retention {
     /// Keeps `declared` over what was seen before. A repository whose
     /// retention changed has it applied at once, even if it was lately
     /// found locked.
-    pub fn learn(&self, declared: Declared) {
+    fn learn(&self, declared: Declared) {
         let mut state = self.state.lock().unwrap();
         let mut changed = false;
         for (path, backups) in declared {
@@ -237,10 +237,6 @@ impl Retention {
             let Some(repository) = state.repositories.get_mut(&path) else {
                 continue;
             };
-            // Changed meanwhile, it is applied again as it is now.
-            if repository.keep != keep {
-                continue;
-            }
             let failures = match error {
                 Some(_) => repository
                     .last
@@ -452,8 +448,11 @@ fn said(output: &std::process::Output) -> String {
     stderr
         .lines()
         .rev()
-        .find_map(|line| serde_json::from_str::<ExitError>(line).ok())
-        .filter(|error| error.message_type == "exit_error")
+        .find_map(|line| {
+            serde_json::from_str::<ExitError>(line)
+                .ok()
+                .filter(|error| error.message_type == "exit_error")
+        })
         .map_or_else(|| tail(output), |error| error.message.trim().to_owned())
 }
 

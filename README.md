@@ -250,8 +250,9 @@ snapshot, and status lists them.
 
 Give every Node the same restic password, in
 `services.heighliner.backups.passwordFile`. It encrypts the repositories, and
-restoring a snapshot needs it. A Node without one takes no snapshots, though it
-still receives other Nodes'.
+restoring a snapshot needs it. A Node without one takes no snapshots, and though
+it still receives other Nodes', it can't apply their retention, which status
+lists as a Problem.
 
 ### Restoring
 

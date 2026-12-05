@@ -274,6 +274,17 @@ impl Config {
         self.removed.contains(&(item, node.clone()))
     }
 
+    /// Whether a Node in the Fleet has a Backup whose record can't be read,
+    /// as one written by a newer version may not be.
+    pub fn has_unreadable_backups(&self) -> bool {
+        self.problems.iter().any(|problem| match problem {
+            Problem::Unreadable { key, .. } if key.kind == BACKUP_KIND => {
+                parse_backup_id(&key.id).map_or(true, |(node, _)| !self.departed.contains(&node))
+            }
+            _ => false,
+        })
+    }
+
     /// The Items with a Replica on `node` that exists but can't be used,
     /// because its record can't be read.
     pub fn unusable_on(&self, node: &NodeId) -> BTreeSet<ItemId> {
@@ -395,9 +406,6 @@ pub struct Config {
     pub nodes: BTreeMap<NodeId, NodeInfo>,
     /// Each Node's Backups.
     pub backups: BTreeMap<NodeId, BTreeMap<BackupName, Backup>>,
-    /// The Nodes with a Backup whose record can't be read, as one written
-    /// by a newer version may not be.
-    pub unreadable_backups: BTreeSet<NodeId>,
     /// Departed Nodes, which have left the Fleet; none syncs with them.
     pub departed: BTreeSet<NodeId>,
     pub problems: Vec<Problem>,
@@ -455,6 +463,9 @@ impl Config {
                         None => {}
                     }
                 }
+                // A deleted one says nothing, even with an ID this version
+                // can't read.
+                BACKUP_KIND if !matches!(record.latest().1, Content::Live { .. }) => {}
                 BACKUP_KIND => {
                     let (node, name) = match parse_backup_id(&key.id) {
                         Ok(id) => id,
@@ -469,10 +480,7 @@ impl Config {
                         Some(Ok(backup)) => {
                             config.backups.entry(node).or_default().insert(name, backup);
                         }
-                        Some(Err(e)) => {
-                            config.unreadable_backups.insert(node);
-                            config.problems.push(unreadable(e));
-                        }
+                        Some(Err(e)) => config.problems.push(unreadable(e)),
                         None => {}
                     }
                 }

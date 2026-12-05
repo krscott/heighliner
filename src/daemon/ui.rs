@@ -355,7 +355,7 @@ fn backup_card(now: Timestamp, status: &Status, backup: &BackupStatus) -> Markup
     html! {
         li.card {
             p.title {
-                (backup.name) " " span.note { "on " (node_name(status, &backup.node)) }
+                (backup.name) " " span.note { "on " (backup.node_name.as_deref().unwrap_or(backup.node.as_str())) }
                 @if backup.departed { " " span.badge.idle { "departed" } }
                 @if backup.unscheduled.is_some() { " " span.badge.bad { "can't run" } }
             }

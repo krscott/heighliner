@@ -114,8 +114,8 @@ pkgs.testers.runNixOSTest {
     beta_ip = beta.succeed("tailscale ip -4").strip()
     for machine in [alpha, beta]:
         machine.wait_until_succeeds("journalctl -u heighliner.service | grep -q 'serving the Node protocol'")
-    # Written after the first pull round, which a Node without saved state
-    # waits for before its replicas can be edited.
+    # Written after the first pull round, before which a Node started
+    # without its config file refuses edits of its replicas.
     alpha.wait_until_succeeds("test -e /var/lib/heighliner/config.toml", timeout=60)
     beta.wait_until_succeeds("test -e /home/alice/fleet/beta.toml", timeout=60)
 

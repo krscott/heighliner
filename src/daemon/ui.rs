@@ -597,7 +597,13 @@ async fn item<T: LocalApi + Clone>(State(api): State<Api<T>>, Path(id): Path<Str
         }
         p { (replication(now, &item.replication)) }
         div.actions {
-            (pause_button(&actions::item_paused(item.id), item.paused, &item_href(item.id)))
+            @if !item.paused {
+                (pause_button(&actions::item_paused(item.id), false, &item_href(item.id)))
+            }
+            // Partly paused, it can be resumed too.
+            @if item.replicas.iter().any(|replica| replica.paused) {
+                (pause_button(&actions::item_paused(item.id), true, &item_href(item.id)))
+            }
             (confirmed(
                 "Untrack",
                 "Every replica stops syncing. Their files stay where they are.",

@@ -367,6 +367,35 @@ async fn pages_offer_their_actions() {
             "{action}: {item}"
         );
     }
+
+    // Partly paused, it can be paused or resumed.
+    let nas = crate::model::NodeId::new("n-nas").unwrap();
+    let mut nas_db = ConfigDb::new(nas.clone(), crate::record::Store::default());
+    nas_db.merge(daemon.db().lock().unwrap().store(), Timestamp::now());
+    let replica = nas_db
+        .config()
+        .new_replica(ITEM, AbsPath::new("/srv/nas").unwrap(), false)
+        .unwrap();
+    nas_db
+        .add_replica(Timestamp::now(), ITEM, &nas, replica)
+        .unwrap();
+    daemon
+        .db()
+        .lock()
+        .unwrap()
+        .merge(nas_db.store(), Timestamp::now());
+    let item_buttons = |page: &str| {
+        page.matches(&format!("action=\"{}\"", actions::item_paused(ITEM)))
+            .count()
+    };
+    assert_eq!(item_buttons(&item), 1);
+    daemon
+        .api()
+        .pause_replica("docs", "n-laptop", true)
+        .await
+        .unwrap();
+    let (_, _, item) = get_page(&daemon, &format!("/items/{ITEM}")).await;
+    assert_eq!(item_buttons(&item), 2, "{item}");
 }
 
 #[tokio::test]

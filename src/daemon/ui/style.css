@@ -477,6 +477,11 @@ form.stack button {
   padding: 0;
 }
 
+/* A tap on an alert count is its link's, even as the count is redrawn. */
+#apps .badge {
+  pointer-events: none;
+}
+
 #apps a {
   flex: 1;
   display: flex;

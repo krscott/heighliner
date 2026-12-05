@@ -1,7 +1,7 @@
 // The bar atop every page: the connection's state, which the page's own
 // script tells it in a "connection" event, Fullscreen, the Apps sidebar,
-// fetched with its alerts counted each time it opens, and the Peripherals
-// menu, which connects a Peripheral paired with this Node to it.
+// whose alerts are counted each time it opens, and the Peripherals menu,
+// which connects a Peripheral paired with this Node to it.
 "use strict";
 (() => {
   const connection = document.querySelector(".bar .connection");
@@ -47,7 +47,9 @@
           const href = CSS.escape(next.getAttribute("href"));
           const link = apps.querySelector(`a[href="${href}"]`);
           if (link) {
-            link.innerHTML = next.innerHTML;
+            if (link.innerHTML !== next.innerHTML) {
+              link.innerHTML = next.innerHTML;
+            }
             const label = next.getAttribute("aria-label");
             if (label) {
               link.setAttribute("aria-label", label);

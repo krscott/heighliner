@@ -439,7 +439,8 @@ pub fn format_status(status: &Status) -> String {
     if !status.problems.is_empty() {
         out.push_str("Problems:\n");
         for problem in &status.problems {
-            out.push_str(&format!("  {problem}\n"));
+            // Its own lines indented under it.
+            out.push_str(&format!("  {}\n", problem.replace('\n', "\n    ")));
         }
     }
     out

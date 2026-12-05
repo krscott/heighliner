@@ -359,7 +359,7 @@ fn status_names_flags_replication_and_nodes() {
                 every_sender: false,
             }],
         }],
-        problems: Vec::new(),
+        problems: vec!["config file can't be used: line 2\n  | x\n  ^".into()],
     };
     let text = format_status(&status);
     let expected = format!(
@@ -370,6 +370,10 @@ Nodes:
   laptop: this Node
   nas: unreachable; last read at 1970-01-01T00:00:00Z
   old: speaks protocol {}, not {}; upgrade it
+Problems:
+  config file can't be used: line 2
+      | x
+      ^
 ",
         ItemId::from_u128(1),
         crate::protocol::MAJOR - 1,

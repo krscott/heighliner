@@ -542,25 +542,25 @@ fn a_node_declares_its_own_replicas_only() {
     a.merge(&future, t(2));
     sync(&mut a, &mut b, t(2));
 
-    let mut declared = a.own_replicas();
-    assert_eq!(declared.keys().collect::<Vec<_>>(), [&ITEM]);
+    let mut declared = a.own();
+    assert_eq!(declared.replicas.keys().collect::<Vec<_>>(), [&ITEM]);
     // Undeclared, the unreadable record is deleted.
     assert!(a.declare(t(3), &declared));
     assert_eq!(a.config().problems, []);
     assert!(!a.declare(t(3), &declared));
-    declared.get_mut(&ITEM).unwrap().paused = true;
+    declared.replicas.get_mut(&ITEM).unwrap().paused = true;
     assert!(a.declare(t(3), &declared));
     assert!(a.config().items[&ITEM].replicas[&node("a")].paused);
     assert!(!a.declare(t(3), &declared));
 
     // Undeclared, a's Replica goes; b's stays.
-    assert!(a.declare(t(4), &BTreeMap::new()));
+    assert!(a.declare(t(4), &Declared::default()));
     let config = a.config();
     assert_eq!(
         config.items[&ITEM].replicas.keys().collect::<Vec<_>>(),
         [&node("b")]
     );
-    assert!(!a.declare(t(4), &BTreeMap::new()));
+    assert!(!a.declare(t(4), &Declared::default()));
 
     // A Node that has left declares nothing, so its Replicas stay removed.
     let device = DeviceId::new("MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD");
@@ -908,4 +908,48 @@ proptest! {
             problems
         );
     }
+}
+
+#[test]
+fn a_nodes_backups_are_what_it_declares() {
+    let mut a = db("a");
+    let mut b = db("b");
+    let name = BackupName::new("docs").unwrap();
+    let backup = Backup::new(
+        vec![AbsPath::new("/home/alice/docs").unwrap()],
+        vec!["b:/srv/backups".parse().unwrap()],
+    );
+    let mut declared = Declared::default();
+    declared.backups.insert(name.clone(), backup.clone());
+    assert!(a.declare(t(1), &declared));
+    assert!(!a.declare(t(1), &declared));
+    assert!(a.knows_node(&node("a")));
+    sync(&mut a, &mut b, t(1));
+    assert_eq!(b.config().backups[&node("a")][&name], backup);
+    assert_eq!(a.own(), declared);
+
+    declared.backups.get_mut(&name).unwrap().schedule = "hourly".into();
+    assert!(a.declare(t(2), &declared));
+    sync(&mut a, &mut b, t(2));
+    assert_eq!(b.config().backups[&node("a")][&name].schedule, "hourly");
+
+    // Undeclared, it goes everywhere.
+    assert!(a.declare(t(3), &Declared::default()));
+    sync(&mut a, &mut b, t(3));
+    assert!(b.config().backups.is_empty());
+    assert_eq!(b.config().problems, []);
+}
+
+#[test]
+fn an_unusable_backup_record_is_a_problem() {
+    let a = db("a");
+    let store = foreign_store(vec![(
+        backup_key(&node("b"), &BackupName::new("docs").unwrap()),
+        live(SCHEMA, json!({"paths": [], "destinations": ["a:/b"]})),
+    )]);
+    let mut a = a;
+    a.merge(&store, t(1));
+    let config = a.config();
+    assert!(config.backups.is_empty());
+    assert_eq!(config.problems.len(), 1, "{:?}", config.problems);
 }

@@ -14,7 +14,7 @@ use crate::hlc::Timestamp;
 
 /// Fields of a record that this version of heighliner does not know. They are
 /// kept and written back unchanged.
-type UnknownFields = Map<String, Value>;
+pub(crate) type UnknownFields = Map<String, Value>;
 
 /// A value that failed validation.
 #[derive(Clone, Debug, PartialEq, Eq)]

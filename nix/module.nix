@@ -149,11 +149,11 @@ in
       example = "/home/alice/fleet/laptop.toml";
       description = ''
         This Node's config file: the TOML file declaring the replicas it
-        holds, which is the source of truth for them. If it doesn't exist
-        when the daemon starts, the daemon writes it after its first pull
-        of the other Nodes' records, from them and its saved state. The daemon
-        rereads it when it changes, and edits it when the web UI or CLI
-        changes them, keeping its comments.
+        holds and its backups, which is the source of truth for them. If
+        it doesn't exist when the daemon starts, the daemon writes it
+        after its first pull of the other Nodes' records, from them and
+        its saved state. The daemon rereads it when it changes, and edits
+        it when the web UI or CLI changes them, keeping its comments.
 
         It may be a symlink, for example into a checkout of your
         configuration; edits replace what it points to by writing a new
@@ -177,6 +177,30 @@ in
       type = lib.types.ints.positive;
       default = 60;
       description = "Seconds between pulls of the other Nodes' configuration.";
+    };
+
+    backups = {
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 7131;
+        description = ''
+          The port this Node serves the restic repositories it receives
+          Backups in on, on its Tailscale addresses. Every Node of a Fleet
+          must use the same one.
+        '';
+      };
+
+      passwordFile = lib.mkOption {
+        type = lib.types.nullOr (lib.types.strMatching "/.+");
+        default = null;
+        example = "/run/secrets/heighliner-restic";
+        description = ''
+          A file holding the restic repositories' password, readable by
+          the user. Give every Node the same one; restoring a snapshot
+          needs it too. Without it, this Node takes no snapshots of its
+          Backups, though it still receives other Nodes'.
+        '';
+      };
     };
 
     remoteInput.enable = lib.mkEnableOption ''
@@ -206,6 +230,7 @@ in
     # Reachable only over Tailscale.
     networking.firewall.interfaces.${interfaceName}.allowedTCPPorts = [
       cfg.port
+      cfg.backups.port
       syncthingPort
     ];
 
@@ -232,6 +257,13 @@ in
         "heighliner-syncthing.service"
         "tailscaled.service"
       ];
+      # restic takes Backups' snapshots, rest-server receives them, and
+      # systemd-analyze reads their schedules.
+      path = [
+        pkgs.restic
+        pkgs.restic-rest-server
+        config.systemd.package
+      ];
       serviceConfig = service // {
         ExecStart = lib.escapeShellArgs (
           map toString (
@@ -252,6 +284,12 @@ in
               socket
               "--syncthing-api-key-file"
               apiKeyFile
+              "--backup-port"
+              cfg.backups.port
+            ]
+            ++ lib.optionals (cfg.backups.passwordFile != null) [
+              "--backup-password-file"
+              cfg.backups.passwordFile
             ]
             ++ lib.optional cfg.remoteInput.enable "--remote-input"
           )

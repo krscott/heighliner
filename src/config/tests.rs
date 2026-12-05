@@ -561,6 +561,13 @@ fn a_node_declares_its_own_replicas_only() {
         [&node("b")]
     );
     assert!(!a.declare(t(4), &BTreeMap::new()));
+
+    // A Node that has left declares nothing, so its Replicas stay removed.
+    let device = DeviceId::new("MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD");
+    a.publish(t(5), device.unwrap(), None).unwrap();
+    a.leave(t(6)).unwrap();
+    assert!(!a.declare(t(7), &declared));
+    assert!(!a.config().items[&ITEM].replicas.contains_key(&node("a")));
 }
 
 #[test]

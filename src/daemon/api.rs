@@ -23,12 +23,10 @@ use crate::config::{Change, Config, ConfigDb, Edit, EditError, Problem};
 use crate::config_file;
 use crate::hlc::Timestamp;
 use crate::input::RemoteInput;
-use crate::model::{
-    AbsPath, Direction, ExcludePattern, ItemId, NodeId, Replica, ReplicaState, Role,
-};
+use crate::model::{AbsPath, ExcludePattern, ItemId, NodeId, Replica, ReplicaState, Role};
 use crate::protocol::{self, NodeState, NodeStates, ReplicaEdits};
 use crate::syncthing::conflicts::DataConflict;
-use crate::tailscale::LocalApi;
+use crate::tailscale::{self, LocalApi, Tailnet};
 
 /// What the API's handlers share.
 pub(super) struct Api<T> {
@@ -251,16 +249,13 @@ impl<T: LocalApi + Clone> Api<T> {
                 ItemStatus {
                     id: *id,
                     name: entry.name().to_owned(),
-                    source: match entry.direction() {
-                        Some(Direction::OneWay { source }) => Some(source),
-                        Some(Direction::TwoWay) | None => None,
-                    },
+                    direction: entry.direction(),
                     excludes: entry
                         .excludes()
                         .iter()
                         .map(|pattern| pattern.as_str().to_owned())
                         .collect(),
-                    paused: entry.paused(),
+                    paused: config.paused(*id),
                     retention_days: entry.retention_days(),
                     inconsistent: config.problems.iter().any(|problem| {
                         matches!(problem, Problem::Disagreement { item, .. } | Problem::MixedRoles { item } if item == id)
@@ -461,21 +456,15 @@ impl<T: LocalApi + Clone> Api<T> {
         } else {
             path.to_owned()
         };
-        let path = api::normalize(&path);
-        if path.split('/').any(|part| part == "..") {
-            return Err(invalid(format!(
-                "{path} has a .. in it, which only its Node can resolve; give the path without it"
-            )));
-        }
-        AbsPath::new(path).map_err(invalid)
+        api::replica_path(&path).map_err(invalid)
     }
 
     /// Makes the edits `edits` returns, each on the Node that owns its
     /// Replica: this Node's in its config file, another Node's by asking it
-    /// to edit its own, and a Departed Node's, which can only be removed, in
-    /// the records. Names in them are resolved, and the edits checked
-    /// against the Problems they'd add, under one lock. If some Nodes can't
-    /// make theirs, the others' stay made.
+    /// to edit its own, and those of a Node that has left, which can only
+    /// be removed, in the records. Names in them are resolved, and the edits
+    /// checked against the Problems they'd add, under one lock. If some
+    /// Nodes can't make theirs, the others' stay made.
     async fn edit(
         &self,
         edits: impl FnOnce(&ConfigDb) -> Result<Vec<Edit>, Refusal>,
@@ -490,84 +479,104 @@ impl<T: LocalApi + Clone> Api<T> {
             }
             (db.node().clone(), db.config().departed, by_node)
         };
+        let tailnet = if by_node.keys().any(|node| *node != me) {
+            Some(self.tailscale.status().await)
+        } else {
+            None
+        };
+        // A Node that has left the Fleet, or the tailnet, won't come back
+        // to edit its config file.
+        let left = |node: &NodeId| {
+            departed.contains(node)
+                || matches!(&tailnet, Some(Ok(tailnet))
+                    if *node != me && !tailnet.owned_devices().any(|device| device.id == *node))
+        };
         for (node, changes) in &by_node {
             let removes_only = changes
                 .iter()
                 .all(|(_, change)| matches!(change, Change::Remove));
-            if departed.contains(node) && !removes_only {
+            if left(node) && !removes_only {
                 return Err(Refusal(
                     StatusCode::CONFLICT,
                     format!("{node} has left the Fleet, so its replicas can only be removed"),
                 ));
             }
         }
-        let count = by_node.len();
+        // Those of Nodes that have left go last, since removing them may
+        // need the others' removed first, so as not to leave a mirror with
+        // no sender.
+        let (leaving, staying): (Vec<_>, Vec<_>) =
+            by_node.into_iter().partition(|(node, _)| left(node));
+        let mut made = 0;
         let mut failed = Vec::new();
-        for (node, changes) in by_node {
+        for (node, changes) in staying.into_iter().chain(leaving) {
             let result = if node == me {
                 self.edit_here(&changes)
-            } else if departed.contains(&node) {
+            } else if left(&node) {
                 self.remove_departed(&node, &changes)
             } else {
-                self.edit_on(&node, changes).await
+                let tailnet = tailnet.as_ref().expect("asked for another Node's edits");
+                self.edit_on(&node, tailnet, changes).await
             };
-            if let Err(refusal) = result {
-                failed.push(refusal);
+            match result {
+                Ok(()) => made += 1,
+                Err(refusal) => failed.push(refusal),
             }
         }
         self.edited.notify_one();
         signal(&self.changes);
-        match failed.len() {
-            0 => self.save(),
-            1 if count == 1 => Err(failed.remove(0)),
-            _ => {
-                let status = failed[0].0;
-                let reasons: Vec<String> = failed.into_iter().map(|refusal| refusal.1).collect();
-                Err(Refusal(
-                    status,
-                    format!(
-                        "{}; the edits on the other Nodes were made",
-                        reasons.join("; ")
-                    ),
-                ))
-            }
+        self.save()?;
+        if failed.is_empty() {
+            return Ok(());
         }
+        let status = failed[0].0;
+        let mut message = failed
+            .into_iter()
+            .map(|refusal| refusal.1)
+            .collect::<Vec<_>>()
+            .join("; ");
+        if made > 0 {
+            message.push_str("; the edits on the other Nodes were made");
+        }
+        Err(Refusal(status, message))
     }
 
     /// Makes `changes` to this Node's Replicas, in its config file.
-    pub(super) fn edit_here(&self, changes: &[(ItemId, Change)]) -> Result<(), Refusal> {
-        {
-            let mut declarations = self.declarations.lock().unwrap();
-            if let Some(error) = declarations.error() {
-                return Err(Refusal(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "this Node's config file can't be edited until it can be used: {error}"
-                    ),
-                ));
-            }
-            declarations
-                .edit(&mut self.db.lock().unwrap(), changes)
-                .map_err(|error| {
-                    let status = match error {
-                        config_file::Error::Declared(_) | config_file::Error::Undeclared(_) => {
-                            StatusCode::CONFLICT
-                        }
-                        config_file::Error::Invalid { .. } => StatusCode::CONFLICT,
-                        config_file::Error::Read { .. } | config_file::Error::Write { .. } => {
-                            StatusCode::INTERNAL_SERVER_ERROR
-                        }
-                    };
-                    Refusal(status, error.to_string())
-                })?;
+    fn edit_here(&self, changes: &[(ItemId, Change)]) -> Result<(), Refusal> {
+        let mut declarations = self.declarations.lock().unwrap();
+        if let Some(error) = declarations.error() {
+            return Err(Refusal(
+                StatusCode::CONFLICT,
+                format!("this Node's config file can't be edited until it can be used: {error}"),
+            ));
         }
+        declarations
+            .edit(&mut self.db.lock().unwrap(), changes)
+            .map_err(|error| {
+                let status = match error {
+                    config_file::Error::Read { .. } | config_file::Error::Write { .. } => {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                    config_file::Error::Missing(_)
+                    | config_file::Error::Invalid { .. }
+                    | config_file::Error::Declared(_)
+                    | config_file::Error::Undeclared(_) => StatusCode::CONFLICT,
+                };
+                Refusal(status, error.to_string())
+            })
+    }
+
+    /// Makes `changes` to this Node's Replicas for another Node, and has
+    /// them applied.
+    pub(super) fn edit_for_another(&self, changes: &[(ItemId, Change)]) -> Result<(), Refusal> {
+        self.edit_here(changes)?;
         self.edited.notify_one();
         signal(&self.changes);
         self.save()
     }
 
-    /// Removes a Departed Node's Replicas from the records, since it won't
-    /// come back to edit its config file.
+    /// Removes the Replicas of a Node that has left from the records, since
+    /// it won't come back to edit its config file.
     fn remove_departed(&self, node: &NodeId, changes: &[(ItemId, Change)]) -> Result<(), Refusal> {
         let edits: Vec<Edit> = changes
             .iter()
@@ -581,10 +590,16 @@ impl<T: LocalApi + Clone> Api<T> {
         Ok(())
     }
 
-    /// Asks `node` to make `changes` to its Replicas, in its config file.
-    async fn edit_on(&self, node: &NodeId, changes: Vec<(ItemId, Change)>) -> Result<(), Refusal> {
+    /// Asks `node` to make `changes` to its Replicas, in its config file,
+    /// finding it in `tailnet`.
+    async fn edit_on(
+        &self,
+        node: &NodeId,
+        tailnet: &Result<Tailnet, tailscale::Error>,
+        changes: Vec<(ItemId, Change)>,
+    ) -> Result<(), Refusal> {
         let unavailable = |message: String| Refusal(StatusCode::SERVICE_UNAVAILABLE, message);
-        let tailnet = self.tailscale.status().await.map_err(|error| {
+        let tailnet = tailnet.as_ref().map_err(|error| {
             unavailable(format!(
                 "can't ask Tailscale where {node} is, so its config file can't be edited from here; edit it on that Node directly: {error}"
             ))
@@ -609,7 +624,16 @@ impl<T: LocalApi + Clone> Api<T> {
                     }
                     return Ok(());
                 }
-                Err(error) if error.is_unreachable() => {}
+                // Not sent, so it can be sent to another address.
+                Err(protocol::Error::Connect { .. }) => {}
+                Err(protocol::Error::Timeout { .. }) => {
+                    return Err(Refusal(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        format!(
+                            "{name} didn't answer in time, so its replicas may or may not have been edited; check its status"
+                        ),
+                    ));
+                }
                 Err(error) if error.is_not_found() => {
                     return Err(Refusal(
                         StatusCode::BAD_GATEWAY,
@@ -900,7 +924,7 @@ async fn node_edit<T: LocalApi + Clone>(
     edits: Result<Json<ReplicaEdits>, JsonRejection>,
 ) -> Answer<()> {
     let Json(ReplicaEdits { edits }) = edits.map_err(rejected)?;
-    Ok(Json(api.edit_here(&edits)?))
+    Ok(Json(api.edit_for_another(&edits)?))
 }
 
 /// This Node's Replicas' states, for the other Nodes (Node protocol).

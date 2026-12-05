@@ -81,11 +81,15 @@ fn mistakes_are_refused_saying_where() {
         ),
         (
             format!("[replicas.{ITEM}]\nname = \"x\"\npath = \"x\"\nrole = \"peer\"\n"),
-            "must be absolute",
+            "isn't absolute",
         ),
         (
             format!("[replicas.{ITEM}]\nname = \"x\"\npath = \"/a/../b\"\nrole = \"peer\"\n"),
-            "must be normalized",
+            "has a .. in it",
+        ),
+        (
+            format!("[replicas.{ITEM}]\nname = \" \"\npath = \"/x\"\nrole = \"peer\"\n"),
+            "name: it can't be blank",
         ),
         (
             format!(
@@ -128,6 +132,7 @@ fn edits_keep_comments_and_order() {
 role = "source"
 name = "photos"
 path = "~/photos" # relative to home
+paused = false # until the disk is in
 "#
     );
     fs::write(&path, &original).unwrap();
@@ -151,7 +156,7 @@ path = "~/photos" # relative to home
 role = "source"
 name = "photos"
 path = "~/photos" # relative to home
-paused = true
+paused = true # until the disk is in
 
 [replicas.{ITEM}]
 name = "docs"
@@ -172,6 +177,12 @@ fn an_edit_that_doesnt_fit_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let config = file(&path);
+    assert!(matches!(
+        config.edit(&[(ITEM, Change::Add(peer("/x")))]),
+        Err(Error::Missing(_))
+    ));
+    assert!(!path.exists());
+    config.create(&Declared::default()).unwrap();
     config.edit(&[(ITEM, Change::Add(peer("/x")))]).unwrap();
     let before = fs::read_to_string(&path).unwrap();
 
@@ -256,11 +267,9 @@ fn a_dangling_symlink_is_written_where_it_points() {
     let target = dir.path().join("node.toml");
     let link = dir.path().join("config.toml");
     symlink(&target, &link).unwrap();
-    file(&link)
-        .edit(&[(ITEM, Change::Add(peer("/x")))])
-        .unwrap();
+    file(&link).create(&Declared::default()).unwrap();
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
-    assert!(fs::read_to_string(&target).unwrap().contains("[replicas."));
+    assert!(fs::read_to_string(&target).unwrap().starts_with(HEADER));
 }
 
 #[test]
@@ -275,4 +284,22 @@ fn a_symlink_loop_is_an_error() {
         matches!(error, Error::Read { .. } | Error::Write { .. }),
         "{error}"
     );
+}
+
+#[test]
+fn settings_this_version_cant_write_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = file(&path);
+    config.create(&Declared::default()).unwrap();
+    let newer: Replica = serde_json::from_value(serde_json::json!({
+        "path": "/x", "name": "x", "role": "peer", "backup": "daily",
+    }))
+    .unwrap();
+    let error = config
+        .edit(&[(ITEM, Change::Add(newer))])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("upgrade it on this Node"), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), HEADER);
 }

@@ -21,7 +21,7 @@ use crate::api::{
     self, AddReplica, Reach, Refused, Replication, SetPaused, Status, Track, Tracked,
 };
 use crate::http::{self, BoxError};
-use crate::model::{NodeId, ReplicaState};
+use crate::model::{Direction, NodeId, ReplicaState};
 use crate::tailscale::{self, LocalApi};
 
 /// How long a request may take.
@@ -344,8 +344,8 @@ pub fn format_status(status: &Status) -> String {
         out.push_str("No items are tracked.\n");
     }
     for item in &status.items {
-        let direction = match &item.source {
-            Some(source) => {
+        let direction = match &item.direction {
+            Some(Direction::OneWay { source }) => {
                 let name = item
                     .replicas
                     .iter()
@@ -354,7 +354,8 @@ pub fn format_status(status: &Status) -> String {
                     .unwrap_or(source.as_str());
                 format!("one-way from {name}")
             }
-            None => "two-way".to_owned(),
+            Some(Direction::TwoWay) => "two-way".to_owned(),
+            None => "roles that don't fit together".to_owned(),
         };
         let mut flags = String::new();
         for (set, flag) in [

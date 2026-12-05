@@ -211,8 +211,9 @@ fn main() -> ExitCode {
             syncthing_api_key_file,
             remote_input,
         } => run_daemon(daemon::Options {
+            config_file: config_file
+                .unwrap_or_else(|| state_dir.join(heighliner::config_file::DEFAULT_NAME)),
             state_dir,
-            config_file,
             port,
             tailscale_socket,
             pull_every: Duration::from_secs(pull_every),

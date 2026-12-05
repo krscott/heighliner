@@ -22,10 +22,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::num::NonZeroU32;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -59,6 +59,8 @@ pub enum Error {
         path: PathBuf,
         source: io::Error,
     },
+    /// An edit found no file to edit.
+    Missing(PathBuf),
     Write {
         path: PathBuf,
         source: io::Error,
@@ -78,6 +80,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read { path, source } => write!(f, "can't read {}: {source}", path.display()),
+            Self::Missing(path) => write!(f, "{} is missing", path.display()),
             Self::Write { path, source } => write!(f, "can't write {}: {source}", path.display()),
             Self::Invalid { path, error } => write!(f, "{} is invalid: {error}", path.display()),
             Self::Declared(item) => write!(
@@ -165,6 +168,9 @@ impl ConfigFile {
                         "replicas.{key}: the key must be an item ID, a lowercase UUID"
                     ))
                 })?;
+            if declaration.name.trim().is_empty() {
+                return Err(invalid(format!("replicas.{key}.name: it can't be blank")));
+            }
             let path = self
                 .expand(&declaration.path)
                 .map_err(|error| invalid(format!("replicas.{key}.path: {error}")))?;
@@ -178,7 +184,8 @@ impl ConfigFile {
         Ok(declared)
     }
 
-    /// `path` with a leading `~` standing for the home.
+    /// `path` with a leading `~` standing for the home, written as a
+    /// Replica's path is.
     fn expand(&self, path: &str) -> Result<AbsPath, String> {
         let expanded = match path.strip_prefix('~') {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => {
@@ -190,13 +197,15 @@ impl ConfigFile {
             }
             _ => path.to_owned(),
         };
-        AbsPath::new(expanded).map_err(|error| error.to_string())
+        crate::api::replica_path(&expanded)
     }
 
     /// Makes `edits` to the file, all or none, and returns what it then
-    /// declares. A missing file starts empty.
+    /// declares.
     pub fn edit(&self, edits: &[(ItemId, Change)]) -> Result<Declared, Error> {
-        let text = self.read()?.unwrap_or_default();
+        let text = self
+            .read()?
+            .ok_or_else(|| Error::Missing(self.path.clone()))?;
         self.edit_text(&text, edits)
     }
 
@@ -249,10 +258,17 @@ impl ConfigFile {
                         .get_mut(&key)
                         .and_then(Item::as_table_like_mut)
                         .ok_or(Error::Undeclared(*item))?;
-                    if *paused {
-                        entry.insert("paused", value(true));
-                    } else {
-                        entry.remove("paused");
+                    // Set in place, keeping any comment on it.
+                    match entry.get_mut("paused").and_then(Item::as_value_mut) {
+                        Some(existing) => {
+                            let decor = existing.decor().clone();
+                            *existing = (*paused).into();
+                            *existing.decor_mut() = decor;
+                        }
+                        None if *paused => {
+                            entry.insert("paused", value(true));
+                        }
+                        None => {}
                     }
                 }
                 Change::Remove => {
@@ -265,9 +281,15 @@ impl ConfigFile {
             }
         }
         let text = doc.to_string();
-        // What was written must read back as what was meant.
+        // What is written must read back as what was meant, which a Replica
+        // with settings this version doesn't know wouldn't.
         let written = self.parse(&text)?;
-        debug_assert_eq!(written, declared);
+        if written != declared {
+            return Err(Error::Invalid {
+                path: self.path.clone(),
+                error: "the edit sets something this version of heighliner can't write; upgrade it on this Node".to_owned(),
+            });
+        }
         self.write(&text)?;
         Ok(written)
     }
@@ -279,8 +301,17 @@ impl ConfigFile {
             path: self.path.clone(),
             source,
         })?;
-        write_atomically(&target, text.as_bytes()).map_err(|source| Error::Write {
-            path: target,
+        let write = || {
+            // The target's permissions, or readable by all for a new file.
+            let mode = match fs::metadata(&target) {
+                Ok(metadata) => metadata.permissions().mode() & 0o7777,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => 0o644,
+                Err(error) => return Err(error),
+            };
+            crate::atomic::write(&target, text.as_bytes(), mode)
+        };
+        write().map_err(|source| Error::Write {
+            path: target.clone(),
             source,
         })
     }
@@ -354,44 +385,6 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other(format!(
         "more than {MAX_LINKS} symlinks to follow"
     )))
-}
-
-/// Replaces `path` with `bytes` so that a crash leaves either the old or
-/// the new file, keeping its permissions, or making it readable by all if
-/// it is new.
-fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mode = match fs::metadata(path) {
-        Ok(metadata) => metadata.permissions().mode() & 0o7777,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => 0o644,
-        Err(error) => return Err(error),
-    };
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("the path has no file name"))?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(".heighliner-tmp");
-    let tmp = path.with_file_name(tmp_name);
-    // A file left by a crash may have other permissions, so start afresh.
-    match fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)?;
-    // The umask may have narrowed the mode.
-    file.set_permissions(fs::Permissions::from_mode(mode))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        File::open(dir)?.sync_all()?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

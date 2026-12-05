@@ -98,6 +98,7 @@ _Avoid_: Remote control, remote desktop (implies the screen), KVM, virtual keybo
 - An **Item** exists while it has a **Replica**; removing its last **Replica** untracks it.
 - Each **Replica** gives its **Item** a name, excludes and retention, which every **Replica** of the **Item** should give alike; where they differ, each **Node** uses its own.
 - An **Item**'s **Direction** follows from its **Replicas**' **Roles**; a source alongside another **Replica** that sends fits neither **Direction**.
+- Each **Node** declares its **Replicas** in its own config file, and only that **Node** edits them, except that any **Node** may remove a **Departed Node**'s.
 - The **Replicas** of a **Departed Node** stay until they are removed explicitly.
 - Removing a **Replica** or untracking an **Item** never deletes files.
 - Every data movement is ongoing replication between **Replicas**; there is no one-shot copy or move.

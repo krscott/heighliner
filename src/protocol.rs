@@ -2,7 +2,8 @@
 //!
 //! Daemons pull each other's records, and the states of each other's
 //! Replicas, ask each other for their Peripherals and to act on them
-//! (ADR-0006), and send edits of a Node's Replicas to that Node (ADR-0008). `GET /node/hello` says which major
+//! (ADR-0006), and send edits of a Node's Replicas to that Node
+//! (ADR-0008). `GET /node/hello` says which major
 //! version of the protocol a Node speaks; every version keeps its
 //! `protocol` and `heighliner` fields. Every other route sits under
 //! `/node/v<major>/`, and Nodes whose majors differ don't exchange records.
@@ -155,6 +156,7 @@ pub enum Error {
         addr: SocketAddr,
         source: BoxError,
     },
+    /// Connected, but no answer came in time.
     Timeout {
         addr: SocketAddr,
     },
@@ -237,10 +239,20 @@ async fn exchange<T: DeserializeOwned>(
     request: hyper::Request<Full<Bytes>>,
     timeout: Duration,
 ) -> Result<T, Error> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    // A connection that can't be made in time counts as not made, so that
+    // a timeout means the request may have arrived.
+    let stream = match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(source)) => return Err(Error::Connect { addr, source }),
+        Err(_) => {
+            return Err(Error::Connect {
+                addr,
+                source: io::ErrorKind::TimedOut.into(),
+            });
+        }
+    };
     let exchange = async {
-        let stream = TcpStream::connect(addr)
-            .await
-            .map_err(|source| Error::Connect { addr, source })?;
         let (status, body) = http::send(stream, &addr.to_string(), request)
             .await
             .map_err(|source| Error::Http { addr, source })?;
@@ -260,7 +272,7 @@ async fn exchange<T: DeserializeOwned>(
         }
         serde_json::from_slice(&body).map_err(|source| Error::Decode { addr, source })
     };
-    tokio::time::timeout(timeout, exchange)
+    tokio::time::timeout_at(deadline, exchange)
         .await
         .map_err(|_| Error::Timeout { addr })?
 }

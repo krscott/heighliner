@@ -50,7 +50,7 @@ fn track(daemon: &Daemon<Fake>, name: &str) {
 
 /// Changes this Node's Replicas as the API does: in its config file.
 fn edit_here(daemon: &Daemon<Fake>, changes: Vec<(ItemId, Change)>) {
-    daemon.api().edit_here(&changes).unwrap();
+    daemon.api().edit_for_another(&changes).unwrap();
 }
 
 /// Starts `item` with `replica` on this Node, adopting its files.
@@ -250,25 +250,6 @@ async fn one_daemon_per_state_directory() {
         .unwrap();
     let second = Daemon::open(tailnet("127.0.0.1", &[]), dir.path(), 1).await;
     assert!(matches!(second, Err(Error::StateLocked { .. })));
-}
-
-#[tokio::test]
-async fn a_stale_temporary_file_doesnt_loosen_permissions() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let stale = dir.path().join("state.tmp");
-    fs::write(&stale, "stale").unwrap();
-    fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).unwrap();
-    let daemon = Daemon::open(tailnet("127.0.0.1", &[]), dir.path(), 1)
-        .await
-        .unwrap();
-    track(&daemon, "docs");
-    daemon.save().unwrap();
-    let mode = fs::metadata(dir.path().join(STATE_FILE))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
 }
 
 #[tokio::test]
@@ -982,15 +963,23 @@ fn config_file(dir: &std::path::Path) -> PathBuf {
     dir.join(config_file::DEFAULT_NAME)
 }
 
+/// Rereads `daemon`'s config file as two polls do, which a change takes;
+/// returns whether that changed anything.
+fn settle(daemon: &Daemon<Fake>) -> bool {
+    let first = daemon.reload().unwrap();
+    daemon.reload().unwrap() || first
+}
+
 #[tokio::test]
 async fn a_missing_config_file_starts_with_the_replicas_held() {
     let dir = tempfile::tempdir().unwrap();
     let fake = tailnet("127.0.0.1", &[]);
     let daemon = Daemon::open(fake.clone(), dir.path(), 1).await.unwrap();
-    // A file declaring nothing to start with.
-    let text = fs::read_to_string(config_file(dir.path())).unwrap();
-    assert!(!text.contains("[replicas"), "{text}");
+    // None until there's something to declare.
+    assert!(!config_file(dir.path()).exists());
     track(&daemon, "docs");
+    let text = fs::read_to_string(config_file(dir.path())).unwrap();
+    assert!(text.contains(&format!("[replicas.{ITEM}]")), "{text}");
     daemon.save().unwrap();
     drop(daemon);
 
@@ -1021,22 +1010,26 @@ async fn the_config_file_is_followed_as_it_changes() {
         let config = daemon.db().lock().unwrap().config();
         config.items.get(&ITEM).map(|entry| entry.name().to_owned())
     };
-    assert!(!daemon.reload().unwrap());
+    assert!(!settle(&daemon));
 
+    // A change is followed once read the same twice, so that a file caught
+    // halfway through being saved isn't.
     fs::write(
         &path,
         format!("[replicas.{ITEM}]\nname = \"docs\"\npath = \"/srv/docs\"\nrole = \"peer\"\n"),
     )
     .unwrap();
+    assert!(!daemon.reload().unwrap());
+    assert_eq!(held(&daemon), None);
     assert!(daemon.reload().unwrap());
     assert_eq!(held(&daemon).as_deref(), Some("docs"));
-    assert!(!daemon.reload().unwrap());
+    assert!(!settle(&daemon));
 
     // A mistake keeps the Replicas as they were, says why, and holds off
     // edits that would overwrite it.
     fs::write(&path, format!("[replicas.{ITEM}]\nname = \"notes\"\n")).unwrap();
-    assert!(daemon.reload().unwrap());
-    assert!(!daemon.reload().unwrap());
+    assert!(settle(&daemon));
+    assert!(!settle(&daemon));
     assert_eq!(held(&daemon).as_deref(), Some("docs"));
     let status = daemon.api().status().await;
     assert!(
@@ -1051,13 +1044,13 @@ async fn the_config_file_is_followed_as_it_changes() {
 
     // So does a missing file.
     fs::remove_file(&path).unwrap();
-    assert!(daemon.reload().unwrap());
+    assert!(settle(&daemon));
     assert_eq!(held(&daemon).as_deref(), Some("docs"));
     assert!(daemon.api().status().await.problems[0].contains("is missing"));
 
     // Once the file is back, it is followed again.
     fs::write(&path, "").unwrap();
-    assert!(daemon.reload().unwrap());
+    assert!(settle(&daemon));
     assert_eq!(held(&daemon), None);
     assert!(daemon.api().status().await.problems.is_empty());
 }
@@ -1094,7 +1087,7 @@ async fn edits_go_to_the_node_that_owns_the_replica() {
 
     // Its own Node checks the edit too.
     fs::write(config_file(b_dir.path()), "").unwrap();
-    b.reload().unwrap();
+    settle(&b);
     let refused = a.api().pause_replica("docs", "127.0.0.2", false).await;
     let refused = refused.unwrap_err();
     assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);
@@ -1102,7 +1095,7 @@ async fn edits_go_to_the_node_that_owns_the_replica() {
 
     // A Node that can't be reached can't have its Replicas edited.
     fs::write(config_file(b_dir.path()), text).unwrap();
-    b.reload().unwrap();
+    settle(&b);
     drop(b_servers);
     tokio::task::yield_now().await;
     let refused = a
@@ -1144,4 +1137,115 @@ async fn a_config_file_unusable_from_the_start_keeps_the_replicas_held() {
             .contains_key(&ITEM)
     );
     assert!(reopened.api().status().await.problems[0].contains("config file can't be used"));
+}
+
+/// Gives `daemon` the records of a Replica of `ITEM` at `path` on `node`,
+/// as if pulled from it.
+fn replica_elsewhere(daemon: &Daemon<Fake>, node: &str, path: &str) {
+    let node = NodeId::new(node).unwrap();
+    let mut db = crate::config::ConfigDb::new(node.clone(), Store::default());
+    db.merge(daemon.db().lock().unwrap().store(), Timestamp::now());
+    let replica = db
+        .config()
+        .new_replica(ITEM, AbsPath::new(path).unwrap(), true)
+        .unwrap();
+    db.add_replica(Timestamp::now(), ITEM, &node, replica)
+        .unwrap();
+    daemon
+        .db()
+        .lock()
+        .unwrap()
+        .merge(db.store(), Timestamp::now());
+}
+
+#[tokio::test]
+async fn a_node_gone_from_the_tailnet_has_its_replicas_removed_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(tailnet("127.0.0.1", &[]), dir.path(), 1)
+        .await
+        .unwrap();
+    track(&daemon, "docs");
+    replica_elsewhere(&daemon, "n-gone", "/srv/gone");
+
+    let refused = daemon
+        .api()
+        .pause_replica("docs", "n-gone", true)
+        .await
+        .unwrap_err();
+    assert!(refused.1.contains("can only be removed"), "{}", refused.1);
+    daemon.api().untrack("docs").await.unwrap();
+    assert!(daemon.db().lock().unwrap().config().items.is_empty());
+}
+
+#[tokio::test]
+async fn an_edit_some_nodes_cant_make_says_which_were_made() {
+    let port = free_port().await;
+    let dir = tempfile::tempdir().unwrap();
+    // Nothing answers at 127.0.0.2 or 127.0.0.3.
+    let daemon = Daemon::open(
+        tailnet("127.0.0.1", &["127.0.0.2", "127.0.0.3"]),
+        dir.path(),
+        port,
+    )
+    .await
+    .unwrap();
+    track(&daemon, "docs");
+    replica_elsewhere(&daemon, "n-127.0.0.2", "/srv/b");
+    replica_elsewhere(&daemon, "n-127.0.0.3", "/srv/c");
+
+    let refused = daemon.api().pause_item("docs", true).await.unwrap_err();
+    assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        refused.1.contains("127.0.0.2 can't be reached")
+            && refused.1.contains("127.0.0.3 can't be reached")
+            && refused
+                .1
+                .ends_with("; the edits on the other Nodes were made"),
+        "{}",
+        refused.1
+    );
+    let refused = daemon
+        .api()
+        .pause_replica("docs", "127.0.0.2", true)
+        .await
+        .unwrap_err();
+    assert!(!refused.1.contains("were made"), "{}", refused.1);
+}
+
+#[tokio::test]
+async fn a_node_whose_state_was_lost_gets_its_replicas_back_from_the_others() {
+    let port = free_port().await;
+    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = Daemon::open(tailnet("127.0.0.1", &["127.0.0.2"]), a_dir.path(), port)
+        .await
+        .unwrap();
+    let _a_servers = a.listen().await.unwrap();
+    let b = Daemon::open(tailnet("127.0.0.2", &["127.0.0.1"]), b_dir.path(), port)
+        .await
+        .unwrap();
+    let b_servers = b.listen().await.unwrap();
+    track(&a, "docs");
+    b.pull_round().await.unwrap();
+    edit_here(
+        &b,
+        vec![(ITEM, Change::Add(replica(AbsPath::new("/srv/b").unwrap())))],
+    );
+    a.pull_round().await.unwrap();
+    drop((b_servers, b));
+    let b_node = NodeId::new("n-127.0.0.2").unwrap();
+
+    // b starts again with nothing: no state, no config file.
+    let lost = tempfile::tempdir().unwrap();
+    let b = Daemon::open(tailnet("127.0.0.2", &["127.0.0.1"]), lost.path(), port)
+        .await
+        .unwrap();
+    assert!(!config_file(lost.path()).exists());
+    b.pull_round().await.unwrap();
+    let text = fs::read_to_string(config_file(lost.path())).unwrap();
+    assert!(text.contains("path = \"/srv/b\""), "{text}");
+    assert!(
+        b.db().lock().unwrap().config().items[&ITEM]
+            .replicas
+            .contains_key(&b_node)
+    );
 }

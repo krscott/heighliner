@@ -149,17 +149,17 @@ in
       example = "/home/alice/fleet/laptop.toml";
       description = ''
         This Node's config file: the TOML file declaring the replicas it
-        holds, which is the source of truth for them. The daemon writes the
-        replicas it holds to it if it doesn't exist, rereads it when it
-        changes, and edits it when the web UI or CLI changes them, keeping
-        its comments.
+        holds, which is the source of truth for them. If it doesn't exist
+        when the daemon starts, the daemon writes it once it knows this
+        Node's replicas. The daemon rereads it when it changes, and edits
+        it when the web UI or CLI changes them, keeping its comments.
 
         It may be a symlink, for example into a checkout of your
         configuration; edits replace what it points to by writing a new
         file beside it and renaming that over it. So the user must be able
         to write the file and the directory it's in, which rules out /etc
-        and /usr, read-only to the daemon. It isn't copied into the Nix
-        store, which would make it read-only.
+        and /usr, read-only to the daemon. Give it as a string, not a Nix
+        path, which would be copied into the read-only Nix store.
       '';
     };
 

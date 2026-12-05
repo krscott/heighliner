@@ -24,7 +24,7 @@ use crate::api::{
 use crate::bluetooth;
 use crate::hlc::Timestamp;
 use crate::http::percent_encode;
-use crate::model::{ItemId, ReplicaState, Role};
+use crate::model::{Direction, ItemId, ReplicaState, Role};
 use crate::protocol;
 use crate::tailscale::LocalApi;
 
@@ -347,9 +347,10 @@ fn flags(item: &ItemStatus) -> Markup {
 }
 
 fn direction(status: &Status, item: &ItemStatus) -> String {
-    match &item.source {
-        Some(source) => format!("one-way from {}", node_name(status, source)),
-        None => "two-way".to_owned(),
+    match &item.direction {
+        Some(Direction::OneWay { source }) => format!("one-way from {}", node_name(status, source)),
+        Some(Direction::TwoWay) => "two-way".to_owned(),
+        None => "roles that don't fit together".to_owned(),
     }
 }
 

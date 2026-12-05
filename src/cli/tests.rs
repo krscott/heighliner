@@ -339,7 +339,7 @@ fn status_names_flags_replication_and_nodes() {
         items: vec![ItemStatus {
             id: ItemId::from_u128(1),
             name: "docs".into(),
-            source: None,
+            direction: Some(crate::model::Direction::TwoWay),
             excludes: Vec::new(),
             paused: false,
             retention_days: None,

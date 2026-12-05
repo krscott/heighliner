@@ -7,10 +7,9 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io;
 use std::net::SocketAddr;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,7 +27,7 @@ use crate::config_file::{self, ConfigFile, Declared};
 use crate::discovery;
 use crate::hlc::{Hlc, Timestamp};
 use crate::input::RemoteInput;
-use crate::model::{AbsPath, ItemId, NodeId, ReplicaState};
+use crate::model::{AbsPath, ItemId, NodeId, Replica, ReplicaState};
 use crate::protocol::{self, Hello};
 use crate::record::Store;
 use crate::syncthing::{self, Driver, Outcome};
@@ -300,7 +299,7 @@ impl StateFile {
         if *saved == bytes {
             return Ok(());
         }
-        write_atomically(&self.path, &bytes).map_err(|source| Error::State {
+        crate::atomic::write(&self.path, &bytes, 0o600).map_err(|source| Error::State {
             path: self.path.clone(),
             source,
         })?;
@@ -311,10 +310,18 @@ impl StateFile {
 
 /// This Node's config file and what it last declared, which the records
 /// of this Node's Replicas follow.
+///
+/// A daemon that starts without the file writes it once its records hold
+/// any of this Node's Replicas, which they may only after a pull if its
+/// state directory was lost, or before its first edit. Until then the file
+/// declares nothing, so the records are left as they are.
 pub(crate) struct Declarations {
     file: ConfigFile,
     /// The text last read, to notice changes, unless it couldn't be used.
     read: Option<String>,
+    /// A change seen once, applied once read again the same, so that a
+    /// file caught halfway through being saved isn't applied.
+    pending: Option<String>,
     /// What the file last declared, unless it has never been usable.
     declared: Option<Declared>,
     /// Why the file can't be used, as last tried. Until it can, the
@@ -323,32 +330,16 @@ pub(crate) struct Declarations {
 }
 
 impl Declarations {
-    /// Opens `file`, writing this Node's Replicas in `db` to it if it
-    /// doesn't exist, and makes `db` follow what it declares.
+    /// Opens `file`, and makes `db` follow what it declares.
     fn open(file: ConfigFile, db: &mut ConfigDb) -> Self {
         let mut declarations = Self {
             file,
             read: None,
+            pending: None,
             declared: None,
             error: None,
         };
-        let path = declarations.file.path().display().to_string();
-        if let Ok(None) = declarations.file.read() {
-            let declared = Declared {
-                replicas: db.own_replicas(),
-            };
-            match declarations.file.create(&declared) {
-                Ok(()) => tracing::info!(
-                    %path,
-                    replicas = declared.replicas.len(),
-                    "wrote this Node's replicas to its new config file"
-                ),
-                Err(error) => {
-                    declarations.fail(error.to_string());
-                }
-            }
-        }
-        declarations.reload(db);
+        declarations.reload(db, true);
         declarations
     }
 
@@ -356,11 +347,19 @@ impl Declarations {
         self.error.as_deref()
     }
 
-    /// Reads the file again and, if it changed, makes `db` follow it.
-    /// Returns whether the records or the file's error changed.
-    fn reload(&mut self, db: &mut ConfigDb) -> bool {
+    /// Reads the file again and, if it changed, makes `db` follow it; one
+    /// not `settled` only once two reads agree. Returns whether the records
+    /// or the file's error changed.
+    fn reload(&mut self, db: &mut ConfigDb, settled: bool) -> bool {
         let text = match self.file.read() {
             Ok(Some(text)) => text,
+            Ok(None) if self.declared.is_none() => {
+                let replicas = db.own_replicas();
+                if replicas.is_empty() {
+                    return false;
+                }
+                return self.create(db, replicas);
+            }
             Ok(None) => {
                 return self.fail(format!(
                     "{} is missing; this Node's replicas stay as it last declared them until it is back",
@@ -370,8 +369,14 @@ impl Declarations {
             Err(error) => return self.fail(error.to_string()),
         };
         if self.read.as_ref() == Some(&text) {
+            self.pending = None;
             return false;
         }
+        if !settled && self.pending.as_ref() != Some(&text) {
+            self.pending = Some(text);
+            return false;
+        }
+        self.pending = None;
         match self.file.parse(&text) {
             Ok(declared) => {
                 self.read = Some(text);
@@ -386,29 +391,53 @@ impl Declarations {
         }
     }
 
-    /// Makes `db` follow what the file last declared, for example after a
-    /// merge brought in another version of this Node's records. A file never
-    /// usable since the daemon started leaves the records as they are.
-    fn declare(&self, db: &mut ConfigDb) -> bool {
-        self.declared
-            .as_ref()
-            .is_some_and(|declared| db.declare(Timestamp::now(), &declared.replicas))
+    /// Writes `replicas`, this Node's, to a new file, and follows it.
+    fn create(&mut self, db: &mut ConfigDb, replicas: BTreeMap<ItemId, Replica>) -> bool {
+        let count = replicas.len();
+        match self.file.create(&Declared { replicas }) {
+            Ok(()) => {
+                tracing::info!(
+                    path = %self.file.path().display(),
+                    replicas = count,
+                    "wrote this Node's replicas to its new config file"
+                );
+                self.reload(db, true)
+            }
+            Err(error) => self.fail(error.to_string()),
+        }
     }
 
-    /// Makes `edits` to the file, then has `db` follow it.
+    /// Makes `db` follow what the file last declared, for example after a
+    /// merge brought in another version of this Node's records, or writes
+    /// the file if it is still to be written and now can be.
+    fn declare(&mut self, db: &mut ConfigDb) -> bool {
+        match &self.declared {
+            Some(declared) => db.declare(Timestamp::now(), &declared.replicas),
+            None => self.reload(db, true),
+        }
+    }
+
+    /// Makes `edits` to the file, then has `db` follow it. A missing file
+    /// is first written with the Replicas the records hold.
     pub(crate) fn edit(
         &mut self,
         db: &mut ConfigDb,
         edits: &[(ItemId, crate::config::Change)],
     ) -> Result<(), config_file::Error> {
+        if self.file.read()?.is_none() {
+            self.file.create(&Declared {
+                replicas: db.own_replicas(),
+            })?;
+        }
         self.file.edit(edits)?;
-        self.reload(db);
+        self.reload(db, true);
         Ok(())
     }
 
     /// Records why the file can't be used; returns whether that's news.
     fn fail(&mut self, error: String) -> bool {
         self.read = None;
+        self.pending = None;
         if self.error.as_ref() == Some(&error) {
             return false;
         }
@@ -481,8 +510,9 @@ impl Replicas {
 }
 
 impl<T: LocalApi + Clone> Daemon<T> {
-    /// Opens the state in `state_dir`, creating it if needed, for this
-    /// device, with the config file in it. Fails if another daemon uses it.
+    /// Opens the state in `state_dir`, as [`Daemon::open_with`] does, with
+    /// the config file in it.
+    #[cfg(test)]
     pub async fn open(api: T, state_dir: &Path, port: u16) -> Result<Self, Error> {
         let config_file = state_dir.join(config_file::DEFAULT_NAME);
         Self::open_with(api, state_dir, config_file, port).await
@@ -956,12 +986,13 @@ impl<T: LocalApi + Clone> Daemon<T> {
         signal(&self.changes);
     }
 
-    /// Reads the config file again, and makes the records follow it if it
-    /// changed. Returns whether what the API shows changed.
+    /// Reads the config file again, and makes the records follow it once
+    /// two reads find the same change. Returns whether what the API shows
+    /// changed.
     pub fn reload(&self) -> Result<bool, Error> {
         let changed = {
             let mut declarations = self.declarations.lock().unwrap();
-            declarations.reload(&mut self.db.lock().unwrap())
+            declarations.reload(&mut self.db.lock().unwrap(), false)
         };
         if changed {
             self.save()?;
@@ -997,7 +1028,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
 /// config file declares wins over any other version of its records the
 /// merge brought in.
 fn merge(declarations: &Mutex<Declarations>, db: &Mutex<ConfigDb>, store: &Store) -> usize {
-    let declarations = declarations.lock().unwrap();
+    let mut declarations = declarations.lock().unwrap();
     let mut db = db.lock().unwrap();
     let rejected = db.merge(store, Timestamp::now());
     declarations.declare(&mut db);
@@ -1090,38 +1121,12 @@ fn same_kind(a: &ReplicaState, b: &ReplicaState) -> bool {
     }
 }
 
-/// Replaces `path` with `bytes`, readable only by this user, so that a
-/// crash leaves either the old or the new file. Callers hold the state
-/// directory's lock, so the temporary file is theirs.
-fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    // A file left by a crash may have other permissions, so start afresh.
-    match fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        File::open(dir)?.sync_all()?;
-    }
-    Ok(())
-}
-
 /// How to run the daemon.
 #[derive(Clone, Debug)]
 pub struct Options {
     pub state_dir: PathBuf,
-    /// This Node's config file; `config.toml` in the state directory if
-    /// none.
-    pub config_file: Option<PathBuf>,
+    /// This Node's config file.
+    pub config_file: PathBuf,
     pub port: u16,
     pub tailscale_socket: PathBuf,
     pub pull_every: Duration,
@@ -1148,11 +1153,7 @@ pub struct SyncthingOptions {
 /// changes, since its records then belong to the old one.
 pub async fn run(options: Options) -> Result<(), Error> {
     let api = Client::new(options.tailscale_socket);
-    let config_file = options
-        .config_file
-        .clone()
-        .unwrap_or_else(|| options.state_dir.join(config_file::DEFAULT_NAME));
-    let mut daemon = open_when_ready(api, &options.state_dir, &config_file, options.port)
+    let mut daemon = open_when_ready(api, &options.state_dir, &options.config_file, options.port)
         .await?
         .with_retention(options.retention)
         .with_remote_input(if options.remote_input {
@@ -1233,7 +1234,7 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
             _ = reloads.tick() => match daemon.reload() {
                 Ok(true) => pulls.reset_immediately(),
                 Ok(false) => {}
-                Err(error) => tracing::warn!(%error, "saving the config file's changes failed"),
+                Err(error) => tracing::warn!(%error, "saving the records after the config file changed failed"),
             },
             _ = changed.notified() => {
                 tokio::select! {

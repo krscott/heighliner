@@ -7,9 +7,10 @@ touchpad and keyboard. See [GLOSSARY.md](GLOSSARY.md) for the vocabulary
 and [docs/adr](docs/adr) for the foundational decisions.
 
 Each Node runs a heighliner daemon and a Syncthing instance that heighliner
-configures completely. Nodes find each other over Tailscale, share the Fleet's
-configuration, and keep accepting edits while they can't reach each other.
-Syncthing only talks over the tailnet.
+configures completely. Each Node declares its Replicas in a config file of its
+own, and Nodes find each other over Tailscale and share what they declare.
+Replication keeps going while Nodes can't reach each other. Syncthing only
+talks over the tailnet.
 
 ## Install
 
@@ -158,8 +159,11 @@ fixed, edits to it are refused.
 The file may be a symlink, say into a checkout of your configuration. An edit
 writes a new file beside its target and renames it over the target, so the
 user heighliner runs as must be able to write both the file and its directory.
-If the file doesn't exist when the daemon starts, the daemon writes the Node's
-current Replicas to it.
+If the file doesn't exist when the daemon starts, the daemon writes it once it
+knows the Node's Replicas, from its saved state, from the other Nodes, or from
+the first edit. A change to the file takes effect once two reads, two seconds
+apart, find it the same, so a file caught halfway through being saved isn't
+used.
 
 ## Partition limits
 
@@ -173,8 +177,8 @@ Heighliner tolerates partitions only as far as Tailscale does:
 
 Each Node's Replicas are edited in its own config file, so an edit made from
 another Node fails while that Node can't be reached; edit its file directly
-instead. A Node's edits reach the others when they reconnect. A Departed Node's
-Replicas can be removed from any Node.
+instead. A Node's edits reach the others when they reconnect. The Replicas of a
+Node that has left the Fleet, or the tailnet, can be removed from any Node.
 
 ## Development
 

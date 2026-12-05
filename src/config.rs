@@ -147,11 +147,6 @@ impl ItemEntry {
         *self.agreed(|replica| &replica.retention_days)
     }
 
-    /// Whether every Replica is paused.
-    pub fn paused(&self) -> bool {
-        self.replicas.values().all(|replica| replica.paused)
-    }
-
     /// Its Direction, unless its Roles mix a source with another Replica
     /// that sends.
     pub fn direction(&self) -> Option<Direction> {
@@ -217,9 +212,26 @@ impl Config {
             .collect()
     }
 
+    /// Whether `item` is paused: every Replica of it is, leaving out a
+    /// Departed Node's unless only those are left.
+    pub fn paused(&self, item: ItemId) -> bool {
+        let Some(entry) = self.items.get(&item) else {
+            return false;
+        };
+        let mut staying = entry
+            .replicas
+            .iter()
+            .filter(|(node, _)| !self.departed.contains(*node))
+            .peekable();
+        if staying.peek().is_none() {
+            return entry.replicas.values().all(|replica| replica.paused);
+        }
+        staying.all(|(_, replica)| replica.paused)
+    }
+
     /// A new Replica of `item` at `path` that gives the Item the settings
-    /// most of its Replicas give it: a mirror on a one-way Item or if
-    /// `mirror`, and otherwise a peer.
+    /// most of its Replicas give it, and is paused if the Item is: a mirror
+    /// on a one-way Item or if `mirror`, and otherwise a peer.
     pub fn new_replica(&self, item: ItemId, path: AbsPath, mirror: bool) -> Option<Replica> {
         let entry = self.items.get(&item)?;
         let role = match entry.direction() {
@@ -230,6 +242,7 @@ impl Config {
         let mut replica = Replica::new(path, entry.name(), role);
         replica.excludes = entry.excludes().to_vec();
         replica.retention_days = entry.retention_days();
+        replica.paused = self.paused(item);
         Some(replica)
     }
 
@@ -649,7 +662,13 @@ impl ConfigDb {
     /// file's Replicas, which are the source of truth for them, whatever
     /// Problems that brings. Returns whether anything changed.
     pub fn declare(&mut self, now: Timestamp, declared: &BTreeMap<ItemId, Replica>) -> bool {
+        let config = self.config();
         let me = self.node().clone();
+        // A Node that has left declares nothing, so that the others can
+        // remove its Replicas for good.
+        if config.departed.contains(&me) {
+            return false;
+        }
         let suffix = format!("/{me}");
         let undeclared: Vec<RecordKey> = self
             .store
@@ -662,7 +681,6 @@ impl ConfigDb {
             })
             .map(|(key, _)| key.clone())
             .collect();
-        let config = self.config();
         let mut changed = !undeclared.is_empty();
         for key in undeclared {
             self.delete(now, key);

@@ -25,7 +25,7 @@ fn track(daemon: &Daemon<Fake>, name: &str) {
     replica.adopt = true;
     daemon
         .api()
-        .edit_here(&[(ITEM, Change::Add(replica))])
+        .edit_for_another(&[(ITEM, Change::Add(replica))])
         .unwrap();
 }
 
@@ -201,12 +201,12 @@ async fn only_the_daemons_own_pages_can_post() {
         let (code, _, _) = post_form(&daemon, &path, "paused=true", origin).await;
         assert_eq!(code, StatusCode::FORBIDDEN, "{origin:?}");
     }
-    assert!(!daemon.db().lock().unwrap().config().items[&ITEM].paused());
+    assert!(!daemon.db().lock().unwrap().config().paused(ITEM));
 
     let (code, location, _) = post_form(&daemon, &path, "paused=true", OURS).await;
     assert_eq!(code, StatusCode::SEE_OTHER);
     assert_eq!(location.as_deref(), Some(format!("/items/{ITEM}").as_str()));
-    assert!(daemon.db().lock().unwrap().config().items[&ITEM].paused());
+    assert!(daemon.db().lock().unwrap().config().paused(ITEM));
 }
 
 #[tokio::test]
@@ -243,7 +243,7 @@ async fn a_directory_is_tracked_and_edited_through_forms() {
         (code, location.as_deref()),
         (StatusCode::SEE_OTHER, Some(back.as_str()))
     );
-    assert!(daemon.db().lock().unwrap().config().items[&id].paused());
+    assert!(daemon.db().lock().unwrap().config().paused(id));
 
     // A replica on a Node that has left the Fleet can only be removed.
     let nas_node = crate::model::NodeId::new("n-nas").unwrap();

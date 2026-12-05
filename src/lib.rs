@@ -3,6 +3,7 @@
 //! between Nodes, and takes Remote Input from the web UI.
 
 pub mod api;
+mod atomic;
 pub mod auth;
 pub mod bluetooth;
 pub mod cli;

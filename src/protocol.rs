@@ -30,6 +30,7 @@ use tokio::net::TcpStream;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::Refused;
+use crate::backup::BackupStates;
 use crate::bluetooth::{Address, Paired};
 use crate::config::{Change, ConfigDb};
 use crate::hlc::Timestamp;
@@ -47,10 +48,13 @@ const RECORDS_PATH: &str = "/node/v1/records";
 pub const STATES_PATH: &str = "/node/v1/states";
 
 /// The answer to `GET` [`STATES_PATH`]: the states of the answering Node's
-/// Replicas, as it last read them.
+/// Replicas, as it last read them, and how its part in Backups goes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStates {
     pub states: BTreeMap<ItemId, NodeState>,
+    /// None from a Node that doesn't run Backups, or that predates them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backups: Option<BackupStates>,
 }
 
 /// A Replica's state, with the path it was read for, since a Replica added

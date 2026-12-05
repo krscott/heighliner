@@ -181,6 +181,7 @@ destinations = ["nas:/srv/backups"]   # node:path, by machine name
 excludes = ["*.tmp"]                  # optional; restic exclude patterns
 hook = "/run/current-system/sw/bin/dump-db"  # optional; runs before each
 schedule = "daily"                    # optional; a systemd calendar event
+keep = { daily = 30, monthly = 12 }   # optional; which snapshots are kept
 ```
 
 A Node named as a Destination, the Node itself included, is its Receiver: it
@@ -211,16 +212,61 @@ taken. When the hook exits, takes over an hour, or its run is stopped, whatever
 it started in its process group is stopped too. A run whose Backup is changed
 or removed is stopped. Each snapshot is tagged
 `heighliner-backup=<name>` and has the Node's ID as its host. The daemon logs
-each run.
+each run, and `heighliner status` and the web UI show how each Backup last went
+at each Destination.
+
+`keep` takes restic's `forget --keep-*` levels: `last`, `hourly`, `daily`,
+`weekly`, `monthly` and `yearly`, each a number of snapshots or `"forever"`. For
+each level, the latest snapshot of each of that many hours, days and so on is
+kept, and a snapshot any level keeps is kept. A Backup without `keep` keeps 30
+daily and 12 monthly snapshots. Only the Receiver deletes snapshots: once a day,
+and soon after a Backup's `keep` changes, it runs `restic forget --prune` on
+each repository it keeps, for each Backup by its tag. It goes on applying the
+last `keep` it saw for a Backup after the Backup is removed, so its snapshots
+age out rather than staying for ever. A Receiver needs the password file to do
+this too.
+
+Status lists as Problems a snapshot that failed, with the hook's output if the
+hook failed; a snapshot missing files it couldn't read; a schedule systemd can't
+read; retention that failed on a Receiver; and a Backup with no recent snapshot
+on another Node, that is, none of whose Destinations on other Nodes had its
+latest try succeed. A Destination on the Node itself guards against deleted
+or damaged files, but not against losing its disk.
 
 restic and the hook run as heighliner's user, in its service's sandbox, which
 can only reach the tailnet. Files that user can't read are left out of a
-snapshot, and the daemon logs them.
+snapshot, and status lists them.
 
 Give every Node the same restic password, in
 `services.heighliner.backups.passwordFile`. It encrypts the repositories, and
 restoring a snapshot needs it. A Node without one takes no snapshots, though it
 still receives other Nodes'.
+
+### Restoring
+
+Restore with restic itself. A Node's repository at a Destination is
+`<path>/<node ID>`, where the node ID is the Node's Tailscale ID,
+`tailscale status --json | jq -r .Self.ID` on it. While one of a Node's Backups
+names a Destination, the Receiver lets that Node read its repository there, at
+the Receiver's full MagicDNS name or Tailscale address, so on that Node:
+
+```sh
+export RESTIC_REPOSITORY=rest:http://nas.<tailnet>.ts.net:7131/srv/backups/<node ID>/
+export RESTIC_PASSWORD_FILE=/path/to/the/password
+restic snapshots --tag heighliner-backup=docs
+restic restore latest --tag heighliner-backup=docs --target /tmp/restore \
+  --include /home/alice/docs/report.txt
+```
+
+`restore` writes the snapshot's paths under the target, here
+`/tmp/restore/home/alice/docs/report.txt`, from which you copy back what you
+need. `restic ls latest --tag heighliner-backup=docs` lists a snapshot's files,
+and `restic dump` writes one to stdout.
+
+Otherwise, as when the Node is gone, run restic on the Receiver, as root or
+heighliner's user, with `RESTIC_REPOSITORY=/srv/backups/<node ID>`, and copy the
+restored files to where they belong. No other Node can read the repository
+through the Receiver.
 
 ## Partition limits
 

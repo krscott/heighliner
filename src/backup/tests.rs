@@ -79,7 +79,8 @@ fn a_backup_keeps_fields_it_doesnt_know() {
         "paths": ["/a"],
         "destinations": ["nas:/b"],
         "schedule": "daily",
-        "retention": {"daily": 7},
+        "keep": {"daily": 7},
+        "encrypt": {"with": "x"},
     });
     let backup: Backup = serde_json::from_value(json.clone()).unwrap();
     assert_eq!(serde_json::to_value(&backup).unwrap(), json);
@@ -134,7 +135,66 @@ fn a_node_receives_for_the_other_nodes_that_name_it() {
             .collect::<Vec<_>>(),
         [&path("/b")]
     );
+    // Each repository with each Backup's retention.
+    let kept = receiver::kept(&config, &node("n-nas"), "nas");
+    let keep = Keep::default;
+    assert_eq!(
+        kept,
+        BTreeMap::from([
+            (
+                path("/srv/b/n-alpha"),
+                BTreeMap::from([(name("docs"), keep()), (name("photos"), keep())])
+            ),
+            (
+                path("/srv/b/n-beta"),
+                BTreeMap::from([(name("docs"), keep())])
+            ),
+            (
+                path("/srv/c/n-alpha"),
+                BTreeMap::from([(name("photos"), keep())])
+            ),
+            (
+                path("/srv/d/n-nas"),
+                BTreeMap::from([(name("docs"), keep())])
+            ),
+        ])
+    );
     // A departed receiver serves nothing.
     config.departed.insert(node("n-nas"));
     assert!(receiver::served(&config, &node("n-nas"), "nas").is_empty());
+    assert!(receiver::kept(&config, &node("n-nas"), "nas").is_empty());
+}
+
+#[test]
+fn retention_is_restics_keep_options() {
+    let keep = Keep::default();
+    assert_eq!(
+        keep.options(),
+        ["--keep-daily", "30", "--keep-monthly", "12"]
+    );
+    let forever: Keep = serde_json::from_value(serde_json::json!({
+        "last": 5,
+        "yearly": "forever",
+    }))
+    .unwrap();
+    assert_eq!(
+        forever.options(),
+        ["--keep-last", "5", "--keep-yearly", "unlimited"]
+    );
+    assert_eq!(forever.to_string(), "the last 5, all yearly");
+    assert_eq!(
+        serde_json::to_value(&forever).unwrap(),
+        serde_json::json!({"last": 5, "yearly": "forever"})
+    );
+    // A Backup without one keeps the default.
+    let backup: Backup = serde_json::from_value(serde_json::json!({
+        "paths": ["/a"],
+        "destinations": ["nas:/b"],
+    }))
+    .unwrap();
+    assert_eq!(backup.keep, keep);
+    let mut none = backup;
+    none.keep.daily = None;
+    none.keep.monthly = None;
+    assert!(none.check().unwrap_err().starts_with("keep: "));
 }

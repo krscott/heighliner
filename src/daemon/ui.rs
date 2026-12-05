@@ -18,8 +18,8 @@ use maud::{DOCTYPE, Markup, html};
 
 use super::api::Api;
 use crate::api::{
-    self, ItemStatus, NodeStatus, Peripheral, Peripherals, Reach, ReplicaStatus, Replication,
-    Status,
+    self, BackupStatus, DestinationStatus, ItemStatus, NodeStatus, Peripheral, Peripherals, Reach,
+    ReplicaStatus, Replication, Status,
 };
 use crate::bluetooth;
 use crate::hlc::Timestamp;
@@ -319,6 +319,64 @@ fn state(now: Timestamp, status: &Status, replica: &ReplicaStatus) -> Markup {
     }
 }
 
+/// How a Backup last went at a destination, as a badge with what it means.
+fn destination_state(now: Timestamp, shown: &DestinationStatus) -> Markup {
+    html! {
+        @match &shown.run {
+            None => span.badge.unknown { "not tried yet" },
+            Some(run) => {
+                @match (&run.error, &run.missing) {
+                    (Some(_), _) => {
+                        span.badge.bad { "failed" } " " (time_ago(now, run.at))
+                        @if run.failures > 1 { ", " (run.failures) " tries in a row" }
+                        @if let Some(at) = run.snapshot_at { "; last snapshot " (time_ago(now, at)) }
+                    }
+                    (None, Some(_)) => {
+                        span.badge.warn { "missing files" } " snapshot " (time_ago(now, run.at))
+                    }
+                    (None, None) => { span.badge.good { "snapshot" } " " (time_ago(now, run.at)) }
+                }
+            }
+        }
+        @if shown.retention.as_ref().is_some_and(|run| run.error.is_some()) {
+            " " span.badge.bad { "retention failed" }
+        }
+    }
+}
+
+/// A Backup, with how it last went at each destination.
+fn backup_card(now: Timestamp, status: &Status, backup: &BackupStatus) -> Markup {
+    let live = backup.node == status.node
+        || status
+            .nodes
+            .iter()
+            .any(|node| node.node == backup.node && matches!(node.reach, Reach::Live { .. }));
+    html! {
+        li.card {
+            p.title {
+                (backup.name) " " span.note { "on " (node_name(status, &backup.node)) }
+                @if backup.departed { " " span.badge.idle { "departed" } }
+                @if backup.unscheduled.is_some() { " " span.badge.bad { "can't run" } }
+            }
+            p.note { (backup.paths.join(", ")) }
+            p.note { (backup.schedule) "; keeps " (backup.keep) }
+            ul.replicas {
+                @for shown in &backup.destinations {
+                    li { (shown.destination) " " (destination_state(now, shown)) }
+                }
+            }
+            @if !live {
+                p.stale {
+                    @match backup.read_at {
+                        Some(at) => { "As of " (time_ago(now, at)) "; its Node is unreachable" }
+                        None => "Its Node hasn't been reached",
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn replication(now: Timestamp, replication: &Replication) -> Markup {
     html! {
         @match replication {
@@ -512,6 +570,14 @@ async fn fleet<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                             }
                         }
                     }
+                }
+            }
+        }
+        @if !status.backups.is_empty() {
+            section {
+                h2 { "Backups" }
+                ul.cards {
+                    @for backup in &status.backups { (backup_card(now, &status, backup)) }
                 }
             }
         }

@@ -338,6 +338,41 @@ fn status_names_flags_replication_and_nodes() {
                 every_sender: false,
             }],
         }],
+        backups: vec![crate::api::BackupStatus {
+            node: NodeId::new("n-b").unwrap(),
+            node_name: Some("nas".into()),
+            name: crate::backup::BackupName::new("db").unwrap(),
+            paths: vec!["/srv/db".into(), "/srv/dumps".into()],
+            schedule: "hourly".into(),
+            keep: "the last 3".into(),
+            departed: false,
+            read_at: Some(at),
+            unscheduled: None,
+            destinations: vec![
+                crate::api::DestinationStatus {
+                    destination: "laptop:/b".into(),
+                    off_node: true,
+                    run: Some(crate::backup::run::DestinationRun {
+                        at,
+                        error: Some("refused".into()),
+                        missing: None,
+                        failures: 2,
+                        snapshot_at: Some(at),
+                    }),
+                    retention: Some(crate::backup::retention::RetentionRun {
+                        at,
+                        error: Some("locked".into()),
+                        failures: 1,
+                    }),
+                },
+                crate::api::DestinationStatus {
+                    destination: "nas:/b".into(),
+                    off_node: false,
+                    run: None,
+                    retention: None,
+                },
+            ],
+        }],
         problems: vec!["config file can't be used: line 2\n  | x\n  ^".into()],
     };
     let text = format_status(&status);
@@ -345,6 +380,11 @@ fn status_names_flags_replication_and_nodes() {
         "docs ({}, two-way, replicas disagree, name shared)
   not confirmed fully replicated; the oldest confirmation is from 1970-01-01T00:00:00Z
   nas:/srv/docs peer, is current with only the senders it reaches (as of 1970-01-01T00:00:00Z)
+Backups:
+  db on nas (hourly; keeps the last 3, as of 1970-01-01T00:00:00Z)
+    /srv/db /srv/dumps
+    laptop:/b: failed at 1970-01-01T00:00:00Z, 2 tries in a row; last snapshot at 1970-01-01T00:00:00Z; retention failed
+    nas:/b: not tried yet
 Nodes:
   laptop: this Node
   nas: unreachable; last read at 1970-01-01T00:00:00Z

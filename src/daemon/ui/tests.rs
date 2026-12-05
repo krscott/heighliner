@@ -59,6 +59,33 @@ async fn the_fleet_page_shows_items_and_nodes() {
 }
 
 #[tokio::test]
+async fn the_fleet_page_shows_backups() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = daemon(dir.path()).await;
+    let (_, _, body) = get_page(&daemon, "/").await;
+    assert!(!body.contains("<h2>Backups</h2>"), "{body}");
+    let backup = crate::backup::Backup::new(
+        vec![AbsPath::new("/srv/docs").unwrap()],
+        vec!["nas:/srv/backups".parse().unwrap()],
+    );
+    let declared = crate::config_file::Declared {
+        replicas: Default::default(),
+        backups: [(crate::backup::BackupName::new("docs").unwrap(), backup)].into(),
+    };
+    daemon
+        .db()
+        .lock()
+        .unwrap()
+        .declare(Timestamp::now(), &declared);
+    let (_, _, body) = get_page(&daemon, "/").await;
+    assert!(body.contains("<h2>Backups</h2>"), "{body}");
+    assert!(body.contains("on laptop"), "{body}");
+    assert!(body.contains("daily; keeps 30 daily, 12 monthly"), "{body}");
+    assert!(body.contains("nas:/srv/backups"), "{body}");
+    assert!(body.contains("not tried yet"), "{body}");
+}
+
+#[tokio::test]
 async fn item_and_replica_pages_show_their_details() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;

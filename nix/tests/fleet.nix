@@ -2,8 +2,8 @@
 # replicated to the other in both directions, each Node's config file
 # declares its replicas and takes edits from the other, each Node's daemon
 # and web UI see the Fleet, a Backup declared on one keeps snapshots on the
-# other, which only adds to them, and Remote Input sent from one reaches the
-# other's kernel.
+# other, which only adds to them and alone deletes them as the Backup's
+# retention says, and Remote Input sent from one reaches the other's kernel.
 { pkgs, module }:
 
 let
@@ -272,6 +272,32 @@ pkgs.testers.runNixOSTest {
             f"curl -s -o /dev/null -w '%{{http_code}}' http://{beta_ip}:7131{repository}/config"
         )
         assert code == "403", code
+        # alpha restores through beta, as the README says.
+        as_alice(
+            alpha,
+            f"{restic} -r {url} restore latest --tag heighliner-backup=docs --target /tmp/restore",
+        )
+        alpha.succeed("grep -qx hello /tmp/restore/home/alice/docs/hello.txt")
+
+    with subtest("Only the receiver deletes snapshots, as the Backup's retention says"):
+        # Another snapshot, as if alpha had taken it, then retention keeping one.
+        as_alice(
+            beta,
+            f"{restic} -r {repository} backup --host {alpha_id} --tag heighliner-backup=docs /etc/hosts",
+        )
+        snapshots = f"{restic} -r {repository} snapshots --json | grep -o '\"id\":' | wc -l"
+        assert int(beta.succeed(snapshots)) >= 2
+        as_alice(alpha, "echo 'keep = { last = 1 }' >>/var/lib/heighliner/config.toml")
+        beta.wait_until_succeeds(f"test $({snapshots}) = 1", timeout=180)
+        # Every Node's status shows the Backup, with no problem.
+        for machine in [alpha, beta]:
+            machine.wait_until_succeeds(
+                "su - alice -c 'heighliner status' | grep -q 'beta:/srv/backups: snapshot at'",
+                timeout=60,
+            )
+            status = as_alice(machine, "heighliner status")
+            assert "docs on alpha (daily; keeps the last 1" in status, status
+            assert "Problems" not in status, status
 
     with subtest("A Node that stops is shown unreachable, as last read"):
         beta.succeed("systemctl stop heighliner.service heighliner-syncthing.service")

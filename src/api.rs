@@ -12,6 +12,9 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
+use crate::backup::BackupName;
+use crate::backup::retention::RetentionRun;
+use crate::backup::run::DestinationRun;
 use crate::bluetooth::Address;
 use crate::hlc::Timestamp;
 use crate::model::{AbsPath, Direction, ItemId, NodeId, ReplicaState, Role};
@@ -74,8 +77,46 @@ pub struct Status {
     #[serde(default)]
     pub nodes: Vec<NodeStatus>,
     pub items: Vec<ItemStatus>,
-    /// The configuration's problems, as sentences.
+    /// Every Node's Backups.
+    #[serde(default)]
+    pub backups: Vec<BackupStatus>,
+    /// The Fleet's problems, as sentences.
     pub problems: Vec<String>,
+}
+
+/// A Backup, and how it last went at each destination, as its Node last
+/// said.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupStatus {
+    pub node: NodeId,
+    /// Its Node's machine name, if the Node is on the tailnet.
+    pub node_name: Option<String>,
+    pub name: BackupName,
+    pub paths: Vec<String>,
+    pub schedule: String,
+    /// Which snapshots its receivers keep, as "30 daily, 12 monthly".
+    pub keep: String,
+    /// Whether its Node left the Fleet, so it takes no snapshots.
+    pub departed: bool,
+    /// When its Node's states were last read, unless it is the Node
+    /// answering; None if they never were.
+    pub read_at: Option<Timestamp>,
+    /// Why its Node can't tell when it is due, if it can't.
+    pub unscheduled: Option<String>,
+    pub destinations: Vec<DestinationStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestinationStatus {
+    /// As `node:path`.
+    pub destination: String,
+    /// Whether it is on another Node than the Backup's.
+    pub off_node: bool,
+    /// The latest try there, if its Node said.
+    pub run: Option<DestinationRun>,
+    /// How retention was last applied in its repository there, if its
+    /// receiver said.
+    pub retention: Option<RetentionRun>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

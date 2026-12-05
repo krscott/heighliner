@@ -75,6 +75,7 @@ destinations = ["nas:/srv/backups", "laptop:/var/backups"]
 excludes = ["*.tmp"]
 hook = "dump-db"
 schedule = "hourly"
+keep = { last = 3, yearly = "forever" }
 
 [backups.photos]
 paths = ["/srv/photos"]
@@ -93,11 +94,17 @@ destinations = ["nas:/srv/backups"]
     docs.excludes = vec!["*.tmp".into()];
     docs.hook = Some("dump-db".into());
     docs.schedule = "hourly".into();
+    docs.keep = crate::backup::Keep {
+        last: Some(crate::backup::Count::Last(NonZeroU32::new(3).unwrap())),
+        yearly: Some(crate::backup::Count::Forever),
+        ..keep_nothing()
+    };
     let photos = Backup::new(
         vec![path("/srv/photos")],
         vec!["nas:/srv/backups".parse().unwrap()],
     );
     assert_eq!(photos.schedule, "daily");
+    assert_eq!(photos.keep.to_string(), "30 daily, 12 monthly");
     assert_eq!(
         declared.backups,
         BTreeMap::from([
@@ -180,6 +187,25 @@ fn mistakes_are_refused_saying_where() {
             "[backups.docs]\npaths = [\"/x\"]\ndestinations = [\"nas:/b\"]\nshedule = \"daily\"\n"
                 .to_owned(),
             "shedule",
+        ),
+        (
+            "[backups.docs]\npaths = [\"/x\"]\ndestinations = [\"nas:/b\"]\nkeep = {}\n".to_owned(),
+            "backups.docs.keep: it needs at least one level",
+        ),
+        (
+            "[backups.docs]\npaths = [\"/x\"]\ndestinations = [\"nas:/b\"]\nkeep = { daily = 0 }\n"
+                .to_owned(),
+            "keeping 0 is leaving the level out",
+        ),
+        (
+            "[backups.docs]\npaths = [\"/x\"]\ndestinations = [\"nas:/b\"]\nkeep = { daily = \"always\" }\n"
+                .to_owned(),
+            "give a number, or \"forever\"",
+        ),
+        (
+            "[backups.docs]\npaths = [\"/x\"]\ndestinations = [\"nas:/b\"]\nkeep = { dayly = 7 }\n"
+                .to_owned(),
+            "dayly",
         ),
     ] {
         let error = config.parse(&text).unwrap_err().to_string();
@@ -299,6 +325,7 @@ fn a_new_file_holds_every_setting_and_reads_back() {
     backup.excludes = vec!["*.tmp".into()];
     backup.hook = Some("/usr/local/bin/dump-db".into());
     backup.schedule = "hourly".into();
+    backup.keep.weekly = Some(crate::backup::Count::Forever);
     let declared = Declared {
         replicas: BTreeMap::from([(ITEM, replica)]),
         backups: BTreeMap::from([(BackupName::new("x").unwrap(), backup)]),
@@ -408,4 +435,16 @@ fn removing_the_first_replica_keeps_the_files_comments() {
             "# My Nodes.\n\n[replicas.{OTHER}]\nname = \"b\"\npath = \"/b\"\nrole = \"peer\"\n"
         )
     );
+}
+
+/// A Keep with no level, for tests to fill in.
+fn keep_nothing() -> crate::backup::Keep {
+    crate::backup::Keep {
+        last: None,
+        hourly: None,
+        daily: None,
+        weekly: None,
+        monthly: None,
+        yearly: None,
+    }
 }

@@ -55,6 +55,9 @@ pub struct DestinationRun {
     pub missing: Option<String>,
     /// How many tries in a row, this one included, took no snapshot there.
     pub failures: u32,
+    /// When the latest snapshot there was taken, if one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_at: Option<Timestamp>,
 }
 
 impl DestinationRun {
@@ -235,21 +238,21 @@ impl Runner {
         let mut state = self.state.lock().unwrap();
         let runs = state.runs.entry(name.clone()).or_default();
         let at = Timestamp::now();
+        let last = runs.get(destination);
         let run = match taken {
             Ok(missing) => DestinationRun {
                 at,
                 error: None,
                 missing,
                 failures: 0,
+                snapshot_at: Some(at),
             },
             Err(error) => DestinationRun {
                 at,
                 error: Some(error),
                 missing: None,
-                failures: runs
-                    .get(destination)
-                    .map_or(0, |run| run.failures)
-                    .saturating_add(1),
+                failures: last.map_or(0, |run| run.failures).saturating_add(1),
+                snapshot_at: last.and_then(|run| run.snapshot_at),
             },
         };
         runs.insert(destination.clone(), run.clone());
@@ -350,24 +353,37 @@ impl Runner {
     }
 
     fn restic_command(&self, repository: &str, args: &[&str]) -> Command {
-        let mut command = Command::new("restic");
-        command
-            .arg("--quiet")
-            .args(args)
-            .env("RESTIC_REPOSITORY", repository)
-            .envs(
-                self.password_file
-                    .iter()
-                    .map(|path| ("RESTIC_PASSWORD_FILE", path)),
-            )
-            .env("RESTIC_CACHE_DIR", &self.cache_dir)
-            .kill_on_drop(true);
-        command
+        restic_command(
+            repository,
+            args,
+            self.password_file.as_deref(),
+            &self.cache_dir,
+        )
     }
 }
 
+/// restic, run with `args` on `repository`, with the password in
+/// `password_file`, if given, and its cache in `cache_dir`. It is killed if
+/// dropped.
+pub(super) fn restic_command(
+    repository: &str,
+    args: &[&str],
+    password_file: Option<&Path>,
+    cache_dir: &Path,
+) -> Command {
+    let mut command = Command::new("restic");
+    command
+        .arg("--quiet")
+        .args(args)
+        .env("RESTIC_REPOSITORY", repository)
+        .envs(password_file.map(|path| ("RESTIC_PASSWORD_FILE", path)))
+        .env("RESTIC_CACHE_DIR", cache_dir)
+        .kill_on_drop(true);
+    command
+}
+
 /// What restic, run as `command`, said.
-async fn restic_output(mut command: Command) -> Result<Output, String> {
+pub(super) async fn restic_output(mut command: Command) -> Result<Output, String> {
     command
         .output()
         .await
@@ -509,7 +525,7 @@ async fn probe(addr: SocketAddr, path: &str) -> Result<bool, String> {
 }
 
 /// The end of what a command wrote, errors last.
-fn tail(output: &Output) -> String {
+pub(super) fn tail(output: &Output) -> String {
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),

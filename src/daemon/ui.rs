@@ -202,7 +202,7 @@ fn any_page(
             }
             body.remote-page[controls] {
                 header { (bar::bar(status, port, place)) }
-                @if controls { (content) } @else { main { (content) } }
+                main { (content) }
             }
         }
     };
@@ -567,11 +567,10 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
 async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
     let status = &status;
-    let alerts = bar::alerts(status, &conflicts);
     let now = Timestamp::now();
     let main = html! {
         h1 { "Items" }
-        @for alert in alerts.iter().filter(|alert| alert.app == Some(App::Data)) {
+        @for alert in &bar::data_alerts(&conflicts) {
             p.callout { (bar::alert(alert)) }
         }
         @if status.items.is_empty() {
@@ -663,7 +662,7 @@ async fn item<T: LocalApi + Clone>(
             // paused.
             @for paused in [false, true] {
                 @if item.replicas.iter().any(|replica| !replica.departed && replica.paused == paused) {
-                    (pause_button(&actions::item_paused(item.id), paused, &item_href(item.id)))
+                    (pause_button(&actions::item_paused(item.id), paused, &href))
                 }
             }
             (confirmed(

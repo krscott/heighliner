@@ -84,65 +84,65 @@ fn modifier(key: &str, label: &str) -> Markup {
 /// scrolling.
 fn controls() -> Markup {
     html! {
-                section.remote data-socket=(SOCKET) data-max-text=(MAX_TEXT) {
-                    noscript { p.callout { "Remote Input needs JavaScript." } }
-                    // Two views take turns: the touchpad with the keys used
-                    // most alongside it, and every key with room to spare.
-                    div.view {
-                        div.touchpad role="application" aria-label="Touchpad" {
-                            span.note {
-                                "Drag to move · tap to click · two-finger tap to right-click · "
-                                "two fingers to scroll · double-tap and drag to drag"
-                            }
-                        }
-                        div.keys.mouse {
-                            button type="button" data-button="left" { "Left" }
-                            button type="button" data-button="middle" { "Middle" }
-                            button type="button" data-button="right" { "Right" }
-                        }
-                        div.keys {
-                            (key("escape", "Esc", "Escape"))
-                            (key("super", "Super", "Super"))
-                            (key("alt tab", "Alt+Tab", "Alt+Tab"))
-                            (modifier("super", "Super"))
-                            button.swap type="button" title="Every key, without the touchpad" { "Keys" }
-                        }
+        section.remote data-socket=(SOCKET) data-max-text=(MAX_TEXT) {
+            noscript { p.callout { "Remote Input needs JavaScript." } }
+            // Two views take turns: the touchpad with the keys used
+            // most alongside it, and every key with room to spare.
+            div.view {
+                div.touchpad role="application" aria-label="Touchpad" {
+                    span.note {
+                        "Drag to move · tap to click · two-finger tap to right-click · "
+                        "two fingers to scroll · double-tap and drag to drag"
                     }
-                    div.view.all-keys hidden {
-                        // The arrows in an inverted T.
-                        div.keys {
-                            (key("escape", "Esc", "Escape"))
-                            (key("tab", "Tab", "Tab"))
-                            (key("up", "↑", "Up"))
-                            (key("backspace", "⌫", "Backspace"))
-                        }
-                        div.keys {
-                            (key("enter", "Enter", "Enter"))
-                            (key("left", "←", "Left"))
-                            (key("down", "↓", "Down"))
-                            (key("right", "→", "Right"))
-                        }
-                        div.keys {
-                            (key("super", "Super", "Super"))
-                            (key("alt tab", "Alt+Tab", "Alt+Tab"))
-                            (key("f11", "F11", "F11"))
-                        }
-                        div.keys {
-                            (key("mute", "Mute", "Mute"))
-                            (key("volume_down", "Vol −", "Volume down"))
-                            (key("volume_up", "Vol +", "Volume up"))
-                        }
-                        div.keys {
-                            (modifier("ctrl", "Ctrl"))
-                            (modifier("alt", "Alt"))
-                            (modifier("shift", "Shift"))
-                            (modifier("super", "Super"))
-                            button.swap type="button" title="The touchpad" { "Mouse" }
-                        }
-                    }
-                    textarea.typing rows="1" placeholder="Type here" aria-label="Type"
-                        autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" {}
                 }
+                div.keys.mouse {
+                    button type="button" data-button="left" { "Left" }
+                    button type="button" data-button="middle" { "Middle" }
+                    button type="button" data-button="right" { "Right" }
+                }
+                div.keys {
+                    (key("escape", "Esc", "Escape"))
+                    (key("super", "Super", "Super"))
+                    (key("alt tab", "Alt+Tab", "Alt+Tab"))
+                    (modifier("super", "Super"))
+                    button.swap type="button" title="Every key, without the touchpad" { "Keys" }
+                }
+            }
+            div.view.all-keys hidden {
+                // The arrows in an inverted T.
+                div.keys {
+                    (key("escape", "Esc", "Escape"))
+                    (key("tab", "Tab", "Tab"))
+                    (key("up", "↑", "Up"))
+                    (key("backspace", "⌫", "Backspace"))
+                }
+                div.keys {
+                    (key("enter", "Enter", "Enter"))
+                    (key("left", "←", "Left"))
+                    (key("down", "↓", "Down"))
+                    (key("right", "→", "Right"))
+                }
+                div.keys {
+                    (key("super", "Super", "Super"))
+                    (key("alt tab", "Alt+Tab", "Alt+Tab"))
+                    (key("f11", "F11", "F11"))
+                }
+                div.keys {
+                    (key("mute", "Mute", "Mute"))
+                    (key("volume_down", "Vol −", "Volume down"))
+                    (key("volume_up", "Vol +", "Volume up"))
+                }
+                div.keys {
+                    (modifier("ctrl", "Ctrl"))
+                    (modifier("alt", "Alt"))
+                    (modifier("shift", "Shift"))
+                    (modifier("super", "Super"))
+                    button.swap type="button" title="The touchpad" { "Mouse" }
+                }
+            }
+            textarea.typing rows="1" placeholder="Type here" aria-label="Type"
+                autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" {}
+        }
     }
 }
 
@@ -166,14 +166,13 @@ async fn page<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let place = Place::app(App::Kbm);
     let why = match &api.remote_input {
         RemoteInput::Ready(_) => {
-            let kind = Kind::Controls;
             return any_page(
                 status,
                 api.port,
                 place,
                 "KB/M",
                 StatusCode::OK,
-                kind,
+                Kind::Controls,
                 controls(),
             );
         }

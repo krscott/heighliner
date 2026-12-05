@@ -4,18 +4,16 @@
 //! shows the state of the connection the page's own script keeps.
 
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use maud::{Markup, html};
-use serde::Deserialize;
 
 use super::actions;
 use super::{CONFLICTS, ITEMS, PERIPHERALS, input, node_name, other_nodes, respond};
 use crate::api::{self, Peripherals, Status};
 use crate::daemon::api::Api;
-use crate::http::percent_encode;
 use crate::model::NodeId;
 use crate::tailscale::LocalApi;
 
@@ -125,13 +123,20 @@ pub(super) struct Alert {
     pub href: Option<&'static str>,
 }
 
-/// Everything wanting the user's attention on this Node.
+/// Everything wanting the user's attention on this Node: the
+/// configuration's problems, and each app's alerts.
 pub(super) fn alerts(status: &Status, conflicts: &api::Conflicts) -> Vec<Alert> {
     let problems = status.problems.iter().map(|problem| Alert {
         app: None,
         text: problem.clone(),
         href: None,
     });
+    problems.chain(data_alerts(conflicts)).collect()
+}
+
+/// The Data app's alerts: this Node's Data Conflicts to review, or that
+/// can't be read.
+pub(super) fn data_alerts(conflicts: &api::Conflicts) -> Vec<Alert> {
     let count = match conflicts.conflicts.len() {
         0 => None,
         1 => Some("1 data conflict on this Node to review".to_owned()),
@@ -139,12 +144,15 @@ pub(super) fn alerts(status: &Status, conflicts: &api::Conflicts) -> Vec<Alert> 
     };
     let unreadable = (!conflicts.errors.is_empty())
         .then(|| "Some of this Node's data conflicts can't be read".to_owned());
-    let data = count.into_iter().chain(unreadable).map(|text| Alert {
-        app: Some(App::Data),
-        text,
-        href: Some(CONFLICTS),
-    });
-    problems.chain(data).collect()
+    count
+        .into_iter()
+        .chain(unreadable)
+        .map(|text| Alert {
+            app: Some(App::Data),
+            text,
+            href: Some(CONFLICTS),
+        })
+        .collect()
 }
 
 /// `alert`, linked to where it can be dealt with.
@@ -174,8 +182,11 @@ const EXIT_FULLSCREEN: &[&str] = &[
     "M3 16h3a2 2 0 0 1 2 2v3",
     "M16 21v-3a2 2 0 0 1 2-2h3",
 ];
-/// A dot, drawn by a line with no length.
+/// The connection's states: connecting, a ring; connected, a dot, drawn by
+/// a line with no length; lost, a cross.
+const RING: &[&str] = &["M17 12a5 5 0 1 1-10 0a5 5 0 1 1 10 0"];
 const DOT: &[&str] = &["M12 12h0"];
+const CROSS: &[&str] = &["M8 8l8 8", "M16 8l-8 8"];
 
 /// An icon of `paths`, for a control its title names.
 fn icon(paths: &[&str]) -> Markup {
@@ -193,10 +204,10 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
     html! {
         div.bar {
             @match place.back {
-                None => button.icon-button type="button" popovertarget="apps" title="Apps" {
+                None => button #up .icon-button type="button" popovertarget="apps" title="Apps" {
                     (icon(APPS))
                 },
-                Some(back) => a.icon-button href=(back) title="Back" { (icon(BACK)) },
+                Some(back) => a #up .icon-button href=(back) title="Back" { (icon(BACK)) },
             }
             span.app { (app.name()) }
             button.host type="button" popovertarget="nodes" title="Switch Node" {
@@ -205,7 +216,11 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
             }
             // Shown once the page's script starts keeping its connection.
             span.connection hidden role="img" data-state="connecting" title="Connecting"
-                aria-label="Connecting" { (icon(DOT)) }
+                aria-label="Connecting" {
+                span.connecting { (icon(RING)) }
+                span.connected { (icon(DOT)) }
+                span.lost { (icon(CROSS)) }
+            }
             button.icon-button.peripherals type="button" popovertarget="peripherals"
                 title="Peripherals" { (icon(BLUETOOTH)) }
             // Shown where the browser can make the page fullscreen.
@@ -218,9 +233,9 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
             p.note.bar-note role="status" {}
         }
         @if place.back.is_none() {
-            div #apps .menu popover data-src={ (APP_MENU) "?from=" (percent_encode(place.path)) } {
+            div #apps .menu popover data-src=(APP_MENU) {
                 // Without the script, which counts the alerts.
-                (app_menu(app, &[]))
+                (app_menu(Some(app), &[]))
             }
         }
         div #nodes .menu popover { (node_menu(status, port, place.path)) }
@@ -232,13 +247,13 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
 }
 
 /// The apps, `here` marked, each with how many alerts it has.
-fn app_menu(here: App, alerts: &[Alert]) -> Markup {
+fn app_menu(here: Option<App>, alerts: &[Alert]) -> Markup {
     html! {
         ul {
             @for app in App::ALL {
                 @let count = alerts.iter().filter(|alert| alert.app == Some(app)).count();
                 li {
-                    a href=(app.href()) aria-current=[(app == here).then_some("page")] {
+                    a href=(app.href()) aria-current=[(Some(app) == here).then_some("page")] {
                         (app.name())
                     }
                     @if count > 0 { span.badge.warn title="Alerts" { (count) } }
@@ -248,19 +263,11 @@ fn app_menu(here: App, alerts: &[Alert]) -> Markup {
     }
 }
 
-#[derive(Deserialize)]
-struct AppMenu {
-    /// The path of the page the sidebar is on.
-    from: String,
-}
-
-async fn app_menu_contents<T: LocalApi + Clone>(
-    State(api): State<Api<T>>,
-    Query(AppMenu { from }): Query<AppMenu>,
-) -> Response {
-    let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
-    let markup = app_menu(App::of(&from), &alerts(&status, &conflicts));
-    respond(StatusCode::OK, markup)
+/// The sidebar's apps with their alerts counted, marking none: bar.js keeps
+/// the page's own marked.
+async fn app_menu_contents<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
+    let alerts = data_alerts(&api.list_conflicts().await);
+    respond(StatusCode::OK, app_menu(None, &alerts))
 }
 
 /// The menu of Nodes: this one, and the others, each linking to the page at

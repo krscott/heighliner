@@ -1,7 +1,7 @@
 // Keeps a page current: whenever the daemon says something changed, the
-// page is fetched again and its main content and the bar's menu of Nodes
-// swapped in, and the bar shows whether the daemon can be heard. Without
-// this script, pages refresh on a timer instead.
+// page is fetched again and its main content, the bar's Back and its menu
+// of Nodes swapped in, and the bar shows whether the daemon can be heard.
+// Without this script, pages refresh on a timer instead.
 "use strict";
 (() => {
   let fetching = false;
@@ -27,12 +27,14 @@
     show("lost", "Lost touch with this Node's daemon; this is what it last showed");
   }
 
-  // The menu of Nodes, updated unless it is open.
-  function swapNodes(page) {
-    const menu = document.getElementById("nodes");
-    const next = page.getElementById("nodes");
-    if (next && next.innerHTML !== menu.innerHTML && !menu.matches(":popover-open")) {
-      menu.innerHTML = next.innerHTML;
+  // The bar's Back, or Apps, and its menu of Nodes, unless that is open.
+  function swapBar(page) {
+    for (const id of ["up", "nodes"]) {
+      const shown = document.getElementById(id);
+      const next = page.getElementById(id);
+      if (next && next.outerHTML !== shown.outerHTML && !shown.matches(":popover-open")) {
+        shown.replaceWith(next);
+      }
     }
   }
 
@@ -71,7 +73,7 @@
       const main = document.querySelector("main");
       // The page became another kind, such as KB/M's controls once Remote
       // Input is on, which is loaded afresh.
-      if (response.ok && !next) {
+      if (response.ok && page.body.className !== document.body.className) {
         location.reload();
         return;
       }
@@ -82,7 +84,7 @@
           document.title = page.title;
           shownValues = values(next);
         }
-        swapNodes(page);
+        swapBar(page);
       }
     } catch {
       // Shown as lost below; the next change, or reconnecting, tries again.

@@ -29,7 +29,8 @@
   }
 
   // The Apps sidebar, which shows its apps without their alerts until the
-  // fetch fills it.
+  // fetch fills it, keeping which app is this page's and which link has
+  // focus.
   const apps = document.querySelector("#apps");
   let appFetches = 0;
   apps?.addEventListener("beforetoggle", async (event) => {
@@ -41,7 +42,18 @@
       const response = await fetch(apps.dataset.src);
       const text = await response.text();
       if (response.ok && fetched === appFetches) {
+        const here = apps.querySelector("[aria-current]")?.getAttribute("href");
+        const focused = apps.contains(document.activeElement)
+          ? document.activeElement.getAttribute("href")
+          : null;
         apps.innerHTML = text;
+        const link = (href) => apps.querySelector(`a[href="${CSS.escape(href)}"]`);
+        if (here) {
+          link(here)?.setAttribute("aria-current", "page");
+        }
+        if (focused) {
+          link(focused)?.focus();
+        }
       }
     } catch {
       // It still leads to each app.

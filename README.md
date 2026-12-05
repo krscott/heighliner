@@ -98,7 +98,7 @@ pass `--adopt`.
 
 The web UI does everything the CLI does. Open it from any of your devices,
 including a phone, at `http://<node>.<tailnet>.ts.net:7130/` or the Node's
-Tailscale IP. The short MagicDNS name isn't accepted. Its Apps menu
+Tailscale IP. The short MagicDNS name isn't accepted. Its Apps sidebar
 holds Home, with the Nodes and anything needing your attention; Data, with the
 Items and Data Conflicts; Peripherals; and KB/M, for Remote Input.
 
@@ -110,7 +110,7 @@ each Node that should take it:
 services.heighliner.remoteInput.enable = true;
 ```
 
-Then open KB/M from the Apps menu on that Node's UI: its touchpad and keys fill
+Then open KB/M from the Apps sidebar on that Node's UI: its touchpad and keys fill
 the screen. As on every page, the bar's menus switch to the same page on another
 Node and connect a Peripheral paired with this Node to it. The daemon types
 text through a US keyboard layout, so set the desktop's layout to US, and it

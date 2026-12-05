@@ -121,7 +121,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         "{bar}"
     );
     assert!(
-        bar.contains(&format!("data-src=\"{}?from=%2F\"", bar::APP_MENU)),
+        bar.contains(&format!("data-src=\"{}\"", bar::APP_MENU)),
         "{bar}"
     );
 }
@@ -238,11 +238,11 @@ async fn alerts_say_when_conflicts_cant_be_read() {
         // The sidebar counts them only when it is fetched.
         assert!(!body.contains("title=\"Alerts\""), "{body}");
     }
-    let (code, _, menu) = get_page(&daemon, &format!("{}?from=%2Fitems", bar::APP_MENU)).await;
+    let (code, _, menu) = get_page(&daemon, bar::APP_MENU).await;
     assert_eq!(code, StatusCode::OK);
     assert!(
         menu.contains(
-            "<a href=\"/items\" aria-current=\"page\">Data</a><span class=\"badge warn\" title=\"Alerts\">1</span>"
+            "<a href=\"/items\">Data</a><span class=\"badge warn\" title=\"Alerts\">1</span>"
         ),
         "{menu}"
     );
@@ -643,7 +643,7 @@ async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
         controls.contains(&format!("data-src=\"{}\"", bar::PERIPHERAL_MENU)),
         "{controls}"
     );
-    for cruft in ["live.js", "<main>", "Q20 Work"] {
+    for cruft in ["live.js", "Q20 Work"] {
         assert!(!controls.contains(cruft), "{cruft}: {controls}");
     }
 

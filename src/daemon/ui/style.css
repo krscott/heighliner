@@ -55,7 +55,12 @@ code {
   overflow-wrap: anywhere;
 }
 
-/* The bar stays in view as the page scrolls. */
+/* The bar stays in view as the page scrolls, and nothing scrolls to
+   under it. */
+html {
+  scroll-padding-top: 4rem;
+}
+
 header {
   position: sticky;
   top: 0;
@@ -304,6 +309,15 @@ form.stack button {
 }
 
 /* The controls, under the bar. */
+.remote-page main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  width: 100%;
+  max-width: none;
+  padding: 0;
+}
+
 .remote {
   flex: 1;
   min-height: 0;
@@ -384,15 +398,29 @@ form.stack button {
   border-color: transparent;
 }
 
-/* Whether the page hears its Node's daemon, as a coloured dot. */
+/* Whether the page hears its Node's daemon: a ring while connecting, a
+   dot once connected, and a cross once lost. */
 .connection {
   color: var(--idle);
 }
 
+.connection > span {
+  display: none;
+}
+
+.connection[data-state="connecting"] .connecting,
+.connection[data-state="connected"] .connected,
+.connection[data-state="lost"] .lost {
+  display: block;
+}
+
 .connection .icon {
-  stroke-width: 10;
   width: 1rem;
   height: 1rem;
+}
+
+.connection .connected .icon {
+  stroke-width: 10;
 }
 
 .connection[data-state="connected"] {

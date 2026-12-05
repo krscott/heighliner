@@ -79,6 +79,10 @@
         // Not an answer this page knows.
       }
     });
+    let connected = false;
+    opened.addEventListener("open", () => {
+      connected = true;
+    });
     opened.addEventListener("close", () => {
       if (socket !== opened) {
         return;
@@ -86,7 +90,26 @@
       socket = null;
       show("lost", "Disconnected; trying again");
       retry = setTimeout(connect, RETRY_MS);
+      // Refused outright, as when Remote Input is now off, the page may say
+      // why instead.
+      if (!connected) {
+        reloadIfChanged();
+      }
     });
+  }
+
+  // Loads the page afresh if it is now another kind, such as one saying
+  // why this Node takes no Remote Input.
+  async function reloadIfChanged() {
+    try {
+      const response = await fetch(location.href);
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      if (response.ok && page.body.className !== document.body.className) {
+        location.reload();
+      }
+    } catch {
+      // The daemon can't be reached; trying again says so.
+    }
   }
 
   // A hidden page closes its connection, so nothing stays held while the

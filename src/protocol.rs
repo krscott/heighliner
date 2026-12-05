@@ -145,6 +145,9 @@ async fn records(State(db): State<Arc<Mutex<ConfigDb>>>) -> Json<Store> {
     Json(store)
 }
 
+/// How long a connection to another Node may take to be made.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Why a request to another Node failed.
 #[derive(Debug)]
 pub enum Error {
@@ -241,8 +244,10 @@ async fn exchange<T: DeserializeOwned>(
 ) -> Result<T, Error> {
     let deadline = tokio::time::Instant::now() + timeout;
     // A connection that can't be made in time counts as not made, so that
-    // a timeout means the request may have arrived.
-    let stream = match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+    // a timeout means the request may have arrived. An offline Node often
+    // doesn't refuse, so this is short.
+    let connect_by = deadline.min(tokio::time::Instant::now() + CONNECT_TIMEOUT);
+    let stream = match tokio::time::timeout_at(connect_by, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(source)) => return Err(Error::Connect { addr, source }),
         Err(_) => {

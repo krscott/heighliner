@@ -846,7 +846,7 @@ fn check_valid(store: &Store) -> Result<Config, TestCaseError> {
         let (sources, peers) = (count(Role::Source), count(Role::Peer));
         let mixed = sources > 1 || (sources == 1 && peers > 0);
         prop_assert_eq!(has(Problem::MixedRoles { item: *id }), mixed);
-        prop_assert_eq!(entry.direction().is_none(), mixed);
+        prop_assert_eq!(entry.direction().is_none(), mixed || sources + peers == 0);
         prop_assert_eq!(has(Problem::NoSender { item: *id }), sources + peers == 0);
         let names: BTreeSet<&str> = entry.replicas.values().map(|r| r.name.as_str()).collect();
         let disagreement = Problem::Disagreement {

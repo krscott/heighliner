@@ -61,6 +61,10 @@ pub enum Error {
     },
     /// An edit found no file to edit.
     Missing(PathBuf),
+    /// An edit found the file changed since it was last read.
+    Changed(PathBuf),
+    /// An edit sets something this version can't write.
+    Unsupported,
     Write {
         path: PathBuf,
         source: io::Error,
@@ -81,6 +85,14 @@ impl fmt::Display for Error {
         match self {
             Self::Read { path, source } => write!(f, "can't read {}: {source}", path.display()),
             Self::Missing(path) => write!(f, "{} is missing", path.display()),
+            Self::Changed(path) => write!(
+                f,
+                "{} changed since heighliner last read it; try again in a few seconds",
+                path.display()
+            ),
+            Self::Unsupported => f.write_str(
+                "the edit sets something this Node's heighliner can't write to its config file; upgrade heighliner there",
+            ),
             Self::Write { path, source } => write!(f, "can't write {}: {source}", path.display()),
             Self::Invalid { path, error } => write!(f, "{} is invalid: {error}", path.display()),
             Self::Declared(item) => write!(
@@ -237,11 +249,13 @@ impl ConfigFile {
                     }
                     let mut table = declaration(replica);
                     // In a file with no Replicas yet, comments are at its
-                    // end, and stay above the first one.
+                    // end, and stay above the first one, a blank line apart.
                     if replicas(&mut doc).is_empty() {
                         let trailing = doc.trailing().as_str().unwrap_or_default().to_owned();
                         if !trailing.trim().is_empty() {
-                            table.decor_mut().set_prefix(trailing);
+                            table
+                                .decor_mut()
+                                .set_prefix(format!("{}\n\n", trailing.trim_end()));
                             doc.set_trailing("");
                         }
                     }
@@ -276,7 +290,10 @@ impl ConfigFile {
                         .replicas
                         .remove(item)
                         .ok_or(Error::Undeclared(*item))?;
-                    replicas(&mut doc).remove(&key);
+                    let removed = replicas(&mut doc).remove(&key);
+                    if let Some(Item::Table(removed)) = removed {
+                        keep_file_comments(&mut doc, &removed);
+                    }
                 }
             }
         }
@@ -285,10 +302,7 @@ impl ConfigFile {
         // with settings this version doesn't know wouldn't.
         let written = self.parse(&text)?;
         if written != declared {
-            return Err(Error::Invalid {
-                path: self.path.clone(),
-                error: "the edit sets something this version of heighliner can't write; upgrade it on this Node".to_owned(),
-            });
+            return Err(Error::Unsupported);
         }
         self.write(&text)?;
         Ok(written)
@@ -328,6 +342,46 @@ fn replicas(doc: &mut DocumentMut) -> &mut dyn toml_edit::TableLike {
     replicas
         .as_table_like_mut()
         .expect("the file was read, so replicas is a table")
+}
+
+/// Keeps the comments above `removed`, a Replica's table just removed,
+/// that are about the file rather than that Replica: those before its last
+/// blank line. They go above the next table, or to the file's end.
+fn keep_file_comments(doc: &mut DocumentMut, removed: &Table) {
+    let prefix = removed
+        .decor()
+        .prefix()
+        .and_then(|prefix| prefix.as_str())
+        .unwrap_or_default();
+    let Some(end) = prefix.rfind("\n\n") else {
+        return;
+    };
+    let kept = &prefix[..end + 2];
+    if kept.trim().is_empty() {
+        return;
+    }
+    let after = removed.position().unwrap_or(isize::MIN);
+    let next = replicas(doc)
+        .iter_mut()
+        .filter_map(|(_, item)| item.as_table_mut())
+        .filter(|table| table.position().is_none_or(|position| position > after))
+        .min_by_key(|table| (table.position().is_none(), table.position()));
+    match next {
+        Some(next) => {
+            let rest = next
+                .decor()
+                .prefix()
+                .and_then(|prefix| prefix.as_str())
+                .unwrap_or_default()
+                .trim_start_matches('\n')
+                .to_owned();
+            next.decor_mut().set_prefix(format!("{kept}{rest}"));
+        }
+        None => {
+            let trailing = doc.trailing().as_str().unwrap_or_default().to_owned();
+            doc.set_trailing(format!("{}\n{trailing}", kept.trim_end()));
+        }
+    }
 }
 
 /// How `replica` is written to the file: its settings, leaving out the ones

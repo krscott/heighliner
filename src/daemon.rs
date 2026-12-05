@@ -27,7 +27,7 @@ use crate::config_file::{self, ConfigFile, Declared};
 use crate::discovery;
 use crate::hlc::{Hlc, Timestamp};
 use crate::input::RemoteInput;
-use crate::model::{AbsPath, ItemId, NodeId, Replica, ReplicaState};
+use crate::model::{AbsPath, ItemId, NodeId, ReplicaState};
 use crate::protocol::{self, Hello};
 use crate::record::Store;
 use crate::syncthing::{self, Driver, Outcome};
@@ -311,13 +311,15 @@ impl StateFile {
 /// This Node's config file and what it last declared, which the records
 /// of this Node's Replicas follow.
 ///
-/// A daemon that starts without the file writes it once its records hold
-/// any of this Node's Replicas, which they may only after a pull if its
-/// state directory was lost, or before its first edit. Until then the file
-/// declares nothing, so the records are left as they are.
+/// A daemon that starts without the file writes it from the records it
+/// saved. One that has no saved state either, being new or having lost its
+/// state directory, writes it after its first pull round, which brings
+/// back what the Nodes it reaches know of its Replicas; until then, edits
+/// of its Replicas are refused.
 pub(crate) struct Declarations {
     file: ConfigFile,
-    /// The text last read, to notice changes, unless it couldn't be used.
+    /// The text last applied, to notice changes, unless it couldn't be
+    /// used.
     read: Option<String>,
     /// A change seen once, applied once read again the same, so that a
     /// file caught halfway through being saved isn't applied.
@@ -327,17 +329,21 @@ pub(crate) struct Declarations {
     /// Why the file can't be used, as last tried. Until it can, the
     /// Replicas stay as it last declared them.
     error: Option<String>,
+    /// Whether a missing file waits for a pull round before it is written.
+    awaiting_pull: bool,
 }
 
 impl Declarations {
-    /// Opens `file`, and makes `db` follow what it declares.
-    fn open(file: ConfigFile, db: &mut ConfigDb) -> Self {
+    /// Opens `file`, and makes `db` follow what it declares. Without
+    /// `saved` state, a missing file waits for [`Declarations::pulled`].
+    fn open(file: ConfigFile, db: &mut ConfigDb, saved: bool) -> Self {
         let mut declarations = Self {
             file,
             read: None,
             pending: None,
             declared: None,
             error: None,
+            awaiting_pull: !saved,
         };
         declarations.reload(db, true);
         declarations
@@ -353,18 +359,27 @@ impl Declarations {
     fn reload(&mut self, db: &mut ConfigDb, settled: bool) -> bool {
         let text = match self.file.read() {
             Ok(Some(text)) => text,
-            Ok(None) if self.declared.is_none() => {
-                let replicas = db.own_replicas();
-                if replicas.is_empty() {
-                    return false;
-                }
-                return self.create(db, replicas);
-            }
-            Ok(None) => {
+            Ok(None) if self.declared.is_some() => {
                 return self.fail(format!(
-                    "{} is missing; this Node's replicas stay as it last declared them until it is back",
+                    "{} is missing; this Node's replicas stay as it last declared them until it is back, or until heighliner restarts and writes it from them",
                     self.file.path().display()
                 ));
+            }
+            Ok(None) if self.awaiting_pull => return self.error.take().is_some(),
+            Ok(None) => {
+                let replicas = db.own_replicas();
+                let count = replicas.len();
+                return match self.file.create(&Declared { replicas }) {
+                    Ok(()) => {
+                        tracing::info!(
+                            path = %self.file.path().display(),
+                            replicas = count,
+                            "wrote this Node's replicas to its new config file"
+                        );
+                        self.reload(db, true)
+                    }
+                    Err(error) => self.fail(error.to_string()),
+                };
             }
             Err(error) => return self.fail(error.to_string()),
         };
@@ -391,47 +406,43 @@ impl Declarations {
         }
     }
 
-    /// Writes `replicas`, this Node's, to a new file, and follows it.
-    fn create(&mut self, db: &mut ConfigDb, replicas: BTreeMap<ItemId, Replica>) -> bool {
-        let count = replicas.len();
-        match self.file.create(&Declared { replicas }) {
-            Ok(()) => {
-                tracing::info!(
-                    path = %self.file.path().display(),
-                    replicas = count,
-                    "wrote this Node's replicas to its new config file"
-                );
-                self.reload(db, true)
-            }
-            Err(error) => self.fail(error.to_string()),
-        }
-    }
-
     /// Makes `db` follow what the file last declared, for example after a
-    /// merge brought in another version of this Node's records, or writes
-    /// the file if it is still to be written and now can be.
-    fn declare(&mut self, db: &mut ConfigDb) -> bool {
-        match &self.declared {
-            Some(declared) => db.declare(Timestamp::now(), &declared.replicas),
-            None => self.reload(db, true),
-        }
+    /// merge brought in another version of this Node's records.
+    fn declare(&self, db: &mut ConfigDb) -> bool {
+        self.declared
+            .as_ref()
+            .is_some_and(|declared| db.declare(Timestamp::now(), &declared.replicas))
     }
 
-    /// Makes `edits` to the file, then has `db` follow it. A missing file
-    /// is first written with the Replicas the records hold.
+    /// Notes that a pull round has merged what the other Nodes know, so a
+    /// missing file can be written from the records.
+    fn pulled(&mut self, db: &mut ConfigDb) -> bool {
+        if !self.awaiting_pull {
+            return false;
+        }
+        self.awaiting_pull = false;
+        self.reload(db, false)
+    }
+
+    /// Makes `edits` to the file, then has `db` follow it. The file must be
+    /// as last read, so that one caught halfway through being saved, or
+    /// changed and not yet read, isn't overwritten.
     pub(crate) fn edit(
         &mut self,
         db: &mut ConfigDb,
         edits: &[(ItemId, crate::config::Change)],
     ) -> Result<(), config_file::Error> {
-        if self.file.read()?.is_none() {
-            self.file.create(&Declared {
-                replicas: db.own_replicas(),
-            })?;
+        if self.file.read()? != self.read {
+            return Err(config_file::Error::Changed(self.file.path().to_owned()));
         }
         self.file.edit(edits)?;
         self.reload(db, true);
         Ok(())
+    }
+
+    /// Whether the file waits for a pull round before it is written.
+    pub(crate) fn awaiting_pull(&self) -> bool {
+        self.awaiting_pull && self.read.is_none()
     }
 
     /// Records why the file can't be used; returns whether that's news.
@@ -510,14 +521,6 @@ impl Replicas {
 }
 
 impl<T: LocalApi + Clone> Daemon<T> {
-    /// Opens the state in `state_dir`, as [`Daemon::open_with`] does, with
-    /// the config file in it.
-    #[cfg(test)]
-    pub async fn open(api: T, state_dir: &Path, port: u16) -> Result<Self, Error> {
-        let config_file = state_dir.join(config_file::DEFAULT_NAME);
-        Self::open_with(api, state_dir, config_file, port).await
-    }
-
     /// Opens the state in `state_dir`, creating it if needed, for this
     /// device, with the config file at `config_file`. Fails if another
     /// daemon uses the state.
@@ -545,12 +548,17 @@ impl<T: LocalApi + Clone> Daemon<T> {
             Err(fs::TryLockError::Error(source)) => return Err(state_error(&lock_file)(source)),
         }
         let state_file = state_dir.join(STATE_FILE);
+        let saved_state = state_file.exists();
         let (mut db, last_current) = load(&state_file, tailnet.me().id.clone(), tailnet.owner())?;
         // Count the state as it was opened as saved, so nothing is written
         // until it changes; a daemon that changed nothing writes no file.
         let saved = Mutex::new(snapshot(&db, tailnet.owner(), &last_current));
         let home = home(std::env::var("HOME").ok());
-        let declarations = Declarations::open(ConfigFile::new(config_file, home.clone()), &mut db);
+        let declarations = Declarations::open(
+            ConfigFile::new(config_file, home.clone()),
+            &mut db,
+            saved_state,
+        );
         let db = Arc::new(Mutex::new(db));
         let replicas = Arc::new(Mutex::new(Replicas {
             reconciled: None,
@@ -781,6 +789,13 @@ impl<T: LocalApi + Clone> Daemon<T> {
                     round.failed.push(device.id);
                 }
             }
+        }
+        let changed = {
+            let mut declarations = self.declarations.lock().unwrap();
+            declarations.pulled(&mut self.db.lock().unwrap())
+        };
+        if changed {
+            signal(&self.changes);
         }
         // Published together, so that what is live is all from this round.
         // States are only shown, so a Node that can't answer keeps its
@@ -1028,7 +1043,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
 /// config file declares wins over any other version of its records the
 /// merge brought in.
 fn merge(declarations: &Mutex<Declarations>, db: &Mutex<ConfigDb>, store: &Store) -> usize {
-    let mut declarations = declarations.lock().unwrap();
+    let declarations = declarations.lock().unwrap();
     let mut db = db.lock().unwrap();
     let rejected = db.merge(store, Timestamp::now());
     declarations.declare(&mut db);

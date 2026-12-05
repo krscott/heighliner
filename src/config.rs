@@ -147,8 +147,8 @@ impl ItemEntry {
         *self.agreed(|replica| &replica.retention_days)
     }
 
-    /// Its Direction, unless its Roles mix a source with another Replica
-    /// that sends.
+    /// Its Direction, unless its Roles fit neither: a source alongside
+    /// another Replica that sends, or no Replica that sends.
     pub fn direction(&self) -> Option<Direction> {
         let mut senders = self
             .replicas
@@ -160,6 +160,7 @@ impl ItemEntry {
                     source: source.clone(),
                 })
             }
+            (None, _) => None,
             _ if self
                 .replicas
                 .values()
@@ -470,11 +471,10 @@ impl Config {
                     .into_iter()
                     .map(|setting| Problem::Disagreement { item, setting }),
             );
-            if entry.direction().is_none() {
-                self.problems.push(Problem::MixedRoles { item });
-            }
             if !entry.has_sender() {
                 self.problems.push(Problem::NoSender { item });
+            } else if entry.direction().is_none() {
+                self.problems.push(Problem::MixedRoles { item });
             }
         }
     }

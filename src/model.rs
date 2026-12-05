@@ -239,7 +239,7 @@ impl fmt::Display for Role {
 /// Whether an Item is one-way, from the Replica on `source`, or two-way. It
 /// follows from its Replicas' Roles.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "direction", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Direction {
     OneWay { source: NodeId },
     TwoWay,

@@ -150,9 +150,10 @@ in
       description = ''
         This Node's config file: the TOML file declaring the replicas it
         holds, which is the source of truth for them. If it doesn't exist
-        when the daemon starts, the daemon writes it once it knows this
-        Node's replicas. The daemon rereads it when it changes, and edits
-        it when the web UI or CLI changes them, keeping its comments.
+        when the daemon starts, the daemon writes it from the replicas in
+        its saved state, or from the other Nodes' records. The daemon
+        rereads it when it changes, and edits it when the web UI or CLI
+        changes them, keeping its comments.
 
         It may be a symlink, for example into a checkout of your
         configuration; edits replace what it points to by writing a new

@@ -300,6 +300,34 @@ fn settings_this_version_cant_write_are_refused() {
         .edit(&[(ITEM, Change::Add(newer))])
         .unwrap_err()
         .to_string();
-    assert!(error.contains("upgrade it on this Node"), "{error}");
+    assert!(error.contains("upgrade heighliner there"), "{error}");
     assert_eq!(fs::read_to_string(&path).unwrap(), HEADER);
+}
+
+#[test]
+fn removing_the_first_replica_keeps_the_files_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = file(&path);
+    config.create(&Declared::default()).unwrap();
+    config.edit(&[(ITEM, Change::Add(peer("/x")))]).unwrap();
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .starts_with(&format!("{HEADER}\n[replicas."))
+    );
+    config.edit(&[(ITEM, Change::Remove)]).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), HEADER);
+
+    let original = format!(
+        "# My Nodes.\n\n# The first.\n[replicas.{ITEM}]\nname = \"a\"\npath = \"/a\"\nrole = \"peer\"\n\n[replicas.{OTHER}]\nname = \"b\"\npath = \"/b\"\nrole = \"peer\"\n"
+    );
+    fs::write(&path, &original).unwrap();
+    config.edit(&[(ITEM, Change::Remove)]).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!(
+            "# My Nodes.\n\n[replicas.{OTHER}]\nname = \"b\"\npath = \"/b\"\nrole = \"peer\"\n"
+        )
+    );
 }

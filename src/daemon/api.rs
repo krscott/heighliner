@@ -175,6 +175,13 @@ impl<T: LocalApi + Clone> Api<T> {
             let db = self.db.lock().unwrap();
             (db.config(), db.node().clone())
         };
+        // Having left the Fleet, or the tailnet.
+        let departed = |node: &NodeId| {
+            config.departed.contains(node)
+                || devices
+                    .as_ref()
+                    .is_some_and(|devices| !devices.contains_key(node))
+        };
         let remote = self.remote.lock().unwrap().clone();
         let replicas = self.replicas.lock().unwrap();
         let mut items: Vec<ItemStatus> = config
@@ -225,7 +232,7 @@ impl<T: LocalApi + Clone> Api<T> {
                             path: path.as_str().to_owned(),
                             role: replica.role,
                             paused: replica.paused,
-                            departed: config.departed.contains(node),
+                            departed: departed(node),
                             state,
                             state_read_at,
                             confirmed_at,
@@ -255,7 +262,13 @@ impl<T: LocalApi + Clone> Api<T> {
                         .iter()
                         .map(|pattern| pattern.as_str().to_owned())
                         .collect(),
-                    paused: config.paused(*id),
+                    // Leaving out Replicas on Nodes that have left, unless
+                    // only those are left.
+                    paused: if counted.is_empty() {
+                        shown.iter().all(|(replica, _)| replica.paused)
+                    } else {
+                        counted.iter().all(|(replica, _)| replica.paused)
+                    },
                     retention_days: entry.retention_days(),
                     inconsistent: config.problems.iter().any(|problem| {
                         matches!(problem, Problem::Disagreement { item, .. } | Problem::MixedRoles { item } if item == id)
@@ -310,7 +323,7 @@ impl<T: LocalApi + Clone> Api<T> {
                     node: node.clone(),
                     name: name_of(node),
                     ip: device(node).and_then(|(_, ip)| *ip),
-                    departed: config.departed.contains(node),
+                    departed: departed(node),
                     reach,
                 }
             })
@@ -491,29 +504,31 @@ impl<T: LocalApi + Clone> Api<T> {
                 || matches!(&tailnet, Some(Ok(tailnet))
                     if *node != me && !tailnet.owned_devices().any(|device| device.id == *node))
         };
-        for (node, changes) in &by_node {
-            let removes_only = changes
-                .iter()
-                .all(|(_, change)| matches!(change, Change::Remove));
-            if left(node) && !removes_only {
+        let (mut leaving, staying): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            by_node.into_iter().partition(|(node, _)| left(node));
+        // A Node that has left syncs nothing, so it only matters that its
+        // Replicas can be removed: other edits of them are left out of an
+        // edit that changes other Nodes too, and refused otherwise.
+        for (node, changes) in &mut leaving {
+            if staying.is_empty()
+                && let Some((item, _)) = changes
+                    .iter()
+                    .find(|(_, change)| !matches!(change, Change::Remove))
+            {
                 return Err(Refusal(
                     StatusCode::CONFLICT,
-                    format!("{node} has left the Fleet, so its replicas can only be removed"),
+                    format!(
+                        "{node} has left the Fleet or the tailnet, so its replica of {item} can only be removed"
+                    ),
                 ));
             }
+            changes.retain(|(_, change)| matches!(change, Change::Remove));
         }
-        // Those of Nodes that have left go last, since removing them may
-        // need the others' removed first, so as not to leave a mirror with
-        // no sender.
-        let (leaving, staying): (Vec<_>, Vec<_>) =
-            by_node.into_iter().partition(|(node, _)| left(node));
         let mut made = 0;
         let mut failed = Vec::new();
-        for (node, changes) in staying.into_iter().chain(leaving) {
+        for (node, changes) in staying {
             let result = if node == me {
                 self.edit_here(&changes)
-            } else if left(&node) {
-                self.remove_departed(&node, &changes)
             } else {
                 let tailnet = tailnet.as_ref().expect("asked for another Node's edits");
                 self.edit_on(&node, tailnet, changes).await
@@ -523,9 +538,25 @@ impl<T: LocalApi + Clone> Api<T> {
                 Err(refusal) => failed.push(refusal),
             }
         }
-        self.edited.notify_one();
-        signal(&self.changes);
-        self.save()?;
+        // Last, and together, since removing them may need the others'
+        // removed first, so as not to leave a mirror with no sender.
+        let removals: Vec<Edit> = leaving
+            .into_iter()
+            .flat_map(|(node, changes)| {
+                changes.into_iter().map(move |(item, change)| Edit {
+                    item,
+                    node: node.clone(),
+                    change,
+                })
+            })
+            .collect();
+        if !removals.is_empty() {
+            match self.db.lock().unwrap().apply(Timestamp::now(), &removals) {
+                Ok(()) => made += 1,
+                Err(error) => failed.push(error.into()),
+            }
+        }
+        self.applied()?;
         if failed.is_empty() {
             return Ok(());
         }
@@ -543,51 +574,52 @@ impl<T: LocalApi + Clone> Api<T> {
 
     /// Makes `changes` to this Node's Replicas, in its config file.
     fn edit_here(&self, changes: &[(ItemId, Change)]) -> Result<(), Refusal> {
+        let conflict = |message: String| Refusal(StatusCode::CONFLICT, message);
         let mut declarations = self.declarations.lock().unwrap();
         if let Some(error) = declarations.error() {
-            return Err(Refusal(
-                StatusCode::CONFLICT,
-                format!("this Node's config file can't be edited until it can be used: {error}"),
+            return Err(conflict(format!(
+                "this Node's config file can't be edited until it can be used: {error}"
+            )));
+        }
+        if declarations.awaiting_pull() {
+            return Err(conflict(
+                "this Node started without saved state, so its replicas can be edited once it has pulled the other Nodes' records, in a few seconds".to_owned(),
             ));
         }
-        declarations
-            .edit(&mut self.db.lock().unwrap(), changes)
-            .map_err(|error| {
-                let status = match error {
-                    config_file::Error::Read { .. } | config_file::Error::Write { .. } => {
-                        StatusCode::INTERNAL_SERVER_ERROR
-                    }
-                    config_file::Error::Missing(_)
-                    | config_file::Error::Invalid { .. }
-                    | config_file::Error::Declared(_)
-                    | config_file::Error::Undeclared(_) => StatusCode::CONFLICT,
-                };
-                Refusal(status, error.to_string())
-            })
+        let mut db = self.db.lock().unwrap();
+        if db.config().departed.contains(db.node()) {
+            return Err(conflict(
+                "this Node has left the Fleet, so its replicas can't be edited".to_owned(),
+            ));
+        }
+        declarations.edit(&mut db, changes).map_err(|error| {
+            let status = match error {
+                config_file::Error::Read { .. } | config_file::Error::Write { .. } => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+                config_file::Error::Missing(_)
+                | config_file::Error::Changed(_)
+                | config_file::Error::Unsupported
+                | config_file::Error::Invalid { .. }
+                | config_file::Error::Declared(_)
+                | config_file::Error::Undeclared(_) => StatusCode::CONFLICT,
+            };
+            Refusal(status, error.to_string())
+        })
     }
 
     /// Makes `changes` to this Node's Replicas for another Node, and has
     /// them applied.
     pub(super) fn edit_for_another(&self, changes: &[(ItemId, Change)]) -> Result<(), Refusal> {
         self.edit_here(changes)?;
+        self.applied()
+    }
+
+    /// Has an edit applied by a round now, shown, and saved.
+    fn applied(&self) -> Result<(), Refusal> {
         self.edited.notify_one();
         signal(&self.changes);
         self.save()
-    }
-
-    /// Removes the Replicas of a Node that has left from the records, since
-    /// it won't come back to edit its config file.
-    fn remove_departed(&self, node: &NodeId, changes: &[(ItemId, Change)]) -> Result<(), Refusal> {
-        let edits: Vec<Edit> = changes
-            .iter()
-            .map(|(item, change)| Edit {
-                item: *item,
-                node: node.clone(),
-                change: change.clone(),
-            })
-            .collect();
-        self.db.lock().unwrap().apply(Timestamp::now(), &edits)?;
-        Ok(())
     }
 
     /// Asks `node` to make `changes` to its Replicas, in its config file,
@@ -805,7 +837,7 @@ impl<T: LocalApi + Clone> Api<T> {
     }
 
     /// Pauses or resumes every Replica of the Item that this version can
-    /// read, except a Departed Node's, which syncs nothing.
+    /// read.
     pub(super) async fn pause_item(&self, name: &str, paused: bool) -> Result<(), Refusal> {
         self.edit(|db| {
             let config = db.config();
@@ -813,7 +845,6 @@ impl<T: LocalApi + Clone> Api<T> {
             Ok(config.items[&item]
                 .replicas
                 .keys()
-                .filter(|node| !config.departed.contains(*node))
                 .map(|node| Edit {
                     item,
                     node: node.clone(),
@@ -862,9 +893,7 @@ impl<T: LocalApi + Clone> Api<T> {
             let mut db = self.db.lock().unwrap();
             db.leave(Timestamp::now())?;
         }
-        self.edited.notify_one();
-        signal(&self.changes);
-        self.save()
+        self.applied()
     }
 }
 

@@ -85,7 +85,7 @@ pub struct NodeStatus {
     pub name: Option<String>,
     /// A Tailscale address of it, if it is on the tailnet.
     pub ip: Option<IpAddr>,
-    /// Whether it left the Fleet.
+    /// Whether it left the Fleet, or the tailnet.
     pub departed: bool,
     pub reach: Reach,
 }
@@ -135,7 +135,8 @@ pub struct ItemStatus {
     /// Its Direction, unless its Replicas' Roles fit neither.
     pub direction: Option<Direction>,
     pub excludes: Vec<String>,
-    /// Whether every Replica is paused.
+    /// Whether every Replica is paused, leaving out those on Nodes that
+    /// have left unless only those are left.
     pub paused: bool,
     pub retention_days: Option<NonZeroU32>,
     /// Whether its Replicas give it different settings, or Roles that
@@ -159,7 +160,7 @@ pub struct ReplicaStatus {
     pub role: Role,
     /// Whether the Replica is paused.
     pub paused: bool,
-    /// Whether its Node left the Fleet.
+    /// Whether its Node left the Fleet, or the tailnet.
     #[serde(default)]
     pub departed: bool,
     /// Its state: live for a Replica on the Node answering, and otherwise

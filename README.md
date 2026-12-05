@@ -159,11 +159,13 @@ fixed, edits to it are refused.
 The file may be a symlink, say into a checkout of your configuration. An edit
 writes a new file beside its target and renames it over the target, so the
 user heighliner runs as must be able to write both the file and its directory.
-If the file doesn't exist when the daemon starts, the daemon writes it once it
-knows the Node's Replicas, from its saved state, from the other Nodes, or from
-the first edit. A change to the file takes effect once two reads, two seconds
-apart, find it the same, so a file caught halfway through being saved isn't
-used.
+If the file doesn't exist when the daemon starts, the daemon writes it from the
+Replicas in its saved state, or, without saved state, after its first pull of
+the other Nodes' records, so a Node whose state directory was lost gets its
+Replicas back; until then, its Replicas can't be edited. A change to the file
+takes effect once two reads, two seconds apart, find it the same, so a file
+caught halfway through being saved isn't used, and an edit from the CLI or web
+UI is refused while a change is still being read.
 
 ## Partition limits
 

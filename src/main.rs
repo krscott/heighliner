@@ -39,7 +39,7 @@ enum Command {
         /// Where the daemon keeps its state.
         #[arg(long, default_value = "/var/lib/heighliner")]
         state_dir: PathBuf,
-        /// The TOML file declaring this Node's Replicas, which the daemon
+        /// The TOML file declaring this Node's Replicas and Backups, which the daemon
         /// writes edits to and follows when it changes; config.toml in the
         /// state directory if not given. Written from the Node's Replicas
         /// after the first pull round if it doesn't exist.
@@ -63,6 +63,16 @@ enum Command {
         /// pointer made with /dev/uinput, which needs write access to it.
         #[arg(long)]
         remote_input: bool,
+        /// The port this Node serves the repositories it receives Backups
+        /// in on, on each of its Tailscale addresses. Every Node must use
+        /// the same port.
+        #[arg(long, default_value_t = heighliner::backup::DEFAULT_PORT)]
+        backup_port: u16,
+        /// A file holding the restic repositories' password. Without it,
+        /// this Node takes no snapshots of its Backups, though it still
+        /// receives other Nodes'.
+        #[arg(long)]
+        backup_password_file: Option<PathBuf>,
     },
     /// Track a directory as a new item, adopting the files already in it.
     Track {
@@ -210,6 +220,8 @@ fn main() -> ExitCode {
             syncthing_socket,
             syncthing_api_key_file,
             remote_input,
+            backup_port,
+            backup_password_file,
         } => run_daemon(daemon::Options {
             config_file: config_file
                 .unwrap_or_else(|| state_dir.join(heighliner::config_file::DEFAULT_NAME)),
@@ -225,6 +237,8 @@ fn main() -> ExitCode {
                 },
             ),
             remote_input,
+            backup_port,
+            backup_password_file,
         })
         .map_err(|error| error.to_string()),
         command => runtime().block_on(run_command(command, port, tailscale_socket, on)),

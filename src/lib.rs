@@ -5,6 +5,7 @@
 pub mod api;
 mod atomic;
 pub mod auth;
+pub mod backup;
 pub mod bluetooth;
 pub mod cli;
 pub mod config;

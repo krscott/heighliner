@@ -19,6 +19,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::backup::{Backup, BackupName};
+use crate::config_file::Declared;
 use crate::hlc::{Clock, Hlc, Timestamp};
 use crate::model::{
     AbsPath, DeviceId, Direction, ExcludePattern, ItemId, NodeId, NodeInfo, Replica, Role,
@@ -26,6 +28,7 @@ use crate::model::{
 use crate::record::{Content, Record, RecordKey, Store};
 
 pub const REPLICA_KIND: &str = "replica";
+pub const BACKUP_KIND: &str = "backup";
 pub const NODE_KIND: &str = "node";
 /// A Node's departure from the Fleet. Nothing deletes it, so a later write,
 /// such as a reinstalled Node publishing its record afresh, can't undo it.
@@ -56,6 +59,24 @@ fn departure_key(node: &NodeId) -> RecordKey {
         kind: DEPARTURE_KIND.to_owned(),
         id: node.to_string(),
     }
+}
+
+fn backup_key(node: &NodeId, name: &BackupName) -> RecordKey {
+    RecordKey {
+        kind: BACKUP_KIND.to_owned(),
+        id: format!("{node}/{name}"),
+    }
+}
+
+/// Parses a Backup record's ID, `node/name`.
+fn parse_backup_id(id: &str) -> Result<(NodeId, BackupName), String> {
+    let (node, name) = id
+        .rsplit_once('/')
+        .ok_or_else(|| format!("invalid backup ID {id:?}"))?;
+    Ok((
+        NodeId::new(node).map_err(|e| format!("{e}"))?,
+        BackupName::new(name)?,
+    ))
 }
 
 fn replica_key(item: ItemId, node: &NodeId) -> RecordKey {
@@ -372,6 +393,8 @@ pub struct Config {
     pub items: BTreeMap<ItemId, ItemEntry>,
     /// What each Node has published about itself.
     pub nodes: BTreeMap<NodeId, NodeInfo>,
+    /// Each Node's Backups.
+    pub backups: BTreeMap<NodeId, BTreeMap<BackupName, Backup>>,
     /// Departed Nodes, which have left the Fleet; none syncs with them.
     pub departed: BTreeSet<NodeId>,
     pub problems: Vec<Problem>,
@@ -424,6 +447,24 @@ impl Config {
                     match parse_fields::<NodeInfo>(record.latest().1) {
                         Some(Ok(info)) => {
                             config.nodes.insert(node, info);
+                        }
+                        Some(Err(e)) => config.problems.push(unreadable(e)),
+                        None => {}
+                    }
+                }
+                BACKUP_KIND => {
+                    let (node, name) = match parse_backup_id(&key.id) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            config.problems.push(unreadable(e));
+                            continue;
+                        }
+                    };
+                    match parse_fields::<Backup>(record.latest().1)
+                        .map(|backup| backup.and_then(|backup| backup.check().map(|()| backup)))
+                    {
+                        Some(Ok(backup)) => {
+                            config.backups.entry(node).or_default().insert(name, backup);
                         }
                         Some(Err(e)) => config.problems.push(unreadable(e)),
                         None => {}
@@ -618,6 +659,7 @@ impl ConfigDb {
             .records()
             .any(|(key, _)| match key.kind.as_str() {
                 REPLICA_KIND => key.id.ends_with(&suffix),
+                BACKUP_KIND => key.id.starts_with(&format!("{node}/")),
                 NODE_KIND | DEPARTURE_KIND => key.id == node.as_str(),
                 _ => false,
             })
@@ -658,10 +700,10 @@ impl ConfigDb {
         self.store.prune(now, window);
     }
 
-    /// Makes this Node's Replica records match `declared`, its config
-    /// file's Replicas, which are the source of truth for them, whatever
-    /// Problems that brings. Returns whether anything changed.
-    pub fn declare(&mut self, now: Timestamp, declared: &BTreeMap<ItemId, Replica>) -> bool {
+    /// Makes this Node's Replica and Backup records match `declared`, what
+    /// its config file declares, which is the source of truth for them,
+    /// whatever Problems that brings. Returns whether anything changed.
+    pub fn declare(&mut self, now: Timestamp, declared: &Declared) -> bool {
         let config = self.config();
         let me = self.node().clone();
         // A Node that has left declares nothing, so that the others can
@@ -677,7 +719,8 @@ impl ConfigDb {
                 key.kind == REPLICA_KIND && key.id.ends_with(&suffix) && is_live(Some(record))
             })
             .filter(|(key, _)| {
-                parse_replica_id(&key.id).is_ok_and(|(item, _)| !declared.contains_key(&item))
+                parse_replica_id(&key.id)
+                    .is_ok_and(|(item, _)| !declared.replicas.contains_key(&item))
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -685,7 +728,7 @@ impl ConfigDb {
         for key in undeclared {
             self.delete(now, key);
         }
-        for (item, replica) in declared {
+        for (item, replica) in &declared.replicas {
             let current = config
                 .items
                 .get(item)
@@ -695,18 +738,58 @@ impl ConfigDb {
                 changed = true;
             }
         }
+        changed | self.declare_backups(now, &config, &declared.backups)
+    }
+
+    fn declare_backups(
+        &mut self,
+        now: Timestamp,
+        config: &Config,
+        declared: &BTreeMap<BackupName, Backup>,
+    ) -> bool {
+        let me = self.node().clone();
+        let prefix = format!("{me}/");
+        let undeclared: Vec<RecordKey> = self
+            .store
+            .records()
+            .filter(|(key, record)| {
+                key.kind == BACKUP_KIND && key.id.starts_with(&prefix) && is_live(Some(record))
+            })
+            .filter(|(key, _)| {
+                parse_backup_id(&key.id).is_ok_and(|(_, name)| !declared.contains_key(&name))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut changed = !undeclared.is_empty();
+        for key in undeclared {
+            self.delete(now, key);
+        }
+        for (name, backup) in declared {
+            let current = config
+                .backups
+                .get(&me)
+                .and_then(|backups| backups.get(name));
+            if current != Some(backup) {
+                self.write(now, backup_key(&me, name), backup);
+                changed = true;
+            }
+        }
         changed
     }
 
-    /// This Node's readable Replicas, as its config file would declare
-    /// them.
-    pub fn own_replicas(&self) -> BTreeMap<ItemId, Replica> {
+    /// This Node's readable Replicas and Backups, as its config file would
+    /// declare them.
+    pub fn own(&self) -> Declared {
         let me = self.node();
-        self.config()
-            .items
-            .into_iter()
-            .filter_map(|(item, mut entry)| Some((item, entry.replicas.remove(me)?)))
-            .collect()
+        let mut config = self.config();
+        Declared {
+            replicas: config
+                .items
+                .into_iter()
+                .filter_map(|(item, mut entry)| Some((item, entry.replicas.remove(me)?)))
+                .collect(),
+            backups: config.backups.remove(me).unwrap_or_default(),
+        }
     }
 
     /// Whether `edits` could be made, without making them.

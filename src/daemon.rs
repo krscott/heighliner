@@ -21,6 +21,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
 use crate::auth::{self, Authorizer};
+use crate::backup::Backups;
 use crate::bluetooth::{Bluetooth, Bluez};
 use crate::config::{Config, ConfigDb};
 use crate::config_file::{self, ConfigFile, Declared};
@@ -274,6 +275,8 @@ pub struct Daemon<T> {
     /// This Node's Bluetooth stack, if the daemon can reach one.
     bluetooth: Option<Bluetooth>,
     remote_input: RemoteInput,
+    /// This Node's part in Backups, if it takes part.
+    backups: Option<Arc<Backups>>,
 }
 
 /// The state file, which the daemon and its API's edits save to.
@@ -365,14 +368,14 @@ impl Declarations {
             }
             Ok(None) if self.awaiting_pull => return self.error.take().is_some(),
             Ok(None) => {
-                let replicas = db.own_replicas();
-                let count = replicas.len();
-                return match self.file.create(&Declared { replicas }) {
+                let own = db.own();
+                return match self.file.create(&own) {
                     Ok(()) => {
                         tracing::info!(
                             path = %self.file.path().display(),
-                            replicas = count,
-                            "wrote this Node's replicas to its new config file"
+                            replicas = own.replicas.len(),
+                            backups = own.backups.len(),
+                            "wrote this Node's replicas and backups to its new config file"
                         );
                         self.reload(db, true)
                     }
@@ -410,7 +413,7 @@ impl Declarations {
     fn declare(&self, db: &mut ConfigDb) -> bool {
         self.declared
             .as_ref()
-            .is_some_and(|declared| db.declare(Timestamp::now(), &declared.replicas))
+            .is_some_and(|declared| db.declare(Timestamp::now(), declared))
     }
 
     /// Notes that a pull round has merged what the other Nodes know, so a
@@ -594,6 +597,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             home,
             bluetooth: None,
             remote_input: RemoteInput::Off,
+            backups: None,
         })
     }
 
@@ -619,6 +623,13 @@ impl<T: LocalApi + Clone> Daemon<T> {
     /// Makes the daemon take Remote Input as `remote_input` allows.
     pub fn with_remote_input(mut self, remote_input: RemoteInput) -> Self {
         self.remote_input = remote_input;
+        self
+    }
+
+    /// Makes the daemon take this Node's Backups and receive the other
+    /// Nodes', with `backups`.
+    pub fn with_backups(mut self, backups: Backups) -> Self {
+        self.backups = Some(Arc::new(backups));
         self
     }
 
@@ -672,9 +683,10 @@ impl<T: LocalApi + Clone> Daemon<T> {
         }
     }
 
-    /// Starts serving the Node protocol on each of this device's Tailscale
-    /// addresses. An address that isn't configured on this machine is
-    /// skipped, unless none can be used.
+    /// Starts serving the Node protocol, and the repositories this Node
+    /// receives Backups in, on each of this device's Tailscale addresses.
+    /// An address that isn't configured on this machine is skipped, unless
+    /// none can be used.
     pub async fn listen(&self) -> Result<JoinSet<Infallible>, Error> {
         let authorizer = Arc::new(Authorizer::for_tailnet(self.api.clone(), &self.tailnet));
         let mut servers = JoinSet::new();
@@ -696,6 +708,16 @@ impl<T: LocalApi + Clone> Daemon<T> {
                 .merge(ui::router(api));
             let router = auth::only_for_hosts(router, hosts(self.tailnet.me(), self.port));
             servers.spawn(auth::serve(listener, router, authorizer.clone()));
+            if let Some(backups) = &self.backups {
+                let addr = SocketAddr::new(*ip, backups.port);
+                let listener = TcpListener::bind(addr)
+                    .await
+                    .map_err(|source| Error::Listen { addr, source })?;
+                tracing::info!(%addr, "serving the repositories this Node receives backups in");
+                let router =
+                    auth::only_for_hosts(backups.router(), hosts(self.tailnet.me(), backups.port));
+                servers.spawn(auth::serve(listener, router, authorizer.clone()));
+            }
         }
         if servers.is_empty() {
             return Err(Error::NoAddress);
@@ -1149,6 +1171,11 @@ pub struct Options {
     pub syncthing: Option<SyncthingOptions>,
     /// Whether to take Remote Input, through a virtual keyboard and pointer.
     pub remote_input: bool,
+    /// The port Nodes serve the repositories they receive Backups in on.
+    pub backup_port: u16,
+    /// A file holding the restic repositories' password, without which
+    /// this Node takes no snapshots of its Backups.
+    pub backup_password_file: Option<PathBuf>,
 }
 
 /// How the daemon reaches the Syncthing instance it drives.
@@ -1174,6 +1201,16 @@ pub async fn run(options: Options) -> Result<(), Error> {
         } else {
             RemoteInput::Off
         });
+    let backups = Backups::open(
+        &options.state_dir,
+        options.backup_port,
+        options.backup_password_file,
+    )
+    .map_err(|source| Error::State {
+        path: options.state_dir.clone(),
+        source,
+    })?;
+    daemon = daemon.with_backups(backups);
     if !daemon.tailnet.me().caches_network_maps {
         tracing::warn!(
             "this device doesn't cache Tailscale's network map, so if it restarts while Tailscale's control server is out of reach, it can't reach the other Nodes until it is back; give it the cache-network-maps node attribute"
@@ -1237,6 +1274,12 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 Err(error) => tracing::warn!(%error, "can't follow BlueZ's changes; pages show them on their next refresh"),
             }
         });
+    }
+    if let Some(backups) = daemon.backups.clone() {
+        let (runner, api, db) = (backups.clone(), daemon.api.clone(), daemon.db.clone());
+        tasks.spawn(async move { runner.run(&api, &db).await });
+        let (api, db) = (daemon.api.clone(), daemon.db.clone());
+        tasks.spawn(async move { backups.receive(&api, &db).await });
     }
     let mut last_sweep: Option<Instant> = None;
     let edited = daemon.edited.clone();

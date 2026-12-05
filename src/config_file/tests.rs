@@ -64,6 +64,50 @@ adopt = true
 }
 
 #[test]
+fn reads_the_backups_it_declares() {
+    let config = file(Path::new("/etc/heighliner.toml"));
+    let declared = config
+        .parse(
+            r#"
+[backups.docs]
+paths = ["~/docs", "/srv/db"]
+destinations = ["nas:/srv/backups", "laptop:/var/backups"]
+excludes = ["*.tmp"]
+hook = "dump-db"
+schedule = "hourly"
+
+[backups.photos]
+paths = ["/srv/photos"]
+destinations = ["nas:/srv/backups"]
+"#,
+        )
+        .unwrap();
+    let path = |path: &str| AbsPath::new(path).unwrap();
+    let mut docs = Backup::new(
+        vec![path("/home/alice/docs"), path("/srv/db")],
+        vec![
+            "nas:/srv/backups".parse().unwrap(),
+            "laptop:/var/backups".parse().unwrap(),
+        ],
+    );
+    docs.excludes = vec!["*.tmp".into()];
+    docs.hook = Some("dump-db".into());
+    docs.schedule = "hourly".into();
+    let photos = Backup::new(
+        vec![path("/srv/photos")],
+        vec!["nas:/srv/backups".parse().unwrap()],
+    );
+    assert_eq!(photos.schedule, "daily");
+    assert_eq!(
+        declared.backups,
+        BTreeMap::from([
+            (BackupName::new("docs").unwrap(), docs),
+            (BackupName::new("photos").unwrap(), photos),
+        ])
+    );
+}
+
+#[test]
 fn a_missing_file_reads_as_none_and_declares_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let config = file(&dir.path().join("config.toml"));
@@ -116,6 +160,27 @@ fn mistakes_are_refused_saying_where() {
         ),
         ("[backup]\n".to_owned(), "backup"),
         ("replicas = 1".to_owned(), "replicas"),
+        (
+            "[backups.Docs]\npaths = [\"/x\"]\ndestinations = [\"nas:/b\"]\n".to_owned(),
+            "backups.Docs: \"Docs\" isn't a backup name",
+        ),
+        (
+            "[backups.docs]\npaths = [\"x\"]\ndestinations = [\"nas:/b\"]\n".to_owned(),
+            "backups.docs.paths: ",
+        ),
+        (
+            "[backups.docs]\npaths = [\"/x\"]\ndestinations = [\"/b\"]\n".to_owned(),
+            "backups.docs.destinations: \"/b\" isn't node:path",
+        ),
+        (
+            "[backups.docs]\npaths = []\ndestinations = [\"nas:/b\"]\n".to_owned(),
+            "backups.docs.paths: it needs at least one",
+        ),
+        (
+            "[backups.docs]\npaths = [\"/x\"]\ndestinations = [\"nas:/b\"]\nshedule = \"daily\"\n"
+                .to_owned(),
+            "shedule",
+        ),
     ] {
         let error = config.parse(&text).unwrap_err().to_string();
         assert!(
@@ -227,8 +292,16 @@ fn a_new_file_holds_every_setting_and_reads_back() {
     replica.paused = true;
     replica.retention_days = NonZeroU32::new(90);
     replica.adopt = true;
+    let mut backup = Backup::new(
+        vec![AbsPath::new("/srv/x").unwrap()],
+        vec!["nas:/srv/backups".parse().unwrap()],
+    );
+    backup.excludes = vec!["*.tmp".into()];
+    backup.hook = Some("/usr/local/bin/dump-db".into());
+    backup.schedule = "hourly".into();
     let declared = Declared {
         replicas: BTreeMap::from([(ITEM, replica)]),
+        backups: BTreeMap::from([(BackupName::new("x").unwrap(), backup)]),
     };
     config.create(&declared).unwrap();
     let text = config.read().unwrap().unwrap();

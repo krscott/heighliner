@@ -1,0 +1,105 @@
+//! When a Backup is next due, from its schedule, a systemd calendar event,
+//! which `systemd-analyze calendar` reads.
+
+use tokio::process::Command;
+
+use crate::hlc::Timestamp;
+
+/// When the calendar event `schedule` next elapses after `after`.
+pub async fn next_after(schedule: &str, after: Timestamp) -> Result<Timestamp, String> {
+    let output = Command::new("systemd-analyze")
+        .arg("calendar")
+        .arg("--iterations=1")
+        .arg(format!("--base-time=@{}", after.as_millis() / 1000))
+        .arg("--")
+        .arg(schedule)
+        .output()
+        .await
+        .map_err(|error| format!("can't run systemd-analyze: {error}"))?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "schedule {schedule:?} isn't a systemd calendar event: {}",
+            error.trim()
+        ));
+    }
+    next_elapse(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| format!("schedule {schedule:?} never elapses again"))
+}
+
+/// The next elapse in `systemd-analyze calendar`'s output, which gives it
+/// in UTC on its own line when the local time zone isn't UTC.
+fn next_elapse(output: &str) -> Option<Timestamp> {
+    let field = |name: &str| {
+        output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(name))
+            .map(str::trim)
+    };
+    let utc = field("(in UTC):").or_else(|| field("Next elapse:"))?;
+    // Such as "Wed 2023-11-15 06:00:00 UTC".
+    let mut words = utc.split_whitespace();
+    let (_weekday, date, time, zone) = (words.next()?, words.next()?, words.next()?, words.next()?);
+    if zone != "UTC" {
+        return None;
+    }
+    let numbers = |text: &str, separator| -> Option<Vec<u64>> {
+        text.split(separator)
+            .map(|part| part.parse().ok())
+            .collect()
+    };
+    let (date, time) = (numbers(date, '-')?, numbers(time, ':')?);
+    let [year, month, day]: [u64; 3] = date.try_into().ok()?;
+    let [hour, minute, second]: [u64; 3] = time.try_into().ok()?;
+    let secs = days_since_epoch(year, month, day)? * 86_400 + hour * 3600 + minute * 60 + second;
+    Some(Timestamp::from_millis(secs * 1000))
+}
+
+/// Howard Hinnant's days-from-civil algorithm, for dates from 1970 on.
+fn days_since_epoch(year: u64, month: u64, day: u64) -> Option<u64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year / 400;
+    let yoe = year % 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe).checked_sub(719_468)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_next_elapse_is_read_in_utc() {
+        let local = "  Original form: daily
+Normalized form: *-*-* 00:00:00
+    Next elapse: Wed 2023-11-15 00:00:00 CST
+       (in UTC): Wed 2023-11-15 06:00:00 UTC
+       From now: 3 years 0 months ago
+";
+        let at = next_elapse(local).unwrap();
+        assert_eq!(at.to_string(), "2023-11-15T06:00:00Z");
+        let utc = "  Original form: Mon *-*-* 03:00
+Normalized form: Mon *-*-* 03:00:00
+    Next elapse: Mon 2023-11-20 03:00:00 UTC
+       From now: 3 years 0 months ago
+";
+        assert_eq!(
+            next_elapse(utc).unwrap().to_string(),
+            "2023-11-20T03:00:00Z"
+        );
+        assert_eq!(next_elapse("Next elapse: never"), None);
+    }
+
+    #[test]
+    fn dates_count_from_the_epoch() {
+        assert_eq!(days_since_epoch(1970, 1, 1), Some(0));
+        assert_eq!(days_since_epoch(2000, 3, 1), Some(11_017));
+        assert_eq!(days_since_epoch(2024, 2, 29), Some(19_782));
+        assert_eq!(days_since_epoch(2024, 13, 1), None);
+    }
+}

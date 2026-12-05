@@ -39,8 +39,8 @@ Heighliner ships as a NixOS module. Add it to each Node's configuration:
 ```
 
 Heighliner and Syncthing run as `user`, and only that user's Tailscale devices
-can use them. The module opens heighliner's port (7130) and Syncthing's (22000)
-on `tailscale0` only. See [nix/module.nix](nix/module.nix) for the other
+can use them. The module opens heighliner's ports (7130, and 7131 for
+[Backups](#backups)) and Syncthing's (22000) on `tailscale0` only. See [nix/module.nix](nix/module.nix) for the other
 options, such as `retentionDays`.
 
 ## Tailscale setup
@@ -53,7 +53,7 @@ options, such as `retentionDays`.
 
   ```json
   "grants": [
-    { "src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["tcp:7130", "tcp:22000"] }
+    { "src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["tcp:7130", "tcp:7131", "tcp:22000"] }
   ]
   ```
 
@@ -131,9 +131,9 @@ each Replica's `.stversions`, and the other side of each Data Conflict in its
 
 ## Config file
 
-Each Node's Replicas are declared in its config file, TOML at
-`services.heighliner.configFile` (`/var/lib/heighliner/config.toml` by
-default). It's the source of truth for that Node's Replicas: the daemon rereads
+Each Node's Replicas and [Backups](#backups) are declared in its config file,
+TOML at `services.heighliner.configFile` (`/var/lib/heighliner/config.toml` by
+default). It's the source of truth for them: the daemon rereads
 it when it changes, and the CLI and web UI edit it, on any Node, by asking the
 Node that owns the Replica to edit its own file. Edits keep the file's comments
 and order.
@@ -166,6 +166,40 @@ its Replicas back; until then, its Replicas can't be edited. A change to the fil
 takes effect once two reads, two seconds apart, find it the same, so a file
 caught halfway through being saved isn't used, and an edit from the CLI or web
 UI is refused while a change is still being read.
+
+## Backups
+
+Replication copies a deletion to every Replica, so Backups keep history: restic
+snapshots of a Node's paths, kept on the Nodes it names. Each is declared in the
+config file of the Node it backs up, keyed by its name:
+
+```toml
+[backups.docs]
+paths = ["~/docs", "/srv/db-dumps"]  # absolute, or under the user's home
+destinations = ["nas:/srv/backups"]   # node:path, by machine name
+excludes = ["*.tmp"]                  # optional; restic exclude patterns
+hook = "/run/current-system/sw/bin/dump-db"  # optional; runs before each
+schedule = "daily"                    # optional; a systemd calendar event
+```
+
+A Node named as a destination serves a restic repository there for each Node
+that backs up to it, `/srv/backups/<node ID>`, append-only: the Node backing up
+can add snapshots but can't delete them. The directory must exist and be
+writable by heighliner's user on the receiving Node; it isn't made, since it
+may be a disk that isn't mounted. A destination on the Node itself is a local
+repository at the same place.
+
+A Backup first runs as soon as it's declared, then whenever its schedule has
+come due since its last run, so a Node that was off catches up when it starts.
+A run that failed somewhere is tried again a minute later, then after twice as
+long each time, up to an hour. If the hook fails, no snapshot is taken. Each
+snapshot is tagged `heighliner-backup=<name>` and has the Node's ID as its
+host. The daemon logs each run.
+
+Give every Node the same restic password, in
+`services.heighliner.backups.passwordFile`. It encrypts the repositories, and
+restoring a snapshot needs it. A Node without one takes no snapshots, though it
+still receives other Nodes'.
 
 ## Partition limits
 

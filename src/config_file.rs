@@ -157,7 +157,7 @@ struct Contents {
     backups: BTreeMap<String, BackupDeclaration>,
 }
 
-/// A Node's config file at `path`, where `~` in a Replica's path stands
+/// A Node's config file at `path`, where `~` in a path on this Node stands
 /// for `home`.
 #[derive(Clone, Debug)]
 pub struct ConfigFile {
@@ -247,8 +247,8 @@ impl ConfigFile {
         Ok(declared)
     }
 
-    /// `path` with a leading `~` standing for the home, written as a
-    /// Replica's path is.
+    /// `path`, a path on this Node, with a leading `~` standing for the
+    /// home.
     fn expand(&self, path: &str) -> Result<AbsPath, String> {
         let expanded = match path.strip_prefix('~') {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => {

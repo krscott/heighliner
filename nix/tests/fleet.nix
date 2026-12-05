@@ -254,13 +254,14 @@ pkgs.testers.runNixOSTest {
         snapshot = json.loads(beta.succeed(f"{restic} -r {repository} snapshots --json"))[0]["id"]
         # alpha can add to its repository but not delete from it.
         url = f"rest:http://{beta_ip}:7131{repository}/"
-        alpha.fail(f"su - alice -c '{restic} -r {url} forget {snapshot}' 2>&1")
+        refused = alpha.fail(f"su - alice -c '{restic} -r {url} forget {snapshot}' 2>&1")
+        assert "403" in refused, refused
         beta.succeed(f"{restic} -r {repository} snapshots --json | grep -qF '{snapshot}'")
-        # beta, which backs nothing up to itself, can't reach it.
+        # beta, whose Backups don't send there, can't reach it.
         code = beta.succeed(
             f"curl -s -o /dev/null -w '%{{http_code}}' http://{beta_ip}:7131{repository}/config"
         )
-        assert code == "404", code
+        assert code == "403", code
 
     with subtest("A Node that stops is shown unreachable, as last read"):
         beta.succeed("systemctl stop heighliner.service heighliner-syncthing.service")

@@ -40,8 +40,9 @@ Heighliner ships as a NixOS module. Add it to each Node's configuration:
 
 Heighliner and Syncthing run as `user`, and only that user's Tailscale devices
 can use them. The module opens heighliner's ports (7130, and 7131 for
-[Backups](#backups)) and Syncthing's (22000) on `tailscale0` only. See [nix/module.nix](nix/module.nix) for the other
-options, such as `retentionDays`.
+[Backups](#backups)) and Syncthing's (22000) on `tailscale0` only. See
+[nix/module.nix](nix/module.nix) for the other options, such as
+`retentionDays`.
 
 ## Tailscale setup
 
@@ -182,19 +183,26 @@ hook = "/run/current-system/sw/bin/dump-db"  # optional; runs before each
 schedule = "daily"                    # optional; a systemd calendar event
 ```
 
-A Node named as a destination serves a restic repository there for each Node
-that backs up to it, `/srv/backups/<node ID>`, append-only: the Node backing up
-can add snapshots but can't delete them. The directory must exist and be
-writable by heighliner's user on the receiving Node; it isn't made, since it
-may be a disk that isn't mounted. A destination on the Node itself is a local
-repository at the same place.
+A Node named as a destination, the Node itself included, serves a restic
+repository there for each Node that backs up to it, `/srv/backups/<node ID>`,
+append-only: the Node backing up can add snapshots but can't delete them. A
+destination's path may only have letters, digits, `/`, `-`, `_`, `.` and `~`.
+The directory must exist and be writable by heighliner's user on the receiving
+Node. It isn't made, and a repository that a Backup has used isn't made again,
+since either may be on a disk that isn't mounted; name a directory on the disk,
+not its mount point. Snapshots leave out the repositories on the Node they're
+taken on.
 
 A Backup first runs as soon as it's declared, then whenever its schedule has
 come due since its last run, so a Node that was off catches up when it starts.
-A run that failed somewhere is tried again a minute later, then after twice as
-long each time, up to an hour. If the hook fails, no snapshot is taken. Each
-snapshot is tagged `heighliner-backup=<name>` and has the Node's ID as its
-host. The daemon logs each run.
+The destinations a run missed are tried again a minute later, then after twice
+as long each time, up to an hour. If the hook fails, or takes over an hour, no
+snapshot is taken. Each snapshot is tagged `heighliner-backup=<name>` and has
+the Node's ID as its host. The daemon logs each run.
+
+restic and the hook run as heighliner's user, in its service's sandbox, which
+can only reach the tailnet. Files that user can't read are left out of a
+snapshot, and the daemon logs them.
 
 Give every Node the same restic password, in
 `services.heighliner.backups.passwordFile`. It encrypts the repositories, and

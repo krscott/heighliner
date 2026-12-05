@@ -149,11 +149,11 @@ in
       example = "/home/alice/fleet/laptop.toml";
       description = ''
         This Node's config file: the TOML file declaring the replicas it
-        holds and its backups, which is the source of truth for them. If it doesn't exist
-        when the daemon starts, the daemon writes it after its first pull
-        of the other Nodes' records, from them and its saved state. The daemon
-        rereads it when it changes, and edits it when the web UI or CLI
-        changes them, keeping its comments.
+        holds and its backups, which is the source of truth for them. If
+        it doesn't exist when the daemon starts, the daemon writes it
+        after its first pull of the other Nodes' records, from them and
+        its saved state. The daemon rereads it when it changes, and edits
+        it when the web UI or CLI changes them, keeping its comments.
 
         It may be a symlink, for example into a checkout of your
         configuration; edits replace what it points to by writing a new

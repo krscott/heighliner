@@ -34,6 +34,8 @@ fn destinations_are_node_and_path() {
         ":/srv",
         "nas:srv",
         "nas:/a/../b",
+        "nas:/my backups",
+        "nas:/b#1",
         "n as:/srv",
         "a.b:/srv",
     ] {
@@ -95,7 +97,7 @@ fn a_node_receives_for_the_other_nodes_that_name_it() {
         node("n-beta"),
         BTreeMap::from([(name("docs"), backup(&["nas:/srv/b"]))]),
     );
-    // Its own Backups to itself are local paths, not served.
+    // Its own go through its receiver too, append-only.
     config.backups.insert(
         node("n-nas"),
         BTreeMap::from([(name("docs"), backup(&["nas:/srv/d"]))]),
@@ -115,6 +117,7 @@ fn a_node_receives_for_the_other_nodes_that_name_it() {
                 BTreeSet::from([node("n-alpha"), node("n-beta")])
             ),
             (path("/srv/c"), BTreeSet::from([node("n-alpha")])),
+            (path("/srv/d"), BTreeSet::from([node("n-nas")])),
         ])
     );
     assert_eq!(

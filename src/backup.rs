@@ -5,7 +5,7 @@
 //! named as a destination serves an append-only restic REST server for it
 //! ([`receiver`]), so a source can add snapshots but not delete them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use axum::Router;
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 
 use crate::config::ConfigDb;
 use crate::hlc::Timestamp;
@@ -63,48 +64,86 @@ impl Backups {
         receiver::router(self.receiver.clone())
     }
 
-    /// Takes this Node's Backups' snapshots as they come due, one at a
-    /// time, until dropped. A departed Node takes none.
-    pub async fn run<T: LocalApi>(&self, api: &T, db: &Mutex<ConfigDb>) {
+    /// Takes this Node's Backups' snapshots as they come due, until
+    /// dropped. Each Backup runs on its own, so a slow one holds up no
+    /// other, and only once at a time. A departed Node takes none.
+    pub async fn run<T: LocalApi>(self: Arc<Self>, api: &T, db: &Mutex<ConfigDb>) {
         let mut checks = tokio::time::interval(RUN_CHECK_EVERY);
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut runs = JoinSet::new();
+        let mut running: BTreeMap<tokio::task::Id, BackupName> = BTreeMap::new();
         // Each Backup's schedule's error, logged when it first appears.
         let mut invalid: BTreeMap<BackupName, String> = BTreeMap::new();
         loop {
-            checks.tick().await;
-            let (me, backups) = {
-                let db = db.lock().unwrap();
-                let mut config = db.config();
-                let me = db.node().clone();
-                if config.departed.contains(&me) {
+            tokio::select! {
+                _ = checks.tick() => {}
+                Some(done) = runs.join_next_with_id() => {
+                    let id = match done {
+                        Ok((id, ())) => id,
+                        Err(error) => error.id(),
+                    };
+                    running.remove(&id);
                     continue;
                 }
-                let backups = config.backups.remove(&me).unwrap_or_default();
-                (me, backups)
+            }
+            let (me, config) = {
+                let db = db.lock().unwrap();
+                (db.node().clone(), db.config())
             };
+            if config.departed.contains(&me) {
+                continue;
+            }
+            let backups = config.backups.get(&me).cloned().unwrap_or_default();
+            self.runner.forget_others(backups.keys());
             invalid.retain(|name, _| backups.contains_key(name));
-            for (name, backup) in &backups {
-                match self.runner.due(name, backup, Timestamp::now()).await {
-                    Ok(true) => {}
-                    Ok(false) => continue,
+            let mut tailnet = None;
+            for (name, backup) in backups {
+                if running.values().any(|running| *running == name) {
+                    continue;
+                }
+                let destinations = match self.runner.due(&name, &backup, Timestamp::now()).await {
+                    Ok(destinations) => destinations,
                     Err(error) => {
-                        if invalid.get(name) != Some(&error) {
+                        if invalid.get(&name) != Some(&error) {
                             tracing::warn!(backup = %name, %error, "can't tell when a backup is due");
                             invalid.insert(name.clone(), error);
                         }
                         continue;
                     }
+                };
+                invalid.remove(&name);
+                if destinations.is_empty() {
+                    continue;
                 }
-                invalid.remove(name);
-                match api.status().await {
-                    Ok(tailnet) => {
-                        self.runner.run(name, backup, &me, &tailnet).await;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "can't ask Tailscale where backups go; trying again later");
-                        break;
+                if tailnet.is_none() {
+                    match api.status().await {
+                        Ok(status) => tailnet = Some(Arc::new(status)),
+                        Err(error) => {
+                            tracing::warn!(%error, "can't ask Tailscale where backups go; trying again later");
+                            break;
+                        }
                     }
                 }
+                let tailnet = tailnet.clone().expect("asked above");
+                // A snapshot of this Node's paths leaves out the repositories
+                // it holds, its own and other Nodes'.
+                let excluded: Vec<AbsPath> = config
+                    .backups
+                    .values()
+                    .flat_map(BTreeMap::values)
+                    .flat_map(|backup| &backup.destinations)
+                    .filter(|destination| destination.node == tailnet.me().name)
+                    .map(|destination| destination.path.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let (this, me, run_name) = (self.clone(), me.clone(), name.clone());
+                let task = runs.spawn(async move {
+                    this.runner
+                        .run(&run_name, &backup, &destinations, &me, &tailnet, &excluded)
+                        .await;
+                });
+                running.insert(task.id(), name);
             }
         }
     }
@@ -225,6 +264,15 @@ impl FromStr for Destination {
         {
             return Err(format!(
                 "{destination:?}: {node:?} isn't a Node's machine name"
+            ));
+        }
+        // As they stand in a URL, so a receiver matches them as written.
+        if !path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/-_.~".contains(c))
+        {
+            return Err(format!(
+                "{destination:?}: a destination's path can only have letters, digits, /, -, _, . and ~"
             ));
         }
         let path =

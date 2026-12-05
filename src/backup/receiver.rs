@@ -31,8 +31,9 @@ use crate::tailscale::Identity;
 const NODE_HEADER: &str = "x-heighliner-node";
 
 /// The directories this Node, `me`, named `my_name` on the tailnet, serves
-/// repositories in, each with the Nodes whose Backups send snapshots there.
-/// A departed Node sends none, and a departed receiver serves none.
+/// repositories in, each with the Nodes whose Backups send snapshots there,
+/// itself included. A departed Node sends none, and a departed receiver
+/// serves none.
 pub fn served(config: &Config, me: &NodeId, my_name: &str) -> BTreeMap<AbsPath, BTreeSet<NodeId>> {
     let mut served: BTreeMap<AbsPath, BTreeSet<NodeId>> = BTreeMap::new();
     if config.departed.contains(me) {
@@ -41,7 +42,7 @@ pub fn served(config: &Config, me: &NodeId, my_name: &str) -> BTreeMap<AbsPath, 
     let sources = config
         .backups
         .iter()
-        .filter(|(node, _)| *node != me && !config.departed.contains(*node));
+        .filter(|(node, _)| !config.departed.contains(*node));
     for (node, backups) in sources {
         let destinations = backups.values().flat_map(|backup| &backup.destinations);
         for destination in destinations.filter(|destination| destination.node == my_name) {
@@ -87,7 +88,18 @@ impl Drop for Server {
 }
 
 impl Receiver {
+    /// A Receiver putting its REST servers' sockets in `socket_dir`, where
+    /// it removes those an earlier daemon left.
     pub fn new(socket_dir: PathBuf) -> Self {
+        if let Ok(entries) = fs::read_dir(&socket_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("receiver-") && name.ends_with(".sock") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
         Self {
             socket_dir,
             servers: Mutex::default(),
@@ -141,21 +153,9 @@ impl Receiver {
     }
 
     fn start(&self, dir: &AbsPath, number: usize) -> Result<Server, String> {
-        // Not made here: a missing directory may be a disk that isn't
-        // mounted, and repositories written in its place would fill the
-        // disk below it.
-        if !Path::new(dir.as_str()).is_dir() {
-            return Err(format!(
-                "{dir} isn't a directory on this Node; make it to receive backups there"
-            ));
-        }
+        check_dir(dir)?;
         // Short, since a socket's path can't be longer than 107 bytes.
         let socket = self.socket_dir.join(format!("receiver-{number}.sock"));
-        match fs::remove_file(&socket) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("can't remove {}: {error}", socket.display())),
-        }
         let process = Command::new("rest-server")
             .arg("--path")
             .arg(dir.as_str())
@@ -190,26 +190,23 @@ impl Receiver {
             .find_map(|(dir, served)| {
                 let repository = repository(dir, caller);
                 let rest = path.strip_prefix(&repository)?;
-                (rest.is_empty() || rest.starts_with('/')).then_some((served, rest))
+                (rest.is_empty() || rest.starts_with('/')).then_some((dir, served, rest))
             });
-        let Some((served, rest)) = found else {
+        let Some((dir, served, rest)) = found else {
             return Err((
-                StatusCode::NOT_FOUND,
+                StatusCode::FORBIDDEN,
                 "none of your Backups sends snapshots to this repository on this Node".into(),
             ));
         };
-        // restic's paths in a repository are made of letters, digits and
-        // slashes; anything else, such as `..`, could reach past it.
-        let parts = rest.strip_suffix('/').unwrap_or(rest).split('/').skip(1);
-        if !parts
-            .into_iter()
-            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric()))
-        {
+        if !in_repository(rest) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "that isn't a path in a restic repository".into(),
             ));
         }
+        // Checked on each request too: a disk unmounted under a running
+        // REST server would have it make the repository again below.
+        check_dir(dir).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
         match &served.server {
             Ok(server) => Ok((server.socket.clone(), format!("/{caller}{rest}"))),
             Err(error) => Err((
@@ -217,6 +214,41 @@ impl Receiver {
                 format!("can't receive backups: {error}"),
             )),
         }
+    }
+}
+
+/// Fails unless `dir` is a directory. One missing isn't made: it may be on
+/// a disk that isn't mounted, and repositories written in its place would
+/// fill the disk below it.
+fn check_dir(dir: &AbsPath) -> Result<(), String> {
+    match Path::new(dir.as_str()).is_dir() {
+        true => Ok(()),
+        false => Err(format!(
+            "{dir} isn't a directory on this Node; make it to receive backups there"
+        )),
+    }
+}
+
+/// The kinds of file a restic repository holds, each in its own directory.
+const FILE_KINDS: [&str; 5] = ["data", "index", "keys", "locks", "snapshots"];
+
+/// Whether `rest`, a path within a repository, is one that restic's REST
+/// protocol uses: the repository itself, its config, a kind of file, or
+/// one file by its ID. Nothing else, such as `..` or a repository nested
+/// in it, can reach past it.
+fn in_repository(rest: &str) -> bool {
+    let is_id = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let parts: Vec<&str> = rest.strip_prefix('/').unwrap_or(rest).split('/').collect();
+    match parts.as_slice() {
+        [""] | ["config"] => true,
+        [kind] | [kind, ""] => FILE_KINDS.contains(kind),
+        [kind, name] => FILE_KINDS.contains(kind) && is_id(name),
+        _ => false,
     }
 }
 

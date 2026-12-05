@@ -27,8 +27,9 @@ pub async fn next_after(schedule: &str, after: Timestamp) -> Result<Timestamp, S
         .ok_or_else(|| format!("schedule {schedule:?} never elapses again"))
 }
 
-/// The next elapse in `systemd-analyze calendar`'s output, which gives it
-/// in UTC on its own line when the local time zone isn't UTC.
+/// The next elapse in `systemd-analyze calendar`'s output. It gives it in
+/// UTC on its own line unless local time is UTC already, whatever the zone
+/// is called there, such as GMT.
 fn next_elapse(output: &str) -> Option<Timestamp> {
     let field = |name: &str| {
         output
@@ -39,10 +40,7 @@ fn next_elapse(output: &str) -> Option<Timestamp> {
     let utc = field("(in UTC):").or_else(|| field("Next elapse:"))?;
     // Such as "Wed 2023-11-15 06:00:00 UTC".
     let mut words = utc.split_whitespace();
-    let (_weekday, date, time, zone) = (words.next()?, words.next()?, words.next()?, words.next()?);
-    if zone != "UTC" {
-        return None;
-    }
+    let (_weekday, date, time) = (words.next()?, words.next()?, words.next()?);
     let numbers = |text: &str, separator| -> Option<Vec<u64>> {
         text.split(separator)
             .map(|part| part.parse().ok())
@@ -92,7 +90,23 @@ Normalized form: Mon *-*-* 03:00:00
             next_elapse(utc).unwrap().to_string(),
             "2023-11-20T03:00:00Z"
         );
+        let gmt = "    Next elapse: Mon 2023-11-20 03:00:00 GMT\n";
+        assert_eq!(
+            next_elapse(gmt).unwrap().to_string(),
+            "2023-11-20T03:00:00Z"
+        );
         assert_eq!(next_elapse("Next elapse: never"), None);
+    }
+
+    #[tokio::test]
+    async fn systemd_reads_the_schedule() {
+        // 2023-11-14T22:13:20Z.
+        let after = Timestamp::from_millis(1_700_000_000_000);
+        let next = next_after("*-*-* 00:00:00 UTC", after).await.unwrap();
+        assert_eq!(next.to_string(), "2023-11-15T00:00:00Z");
+        let next = next_after("*:0/15", after).await.unwrap();
+        assert_eq!(next.to_string(), "2023-11-14T22:15:00Z");
+        assert!(next_after("nightly", after).await.is_err());
     }
 
     #[test]

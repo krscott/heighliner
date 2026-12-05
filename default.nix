@@ -4,6 +4,7 @@
   restic,
   restic-rest-server,
   syncthing,
+  systemd,
 }:
 
 let
@@ -37,11 +38,12 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ./Cargo.lock;
 
   # The Syncthing driver's tests run real Syncthing instances, and the
-  # Backup tests real restic and REST servers.
+  # Backup tests real restic, REST servers and systemd-analyze.
   nativeCheckInputs = [
     restic
     restic-rest-server
     syncthing
+    systemd
   ];
 
   meta = {

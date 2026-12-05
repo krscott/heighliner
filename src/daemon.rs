@@ -312,12 +312,12 @@ impl StateFile {
 }
 
 /// This Node's config file and what it last declared, which the records
-/// of this Node's Replicas follow.
+/// of this Node's Replicas and Backups follow.
 ///
 /// A daemon that starts without the file writes it after its first pull
 /// round, from the records it saved and what the Nodes it reaches know of
-/// its Replicas, so that a Node whose state directory was lost gets them
-/// back; until then, edits of its Replicas are refused.
+/// its Replicas and Backups, so that a Node whose state directory was lost
+/// gets them back; until then, edits of its Replicas are refused.
 pub(crate) struct Declarations {
     file: ConfigFile,
     /// The text last applied, to notice changes, unless it couldn't be

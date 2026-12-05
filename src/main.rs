@@ -39,10 +39,11 @@ enum Command {
         /// Where the daemon keeps its state.
         #[arg(long, default_value = "/var/lib/heighliner")]
         state_dir: PathBuf,
-        /// The TOML file declaring this Node's Replicas and Backups, which the daemon
-        /// writes edits to and follows when it changes; config.toml in the
-        /// state directory if not given. Written from the Node's Replicas
-        /// after the first pull round if it doesn't exist.
+        /// The TOML file declaring this Node's Replicas and Backups, which
+        /// the daemon writes edits to and follows when it changes;
+        /// config.toml in the state directory if not given. Written from
+        /// the Node's records after the first pull round if it doesn't
+        /// exist.
         #[arg(long)]
         config_file: Option<PathBuf>,
         /// Seconds between pulls of the other Nodes' records.

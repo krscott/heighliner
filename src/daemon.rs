@@ -770,7 +770,10 @@ impl<T: LocalApi + Clone> Daemon<T> {
                     }
                 }
             }
-            if let ReplicaState::Behind { last_current: at } = state {
+            if let ReplicaState::Behind {
+                last_current: at, ..
+            } = state
+            {
                 *at = last_current
                     .get(item)
                     .filter(|confirmed| Some(&confirmed.path) == path)
@@ -927,6 +930,7 @@ fn load(
 fn same_kind(a: &ReplicaState, b: &ReplicaState) -> bool {
     match (a, b) {
         (ReplicaState::Error { message: a }, ReplicaState::Error { message: b }) => a == b,
+        (ReplicaState::Behind { cause: a, .. }, ReplicaState::Behind { cause: b, .. }) => a == b,
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
 }

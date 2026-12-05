@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{Client, Driver, Error, Outcome};
 use crate::config::{Config, LocalReplica};
-use crate::model::{ItemId, NodeId, ReplicaState, Role};
+use crate::model::{BehindCause, ItemId, NodeId, ReplicaState, Role};
 
 impl Client {
     /// Whether `device` is connected and shares `folder`, as far as
@@ -22,13 +22,14 @@ impl Client {
     }
 }
 
-/// Whether a Replica's senders can be reached.
+/// Whether a Replica is connected to its senders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Senders {
     /// It has none: it is a source, or the only Replica that sends. (A
     /// mirror with none is an error.)
     None,
-    Unreachable,
+    /// It is connected to none of them, for this cause.
+    Unconnected(BehindCause),
     Connected,
 }
 
@@ -119,7 +120,21 @@ impl Driver {
         }
         let senders = match (sending.is_empty(), connected.is_empty()) {
             (true, _) => Senders::None,
-            (false, true) => Senders::Unreachable,
+            (false, true) if config.departed.contains(me) => {
+                Senders::Unconnected(BehindCause::Left)
+            }
+            (false, true)
+                if sending.iter().all(|node| {
+                    local
+                        .entry
+                        .replicas
+                        .get(node)
+                        .is_some_and(|replica| replica.paused)
+                }) =>
+            {
+                Senders::Unconnected(BehindCause::SendersPaused)
+            }
+            (false, true) => Senders::Unconnected(BehindCause::Unreachable),
             (false, false) => Senders::Connected,
         };
         if senders == Senders::None && local.role == Role::Mirror {
@@ -169,7 +184,10 @@ fn state_of(status: &Value, senders: Senders) -> ReplicaState {
     }
     match senders {
         Senders::None => ReplicaState::Current,
-        Senders::Unreachable => ReplicaState::Behind { last_current: None },
+        Senders::Unconnected(cause) => ReplicaState::Behind {
+            last_current: None,
+            cause,
+        },
         Senders::Connected if status["state"] == "idle" && count("needTotalItems") == 0 => {
             ReplicaState::Current
         }
@@ -199,8 +217,11 @@ mod tests {
     #[test]
     fn a_folder_without_reachable_senders_is_behind() {
         assert_eq!(
-            state_of(&idle(), Senders::Unreachable),
-            ReplicaState::Behind { last_current: None }
+            state_of(&idle(), Senders::Unconnected(BehindCause::SendersPaused)),
+            ReplicaState::Behind {
+                last_current: None,
+                cause: BehindCause::SendersPaused
+            }
         );
     }
 

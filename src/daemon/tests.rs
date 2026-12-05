@@ -2,7 +2,7 @@ use axum::Router;
 use axum::routing::get;
 
 use super::*;
-use crate::model::{AbsPath, Direction, Item, ItemId, Replica, ReplicaState};
+use crate::model::{AbsPath, BehindCause, Direction, Item, ItemId, Replica, ReplicaState};
 use crate::tailscale::UserId;
 use crate::tailscale::fake::{Fake, device};
 
@@ -399,6 +399,7 @@ async fn the_daemon_remembers_when_replicas_were_current() {
     daemon.pull_round().await.unwrap();
     let ReplicaState::Behind {
         last_current: Some(at),
+        ..
     } = daemon.states()[&ITEM]
     else {
         panic!("{:?}", daemon.states()[&ITEM]);
@@ -425,6 +426,7 @@ async fn the_daemon_remembers_when_replicas_were_current() {
     daemon.pull_round().await.unwrap();
     let ReplicaState::Behind {
         last_current: Some(at),
+        ..
     } = daemon.states()[&ITEM]
     else {
         panic!("{:?}", daemon.states()[&ITEM]);
@@ -470,7 +472,10 @@ async fn the_daemon_remembers_when_replicas_were_current() {
     daemon.pull_round().await.unwrap();
     assert_eq!(
         daemon.states()[&ITEM],
-        ReplicaState::Behind { last_current: None }
+        ReplicaState::Behind {
+            last_current: None,
+            cause: BehindCause::Unreachable,
+        }
     );
 }
 

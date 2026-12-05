@@ -4,7 +4,7 @@ use super::test_instance::{Syncthing, free_port};
 use super::*;
 use crate::config::ConfigDb;
 use crate::hlc::Timestamp;
-use crate::model::{Direction, ExcludePattern, Item, Replica, ReplicaState};
+use crate::model::{BehindCause, Direction, ExcludePattern, Item, Replica, ReplicaState};
 use crate::record::Store;
 use crate::tailscale::UserId;
 use crate::tailscale::fake::device;
@@ -873,7 +873,10 @@ async fn replica_states_follow_syncthing() {
     )
     .unwrap();
     let report = b.reconcile(&config, &tailnet).await;
-    let behind = ReplicaState::Behind { last_current: None };
+    let behind = ReplicaState::Behind {
+        last_current: None,
+        cause: BehindCause::Unreachable,
+    };
     assert_eq!(
         state_of(&b, &config, "b", &report, |state| *state == behind).await,
         behind
@@ -973,7 +976,30 @@ async fn a_sender_syncthing_doesnt_know_is_unreachable() {
         .driver
         .states(&db.config(), &node("a"), &report.replicas)
         .await;
-    assert_eq!(states[&ITEM], ReplicaState::Behind { last_current: None });
+    assert_eq!(
+        states[&ITEM],
+        ReplicaState::Behind {
+            last_current: None,
+            cause: BehindCause::Unreachable,
+        }
+    );
+
+    // With its only sender paused, it says so.
+    db.update_replica(Timestamp::now(), ITEM, &node("x"), |sender| {
+        sender.paused = true;
+    })
+    .unwrap();
+    let states = syncthing
+        .driver
+        .states(&db.config(), &node("a"), &report.replicas)
+        .await;
+    assert_eq!(
+        states[&ITEM],
+        ReplicaState::Behind {
+            last_current: None,
+            cause: BehindCause::SendersPaused,
+        }
+    );
 }
 
 #[tokio::test]
@@ -1188,7 +1214,7 @@ async fn a_departed_node_is_left_out() {
     let mut b = ConfigDb::new(node("b"), pair.db.store().clone());
     b.leave(Timestamp::now()).unwrap();
     pair.db.merge(b.store(), Timestamp::now());
-    let (a_report, _) = pair.reconcile().await;
+    let (a_report, b_report) = pair.reconcile().await;
     // Neither syncs with the other.
     assert_eq!(devices(pair.a.config().await), 1);
     assert_eq!(devices(pair.b.config().await), 1);
@@ -1200,4 +1226,17 @@ async fn a_departed_node_is_left_out() {
         .states(&config, &node("a"), &a_report.replicas)
         .await;
     assert_eq!(states[&ITEM], ReplicaState::Current);
+    // B is behind, having left.
+    let states = pair
+        .b
+        .driver
+        .states(&config, &node("b"), &b_report.replicas)
+        .await;
+    assert_eq!(
+        states[&ITEM],
+        ReplicaState::Behind {
+            last_current: None,
+            cause: BehindCause::Left,
+        }
+    );
 }

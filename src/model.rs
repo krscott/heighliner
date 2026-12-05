@@ -547,15 +547,43 @@ pub enum ReplicaState {
         files_left: u64,
         bytes_left: u64,
     },
-    /// Its senders are unreachable. `last_current` is when it was last
-    /// confirmed current, if ever.
+    /// It is connected to none of its senders, for `cause`.
+    /// `last_current` is when it was last confirmed current, if ever.
     Behind {
         last_current: Option<Timestamp>,
+        #[serde(default)]
+        cause: BehindCause,
     },
     Error {
         message: String,
     },
     Paused,
+}
+
+/// Why a Replica is connected to none of its senders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BehindCause {
+    /// Every one of its senders is paused.
+    SendersPaused,
+    /// Its Node has left the Fleet, so syncs with no other.
+    Left,
+    /// Some of its senders can't be reached; any others are paused. Also
+    /// a cause a newer version reports that this one doesn't know.
+    #[default]
+    #[serde(other)]
+    Unreachable,
+}
+
+/// As a clause about the Replica, such as "its senders are paused".
+impl fmt::Display for BehindCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SendersPaused => "its senders are paused",
+            Self::Left => "its Node has left the Fleet",
+            Self::Unreachable => "none of its senders can be reached",
+        })
+    }
 }
 
 /// As a predicate of the Replica, such as "is current".
@@ -566,15 +594,20 @@ impl fmt::Display for ReplicaState {
             Self::Syncing {
                 files_left,
                 bytes_left,
-            } => write!(f, "is syncing: {files_left} items ({bytes_left} bytes) left"),
-            Self::Behind {
-                last_current: Some(at),
             } => write!(
                 f,
-                "is behind: none of its senders can be reached; last confirmed current at {at}"
+                "is syncing: {files_left} items ({bytes_left} bytes) left"
             ),
-            Self::Behind { last_current: None } => f.write_str(
-                "is behind: none of its senders can be reached, and it hasn't been confirmed current",
+            Self::Behind {
+                last_current: Some(at),
+                cause,
+            } => write!(f, "is behind: {cause}; last confirmed current at {at}"),
+            Self::Behind {
+                last_current: None,
+                cause,
+            } => write!(
+                f,
+                "is behind: {cause}, and it hasn't been confirmed current"
             ),
             Self::Error { message } => f.write_str(message),
             Self::Paused => f.write_str("is paused"),
@@ -709,5 +742,26 @@ mod tests {
         let replica: Replica = serde_json::from_value(stored.clone()).unwrap();
         assert!(replica.mirror);
         assert_eq!(serde_json::to_value(&replica).unwrap(), stored);
+    }
+
+    #[test]
+    fn a_behind_state_from_another_version_reads() {
+        let read = |value| serde_json::from_value::<ReplicaState>(value).unwrap();
+        let behind = |cause| ReplicaState::Behind {
+            last_current: None,
+            cause,
+        };
+        // Without a cause, from an older version.
+        assert_eq!(
+            read(json!({ "state": "behind", "last_current": null })),
+            behind(BehindCause::Unreachable)
+        );
+        // With one this version doesn't know, from a newer one.
+        assert_eq!(
+            read(json!({ "state": "behind", "last_current": null, "cause": "eclipsed" })),
+            behind(BehindCause::Unreachable)
+        );
+        let paused = behind(BehindCause::SendersPaused);
+        assert_eq!(read(serde_json::to_value(&paused).unwrap()), paused);
     }
 }

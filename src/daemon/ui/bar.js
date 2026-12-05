@@ -29,8 +29,8 @@
   }
 
   // The Apps sidebar, which shows its apps without their alerts until the
-  // fetch fills it, keeping which app is this page's and which link has
-  // focus.
+  // fetch counts them. Each link takes its count in place, so one being
+  // tapped or focused stays as it is.
   const apps = document.querySelector("#apps");
   let appFetches = 0;
   apps?.addEventListener("beforetoggle", async (event) => {
@@ -42,17 +42,19 @@
       const response = await fetch(apps.dataset.src);
       const text = await response.text();
       if (response.ok && fetched === appFetches) {
-        const here = apps.querySelector("[aria-current]")?.getAttribute("href");
-        const focused = apps.contains(document.activeElement)
-          ? document.activeElement.getAttribute("href")
-          : null;
-        apps.innerHTML = text;
-        const link = (href) => apps.querySelector(`a[href="${CSS.escape(href)}"]`);
-        if (here) {
-          link(here)?.setAttribute("aria-current", "page");
-        }
-        if (focused) {
-          link(focused)?.focus();
+        const counted = new DOMParser().parseFromString(text, "text/html");
+        for (const next of counted.querySelectorAll("a[href]")) {
+          const href = CSS.escape(next.getAttribute("href"));
+          const link = apps.querySelector(`a[href="${href}"]`);
+          if (link) {
+            link.innerHTML = next.innerHTML;
+            const label = next.getAttribute("aria-label");
+            if (label) {
+              link.setAttribute("aria-label", label);
+            } else {
+              link.removeAttribute("aria-label");
+            }
+          }
         }
       }
     } catch {

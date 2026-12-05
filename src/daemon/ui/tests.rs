@@ -237,13 +237,13 @@ async fn alerts_say_when_conflicts_cant_be_read() {
             "{body}"
         );
         // The sidebar counts them only when it is fetched.
-        assert!(!body.contains("title=\"1 alert\""), "{body}");
+        assert!(!body.contains("Data, 1 alert"), "{body}");
     }
     let (code, _, menu) = get_page(&daemon, bar::APP_MENU).await;
     assert_eq!(code, StatusCode::OK);
     assert!(
         menu.contains(
-            "<a href=\"/items\">Data <span class=\"badge warn\" title=\"1 alert\">1</span></a>"
+            "<a href=\"/items\" aria-label=\"Data, 1 alert\">Data <span class=\"badge warn\">1</span></a>"
         ),
         "{menu}"
     );

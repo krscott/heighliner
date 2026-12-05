@@ -252,13 +252,16 @@ fn app_menu(here: Option<App>, alerts: &[Alert]) -> Markup {
         ul {
             @for app in App::ALL {
                 @let count = alerts.iter().filter(|alert| alert.app == Some(app)).count();
+                @let alerts = match count {
+                    0 => None,
+                    1 => Some(format!("{}, 1 alert", app.name())),
+                    count => Some(format!("{}, {count} alerts", app.name())),
+                };
                 li {
-                    a href=(app.href()) aria-current=[(Some(app) == here).then_some("page")] {
+                    a href=(app.href()) aria-current=[(Some(app) == here).then_some("page")]
+                        aria-label=[alerts] {
                         (app.name())
-                        @if count > 0 {
-                            @let alerts = if count == 1 { "alert" } else { "alerts" };
-                            " " span.badge.warn title={ (count) " " (alerts) } { (count) }
-                        }
+                        @if count > 0 { " " span.badge.warn { (count) } }
                     }
                 }
             }
@@ -266,8 +269,8 @@ fn app_menu(here: Option<App>, alerts: &[Alert]) -> Markup {
     }
 }
 
-/// The sidebar's apps with their alerts counted, marking none: bar.js keeps
-/// the page's own marked.
+/// The sidebar's apps with their alerts counted, marking none: bar.js
+/// takes only the counts.
 async fn app_menu_contents<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let alerts = data_alerts(&api.list_conflicts().await);
     respond(StatusCode::OK, app_menu(None, &alerts))

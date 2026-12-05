@@ -63,7 +63,6 @@
     let connected = false;
     opened.addEventListener("open", () => {
       connected = true;
-      pageChecked = false;
       // What was typed while disconnected never arrived, and the daemon
       // released what the last connection held.
       forget();
@@ -96,16 +95,13 @@
     });
   }
 
-  // Whether the page was found to be the same kind since the last
-  // connection, and whether it is being checked.
-  let pageChecked = false;
+  // Whether the page is being checked, one check at a time.
   let checking = false;
 
   // Loads the page afresh if it is now another kind, such as one saying
-  // why this Node takes no Remote Input. It is checked once per run of
-  // refusals the daemon answers.
+  // why this Node takes no Remote Input.
   async function reloadIfChanged() {
-    if (pageChecked || checking) {
+    if (checking) {
       return;
     }
     checking = true;
@@ -114,8 +110,6 @@
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       if (response.ok && page.body.dataset.kind !== document.body.dataset.kind) {
         location.reload();
-      } else {
-        pageChecked = true;
       }
     } catch {
       // The daemon can't be reached; it is checked at the next refusal.

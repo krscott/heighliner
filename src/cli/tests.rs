@@ -331,7 +331,7 @@ fn status_names_flags_replication_and_nodes() {
             excludes: Vec::new(),
             paused: false,
             retention_days: None,
-            resurrected: true,
+            inconsistent: true,
             duplicate_name: true,
             replication: Replication::Unconfirmed { oldest: Some(at) },
             replicas: vec![ReplicaStatus {
@@ -351,7 +351,7 @@ fn status_names_flags_replication_and_nodes() {
     };
     let text = format_status(&status);
     let expected = format!(
-        "docs ({}, two-way, resurrected, name shared)
+        "docs ({}, two-way, replicas disagree, name shared)
   not confirmed fully replicated; the oldest confirmation is from 1970-01-01T00:00:00Z
   nas:/srv/docs peer, is current with only the senders it reaches (as of 1970-01-01T00:00:00Z)
 Nodes:

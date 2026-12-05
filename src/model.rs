@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::hlc::{Hlc, Timestamp};
+use crate::hlc::Timestamp;
 
 /// Fields of a record that this version of heighliner does not know. They are
 /// kept and written back unchanged.
@@ -236,27 +236,16 @@ impl fmt::Display for Role {
     }
 }
 
-/// Whether an Item is one-way, from the Replica on `source`, or two-way.
+/// Whether an Item is one-way, from the Replica on `source`, or two-way. It
+/// follows from its Replicas' Roles.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Direction {
     OneWay { source: NodeId },
     TwoWay,
 }
 
-impl Direction {
-    /// The Role of an Item's Replica on `node`.
-    pub fn role(&self, node: &NodeId, mirror: bool) -> Role {
-        match self {
-            Self::OneWay { source } if source == node => Role::Source,
-            Self::OneWay { .. } => Role::Mirror,
-            Self::TwoWay if mirror => Role::Mirror,
-            Self::TwoWay => Role::Peer,
-        }
-    }
-}
-
 /// How a Replica takes part in its Item.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Role {
     Source,
@@ -264,134 +253,24 @@ pub enum Role {
     Peer,
 }
 
-/// A tracked directory tree.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "ItemRecord", into = "ItemRecord")]
-pub struct Item {
-    pub name: String,
-    pub excludes: Vec<ExcludePattern>,
-    pub direction: Direction,
-    pub paused: bool,
-    /// How many days its Displaced Versions, including Data Conflicts, are
-    /// kept, instead of the Retention Window.
-    pub retention_days: Option<NonZeroU32>,
-    /// The latest untrack of this Item that the Node writing these settings
-    /// had seen. A newer untrack means the settings were edited without
-    /// seeing it.
-    seen_untrack: Option<Hlc>,
-    unknown_fields: UnknownFields,
-}
-
-impl Item {
-    /// How long its Displaced Versions are kept: its own Retention Window,
-    /// or `default`.
-    pub fn retention(&self, default: std::time::Duration) -> std::time::Duration {
-        self.retention_days.map_or(default, |days| {
-            std::time::Duration::from_secs(u64::from(days.get()) * 24 * 60 * 60)
-        })
-    }
-
-    pub fn new(name: impl Into<String>, direction: Direction) -> Self {
-        Self {
-            name: name.into(),
-            excludes: Vec::new(),
-            direction,
-            paused: false,
-            retention_days: None,
-            seen_untrack: None,
-            unknown_fields: UnknownFields::new(),
-        }
-    }
-
-    pub(crate) fn seen_untrack(&self) -> Option<&Hlc> {
-        self.seen_untrack.as_ref()
-    }
-
-    /// Carries over the fields of `original` that only heighliner sets, and
-    /// records `seen_untrack` as the latest untrack seen.
-    pub(crate) fn keep_hidden_fields(&mut self, original: Self, seen_untrack: Option<Hlc>) {
-        self.seen_untrack = seen_untrack;
-        self.unknown_fields = original.unknown_fields;
-    }
-}
-
-/// How an Item is stored: flat, so every unknown field is at the top level.
-#[derive(Serialize, Deserialize)]
-struct ItemRecord {
-    name: String,
-    #[serde(default)]
-    excludes: Vec<ExcludePattern>,
-    direction: DirectionKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    source: Option<NodeId>,
-    #[serde(default)]
-    paused: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    retention_days: Option<NonZeroU32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    seen_untrack: Option<Hlc>,
-    #[serde(flatten)]
-    unknown_fields: UnknownFields,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum DirectionKind {
-    OneWay,
-    TwoWay,
-}
-
-impl TryFrom<ItemRecord> for Item {
-    type Error = &'static str;
-
-    fn try_from(record: ItemRecord) -> Result<Self, Self::Error> {
-        let direction = match (record.direction, record.source) {
-            (DirectionKind::OneWay, Some(source)) => Direction::OneWay { source },
-            (DirectionKind::TwoWay, None) => Direction::TwoWay,
-            (DirectionKind::OneWay, None) => return Err("one-way item without a source"),
-            (DirectionKind::TwoWay, Some(_)) => return Err("two-way item with a source"),
-        };
-        Ok(Self {
-            name: record.name,
-            excludes: record.excludes,
-            direction,
-            paused: record.paused,
-            retention_days: record.retention_days,
-            seen_untrack: record.seen_untrack,
-            unknown_fields: record.unknown_fields,
-        })
-    }
-}
-
-impl From<Item> for ItemRecord {
-    fn from(item: Item) -> Self {
-        let (direction, source) = match item.direction {
-            Direction::OneWay { source } => (DirectionKind::OneWay, Some(source)),
-            Direction::TwoWay => (DirectionKind::TwoWay, None),
-        };
-        Self {
-            name: item.name,
-            excludes: item.excludes,
-            direction,
-            source,
-            paused: item.paused,
-            retention_days: item.retention_days,
-            seen_untrack: item.seen_untrack,
-            unknown_fields: item.unknown_fields,
-        }
-    }
-}
-
-/// One copy of an Item on one Node. An Item has at most one Replica per Node,
-/// so the Replica is identified by its Item and Node. Its path is fixed.
+/// One copy of an Item on one Node, with the settings that Node gives the
+/// Item. Every Replica of an Item should give it the same name, excludes and
+/// retention; where they differ, each Node uses its own. An Item has at most
+/// one Replica per Node, so the Replica is identified by its Item and Node.
+/// Its path is fixed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Replica {
     path: AbsPath,
-    /// Whether this Replica only receives changes in a two-way Item.
+    pub name: String,
+    pub role: Role,
     #[serde(default)]
-    pub mirror: bool,
+    pub excludes: Vec<ExcludePattern>,
     #[serde(default)]
     pub paused: bool,
+    /// How many days its Displaced Versions, including Data Conflicts, are
+    /// kept, instead of the Retention Window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_days: Option<NonZeroU32>,
     /// Whether the Replica may start at a path that already holds files,
     /// merging them with the Item's. Otherwise a non-empty path is refused.
     #[serde(default)]
@@ -401,11 +280,14 @@ pub struct Replica {
 }
 
 impl Replica {
-    pub fn new(path: AbsPath) -> Self {
+    pub fn new(path: AbsPath, name: impl Into<String>, role: Role) -> Self {
         Self {
             path,
-            mirror: false,
+            name: name.into(),
+            role,
+            excludes: Vec::new(),
             paused: false,
+            retention_days: None,
             adopt: false,
             unknown_fields: UnknownFields::new(),
         }
@@ -415,11 +297,12 @@ impl Replica {
         &self.path
     }
 
-    /// Carries over the path of `original` and the fields this version
-    /// doesn't know.
-    pub(crate) fn keep_fixed_fields(&mut self, original: Self) {
-        self.path = original.path;
-        self.unknown_fields = original.unknown_fields;
+    /// How long its Displaced Versions are kept: its own retention, or
+    /// `default`.
+    pub fn retention(&self, default: std::time::Duration) -> std::time::Duration {
+        self.retention_days.map_or(default, |days| {
+            std::time::Duration::from_secs(u64::from(days.get()) * 24 * 60 * 60)
+        })
     }
 }
 
@@ -661,53 +544,18 @@ mod tests {
     }
 
     #[test]
-    fn roles() {
-        let a = NodeId::new("a").unwrap();
-        let b = NodeId::new("b").unwrap();
-        let one_way = Direction::OneWay { source: a.clone() };
-        assert_eq!(one_way.role(&a, true), Role::Source);
-        assert_eq!(one_way.role(&b, false), Role::Mirror);
-        assert_eq!(Direction::TwoWay.role(&a, false), Role::Peer);
-        assert_eq!(Direction::TwoWay.role(&a, true), Role::Mirror);
-    }
-
-    #[test]
-    fn item_round_trip_keeps_unknown_fields() {
+    fn replica_round_trip_keeps_unknown_fields() {
         let stored = json!({
+            "path": "/srv/a",
             "name": "docs",
+            "role": "mirror",
             "excludes": ["*.tmp"],
-            "direction": "one-way",
-            "source": "n1",
             "paused": false,
+            "adopt": false,
             "future": {"nested": [1, 2]},
         });
-        let item: Item = serde_json::from_value(stored.clone()).unwrap();
-        assert_eq!(
-            item.direction,
-            Direction::OneWay {
-                source: NodeId::new("n1").unwrap()
-            }
-        );
-        assert_eq!(serde_json::to_value(&item).unwrap(), stored);
-    }
-
-    #[test]
-    fn item_rejects_inconsistent_direction() {
-        for stored in [
-            json!({"name": "x", "direction": "one-way"}),
-            json!({"name": "x", "direction": "two-way", "source": "n1"}),
-            json!({"name": "x", "direction": "n-way"}),
-        ] {
-            assert!(serde_json::from_value::<Item>(stored).is_err());
-        }
-    }
-
-    #[test]
-    fn replica_round_trip_keeps_unknown_fields() {
-        let stored =
-            json!({"path": "/srv/a", "mirror": true, "paused": false, "adopt": false, "future": 1});
         let replica: Replica = serde_json::from_value(stored.clone()).unwrap();
-        assert!(replica.mirror);
+        assert_eq!(replica.role, Role::Mirror);
         assert_eq!(serde_json::to_value(&replica).unwrap(), stored);
     }
 }

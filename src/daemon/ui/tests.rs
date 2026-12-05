@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::*;
 use crate::daemon::Daemon;
 use crate::input::{RemoteInput, VirtualInput};
-use crate::model::{AbsPath, Direction, Item, Replica};
+use crate::model::{AbsPath, Direction, Replica, Role};
 use crate::tailscale::UserId;
 use crate::tailscale::fake::{Fake, device};
 
@@ -25,9 +25,8 @@ fn track(daemon: &Daemon<Fake>, name: &str) {
     db.track(
         Timestamp::now(),
         ITEM,
-        Item::new(name, Direction::TwoWay),
         &node,
-        Replica::new(AbsPath::new("/srv/docs").unwrap()),
+        Replica::new(AbsPath::new("/srv/docs").unwrap(), name, Role::Peer),
     )
     .unwrap();
 }
@@ -204,20 +203,12 @@ async fn only_the_daemons_own_pages_can_post() {
         let (code, _, _) = post_form(&daemon, &path, "paused=true", origin).await;
         assert_eq!(code, StatusCode::FORBIDDEN, "{origin:?}");
     }
-    assert!(
-        !daemon.db().lock().unwrap().config().items[&ITEM]
-            .item
-            .paused
-    );
+    assert!(!daemon.db().lock().unwrap().config().items[&ITEM].paused());
 
     let (code, location, _) = post_form(&daemon, &path, "paused=true", OURS).await;
     assert_eq!(code, StatusCode::SEE_OTHER);
     assert_eq!(location.as_deref(), Some(format!("/items/{ITEM}").as_str()));
-    assert!(
-        daemon.db().lock().unwrap().config().items[&ITEM]
-            .item
-            .paused
-    );
+    assert!(daemon.db().lock().unwrap().config().items[&ITEM].paused());
 }
 
 #[tokio::test]
@@ -230,12 +221,15 @@ async fn a_directory_is_tracked_and_edited_through_forms() {
     let config = daemon.db().lock().unwrap().config();
     let (id, entry) = config.items.iter().next().unwrap();
     assert_eq!(location, Some(item_href(*id)));
-    assert_eq!(entry.item.name, "photos");
-    assert!(matches!(entry.item.direction, Direction::OneWay { .. }));
-    let excludes: Vec<&str> = entry.item.excludes.iter().map(|p| p.as_str()).collect();
+    assert_eq!(entry.name(), "photos");
+    assert!(matches!(entry.direction(), Some(Direction::OneWay { .. })));
+    let excludes: Vec<&str> = entry.excludes().iter().map(|p| p.as_str()).collect();
     assert_eq!(excludes, ["*.tmp", "cache"]);
-    assert_eq!(entry.item.retention_days.map(|days| days.get()), Some(7));
+    assert_eq!(entry.retention_days().map(|days| days.get()), Some(7));
     let id = *id;
+    let nas = config
+        .new_replica(id, AbsPath::new("/srv/nas").unwrap(), false)
+        .unwrap();
 
     // A replica elsewhere, paused, then removed, coming back to the page
     // the button was on.
@@ -247,7 +241,7 @@ async fn a_directory_is_tracked_and_edited_through_forms() {
             Timestamp::now(),
             id,
             &crate::model::NodeId::new("n-nas").unwrap(),
-            Replica::new(AbsPath::new("/srv/nas").unwrap()),
+            nas,
         )
         .unwrap();
     let back = format!("/items/{id}/replicas/n-nas");

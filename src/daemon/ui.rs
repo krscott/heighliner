@@ -341,7 +341,7 @@ fn replication(now: Timestamp, replication: &Replication) -> Markup {
 fn flags(item: &ItemStatus) -> Markup {
     html! {
         @if item.paused { " " span.badge.idle { "paused" } }
-        @if item.resurrected { " " span.badge.warn { "resurrected" } }
+        @if item.inconsistent { " " span.badge.warn { "replicas disagree" } }
         @if item.duplicate_name { " " span.badge.warn { "name shared" } }
     }
 }
@@ -579,10 +579,10 @@ async fn item<T: LocalApi + Clone>(State(api): State<Api<T>>, Path(id): Path<Str
     let now = Timestamp::now();
     let main = html! {
         h1 { (item.name) (flags(item)) }
-        @if item.resurrected {
+        @if item.inconsistent {
             p.callout {
-                "This item was untracked, but an edit made without seeing the untrack brought it back. "
-                "Untrack it again, or edit its settings to keep it."
+                "Its replicas give it different settings, or roles that don't fit together; "
+                a href="/" { "the Fleet page" } " lists how. Each Node uses its own settings."
             }
         }
         @if item.duplicate_name {

@@ -359,7 +359,7 @@ pub fn format_status(status: &Status) -> String {
         let mut flags = String::new();
         for (set, flag) in [
             (item.paused, ", paused"),
-            (item.resurrected, ", resurrected"),
+            (item.inconsistent, ", replicas disagree"),
             (item.duplicate_name, ", name shared"),
         ] {
             if set {

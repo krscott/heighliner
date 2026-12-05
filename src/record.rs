@@ -93,11 +93,10 @@ impl Record {
     /// supersedes at once. A winning tombstone expires on its own, taking the
     /// record with it. The latest live version and the latest tombstone are
     /// kept as long as the record, so a deleted record's last content, and
-    /// the last deletion of a record that came back, stay known. With
-    /// `keep`, the record stays even if its winning tombstone has expired.
-    fn prune(&mut self, expired: impl Fn(&Hlc) -> bool, keep: bool) -> bool {
+    /// the last deletion of a record that came back, stay known.
+    fn prune(&mut self, expired: impl Fn(&Hlc) -> bool) -> bool {
         let (latest_hlc, latest) = self.latest();
-        if !keep && matches!(latest, Content::Deleted) && expired(latest_hlc) {
+        if matches!(latest, Content::Deleted) && expired(latest_hlc) {
             return false;
         }
         let kept: Vec<Hlc> = self.latest_of_each_state().into_iter().cloned().collect();
@@ -174,12 +173,9 @@ impl Store {
     }
 
     /// Drops versions and tombstones that expired more than `window` ago.
-    /// Records for which `keep` returns true stay, with their latest version
-    /// and latest live version, even if their winning tombstone expired.
-    pub fn prune(&mut self, now: Timestamp, window: Duration, keep: impl Fn(&RecordKey) -> bool) {
+    pub fn prune(&mut self, now: Timestamp, window: Duration) {
         let expired = |hlc: &Hlc| hlc.wall.saturating_add(window) < now;
-        self.records
-            .retain(|key, record| record.prune(expired, keep(key)));
+        self.records.retain(|_, record| record.prune(expired));
     }
 }
 
@@ -314,7 +310,7 @@ mod tests {
     }
 
     fn prune(store: &mut Store, now: u64) {
-        store.prune(Timestamp::from_millis(now), DAY * 30, |_| false);
+        store.prune(Timestamp::from_millis(now), DAY * 30);
     }
 
     #[test]
@@ -367,21 +363,6 @@ mod tests {
         assert_eq!(versions.len(), 3);
         prune(&mut store, days(81) + 1);
         assert!(store.get(&key("k", "1")).is_none());
-    }
-
-    #[test]
-    fn prune_keeps_kept_records_but_prunes_their_history() {
-        let mut store = Store::default();
-        for id in ["1", "2"] {
-            store.insert(key("k", id), hlc(0, 0, "a"), live(0));
-            store.insert(key("k", id), hlc(1, 0, "a"), live(1));
-            store.insert(key("k", id), hlc(2, 0, "a"), Content::Deleted);
-        }
-        store.prune(Timestamp::from_millis(days(100)), DAY * 30, |k| k.id == "1");
-        let kept: Vec<_> = store.get(&key("k", "1")).unwrap().versions().collect();
-        assert_eq!(kept.len(), 2);
-        assert_eq!(kept[0].1, &live(1));
-        assert!(store.get(&key("k", "2")).is_none());
     }
 
     #[test]

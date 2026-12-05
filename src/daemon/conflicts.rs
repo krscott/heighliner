@@ -65,9 +65,9 @@ fn roots(replicas: &Mutex<Replicas>, me: &NodeId, retention: Duration) -> Vec<Ro
         })
         .map(|local| Root {
             item: local.item_id,
-            name: local.entry.item.name.clone(),
+            name: local.replica.name.clone(),
             path: PathBuf::from(local.replica.path().as_str()),
-            retention: local.entry.item.retention(retention),
+            retention: local.replica.retention(retention),
         })
         .collect()
 }

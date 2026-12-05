@@ -314,8 +314,8 @@ impl Runner {
                         let output = tail(&init);
                         let hint = match output.contains("already contains keys") {
                             true => format!(
-                                "; {path} on {} has keys but no config, as when making it stopped partway. If its snapshots directory is empty, delete it there and it will be made afresh; if not, its config was lost, so keep it and restore that from a copy",
-                                destination.node
+                                "; {path} on {node} has keys but no config, as when making it stopped partway or its config was lost. Restore {path}/config from a copy if there is one; else move {path} aside on {node}, and a new repository will be made",
+                                node = destination.node
                             ),
                             false => String::new(),
                         };

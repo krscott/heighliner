@@ -926,7 +926,8 @@ fn load(
     Ok((db, saved.last_current))
 }
 
-/// Whether two states are the same kind, and for errors the same error.
+/// Whether two states are the same kind, for errors the same error, and
+/// for being behind the same cause.
 fn same_kind(a: &ReplicaState, b: &ReplicaState) -> bool {
     match (a, b) {
         (ReplicaState::Error { message: a }, ReplicaState::Error { message: b }) => a == b,

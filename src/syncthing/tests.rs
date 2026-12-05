@@ -962,7 +962,7 @@ async fn syncthing_takes_the_event_filter() {
 }
 
 #[tokio::test]
-async fn a_sender_syncthing_doesnt_know_is_unreachable() {
+async fn a_replica_behind_says_whether_its_senders_are_unreachable_or_paused() {
     let syncthing = Syncthing::start("127.0.0.1", free_port()).await;
     // Its device ID is known, but it isn't on the tailnet, so it isn't
     // configured.
@@ -1236,7 +1236,7 @@ async fn a_departed_node_is_left_out() {
         states[&ITEM],
         ReplicaState::Behind {
             last_current: None,
-            cause: BehindCause::Left,
+            cause: BehindCause::Departed,
         }
     );
 }

@@ -47,7 +47,7 @@ _Avoid_: Sync mode, sync type
 **Replica State**:
 What a Replica knows about its own freshness: **current** (has everything its
 reachable senders have), **syncing**, **behind** (connected to none of its
-senders, because they are unreachable or paused or its Node has left the Fleet;
+senders, because they are unreachable or paused or its Node is a Departed Node;
 last confirmed current at a known time), **error**, or **paused**.
 _Avoid_: Sync status, health
 

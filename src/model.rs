@@ -566,13 +566,16 @@ pub enum ReplicaState {
 pub enum BehindCause {
     /// Every one of its senders is paused.
     SendersPaused,
-    /// Its Node has left the Fleet, so syncs with no other.
-    Left,
-    /// Some of its senders can't be reached; any others are paused. Also
-    /// a cause a newer version reports that this one doesn't know.
+    /// Its Node has departed, so it syncs with no other Node.
+    Departed,
+    /// Its senders that aren't paused can't be reached.
+    Unreachable,
+    /// Not given: from a version that doesn't give one, or one that this
+    /// version doesn't know. So that older versions can read newer
+    /// causes, a cause carries no data.
     #[default]
     #[serde(other)]
-    Unreachable,
+    Unknown,
 }
 
 /// As a clause about the Replica, such as "its senders are paused".
@@ -580,8 +583,9 @@ impl fmt::Display for BehindCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::SendersPaused => "its senders are paused",
-            Self::Left => "its Node has left the Fleet",
-            Self::Unreachable => "none of its senders can be reached",
+            Self::Departed => "its Node has left the Fleet",
+            Self::Unreachable => "none of its unpaused senders can be reached",
+            Self::Unknown => "it is connected to none of its senders",
         })
     }
 }
@@ -754,14 +758,33 @@ mod tests {
         // Without a cause, from an older version.
         assert_eq!(
             read(json!({ "state": "behind", "last_current": null })),
-            behind(BehindCause::Unreachable)
+            behind(BehindCause::Unknown)
         );
         // With one this version doesn't know, from a newer one.
         assert_eq!(
             read(json!({ "state": "behind", "last_current": null, "cause": "eclipsed" })),
-            behind(BehindCause::Unreachable)
+            behind(BehindCause::Unknown)
         );
         let paused = behind(BehindCause::SendersPaused);
         assert_eq!(read(serde_json::to_value(&paused).unwrap()), paused);
+
+        // And an older version, which knows no cause, reads one.
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "state", rename_all = "kebab-case")]
+        enum Older {
+            Behind { last_current: Option<Timestamp> },
+        }
+        let at = Timestamp::from_millis(1);
+        let state = ReplicaState::Behind {
+            last_current: Some(at),
+            cause: BehindCause::Departed,
+        };
+        let older: Older = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        assert_eq!(
+            older,
+            Older::Behind {
+                last_current: Some(at)
+            }
+        );
     }
 }

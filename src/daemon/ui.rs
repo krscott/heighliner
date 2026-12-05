@@ -293,9 +293,9 @@ fn state(now: Timestamp, status: &Status, replica: &ReplicaStatus) -> Markup {
                     span.badge.busy { "syncing" }
                     " " (files_left) " items, " (size(*bytes_left)) " left"
                 }
-                Some(ReplicaState::Behind { last_current }) => {
+                Some(ReplicaState::Behind { last_current, cause }) => {
                     span.badge.warn { "behind" }
-                    " its senders are unreachable; "
+                    " " (cause) "; "
                     @match last_current {
                         Some(at) => { "last current " (time_ago(now, *at)) }
                         None => "never confirmed current",

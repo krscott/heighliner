@@ -1,7 +1,18 @@
-// The bar atop every page: Fullscreen, and the Peripherals menu, which
-// connects a Peripheral paired with this Node to it.
+// The bar atop every page: the connection's state, which the page's own
+// script tells it in a "connection" event, Fullscreen, the Apps sidebar,
+// fetched with its alerts counted each time it opens, and the Peripherals
+// menu, which connects a Peripheral paired with this Node to it.
 "use strict";
 (() => {
+  const connection = document.querySelector(".bar .connection");
+  document.addEventListener("connection", (event) => {
+    const { state, text } = event.detail;
+    connection.hidden = false;
+    connection.dataset.state = state;
+    connection.title = text;
+    connection.setAttribute("aria-label", text);
+  });
+
   const fullscreen = document.querySelector(".fullscreen");
   if (document.fullscreenEnabled) {
     fullscreen.hidden = false;
@@ -16,6 +27,26 @@
       fullscreen.setAttribute("aria-pressed", String(document.fullscreenElement !== null));
     });
   }
+
+  // The Apps sidebar, which shows its apps without their alerts until the
+  // fetch fills it.
+  const apps = document.querySelector("#apps");
+  let appFetches = 0;
+  apps?.addEventListener("beforetoggle", async (event) => {
+    if (event.newState !== "open") {
+      return;
+    }
+    const fetched = ++appFetches;
+    try {
+      const response = await fetch(apps.dataset.src);
+      const text = await response.text();
+      if (response.ok && fetched === appFetches) {
+        apps.innerHTML = text;
+      }
+    } catch {
+      // It still leads to each app.
+    }
+  });
 
   // The Peripherals menu, fetched afresh each time it opens. Connecting one
   // posts its form in the background, so the page stays as it is, then

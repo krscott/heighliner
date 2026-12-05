@@ -14,19 +14,19 @@ use axum::http::{StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use maud::{DOCTYPE, Markup, html};
+use maud::{Markup, html};
 use tokio::time::Instant;
 
 use super::actions::same_origin;
-use super::bar::{App, Place, bar};
-use super::{View, node_name, other_nodes, respond};
+use super::bar::{App, Place};
+use super::{Kind, any_page, node_name, other_nodes};
 use crate::api::Status;
 use crate::auth::Recheck;
 use crate::daemon::api::Api;
 use crate::input::{MAX_TEXT, RemoteInput, Session, VirtualInput};
 use crate::tailscale::LocalApi;
 
-/// The Input page.
+/// The KB/M app's page.
 pub(super) const PAGE: &str = "/input";
 
 /// The page's WebSocket.
@@ -79,28 +79,12 @@ fn modifier(key: &str, label: &str) -> Markup {
     }
 }
 
-/// The page of controls: the touchpad, buttons and keys, sized to fill the
-/// screen, or what of it the phone's keyboard leaves, without scrolling.
-fn controls_page(view: &View, port: u16) -> Markup {
-    let status = &view.status;
-    let me = node_name(status, &status.node);
+/// The controls: the touchpad, buttons and keys, sized to fill the
+/// screen under the bar, or what of it the phone's keyboard leaves, without
+/// scrolling.
+fn controls() -> Markup {
     html! {
-        (DOCTYPE)
-        html lang="en" {
-            head {
-                meta charset="utf-8";
-                // The phone's keyboard shrinks the page rather than covering
-                // it, so the touchpad shrinks and the keys stay in view.
-                meta name="viewport"
-                    content="width=device-width, initial-scale=1, interactive-widget=resizes-content";
-                title { "KB/M · heighliner on " (me) }
-                link rel="stylesheet" href="/ui/style.css";
-                script src="/ui/bar.js" defer {}
-                script src="/ui/input.js" defer {}
-            }
-            body.remote-page {
                 section.remote data-socket=(SOCKET) data-max-text=(MAX_TEXT) {
-                    (bar(status, port, Place::app(App::Kbm), &view.alerts()))
                     noscript { p.callout { "Remote Input needs JavaScript." } }
                     // Two views take turns: the touchpad with the keys used
                     // most alongside it, and every key with room to spare.
@@ -159,8 +143,6 @@ fn controls_page(view: &View, port: u16) -> Markup {
                     textarea.typing rows="1" placeholder="Type here" aria-label="Type"
                         autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" {}
                 }
-            }
-        }
     }
 }
 
@@ -180,9 +162,21 @@ fn other_pages(status: &Status, port: u16) -> Markup {
 }
 
 async fn page<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
-    let view = View::read(&api).await;
+    let status = &api.status().await;
+    let place = Place::app(App::Kbm);
     let why = match &api.remote_input {
-        RemoteInput::Ready(_) => return respond(StatusCode::OK, controls_page(&view, api.port)),
+        RemoteInput::Ready(_) => {
+            let kind = Kind::Controls;
+            return any_page(
+                status,
+                api.port,
+                place,
+                "KB/M",
+                StatusCode::OK,
+                kind,
+                controls(),
+            );
+        }
         RemoteInput::Off => html! {
             "Remote Input is off on this Node. Turn it on with "
             code { "services.heighliner.remoteInput.enable = true" }
@@ -190,21 +184,13 @@ async fn page<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
         },
         RemoteInput::Failed(error) => html! { (error) ". Restart heighliner to try again." },
     };
-    let status = &view.status;
     // With no controls here, the other Nodes' pages may have them.
     let main = html! {
         h1 { "Remote Input on " (node_name(status, &status.node)) }
         p.callout { (why) }
         (other_pages(status, api.port))
     };
-    super::page(
-        api.port,
-        &view,
-        Place::app(App::Kbm),
-        "KB/M",
-        StatusCode::OK,
-        main,
-    )
+    super::page(status, api.port, place, "KB/M", StatusCode::OK, main)
 }
 
 async fn socket<T: LocalApi + Clone>(

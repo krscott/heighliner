@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::{StatusCode, Uri, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use futures_util::Stream;
 use maud::{DOCTYPE, Markup, html};
 
-use self::bar::{Alert, App, Place};
+use self::bar::{App, Place};
 use super::api::Api;
 use crate::api::{
     self, ItemStatus, NodeStatus, Peripheral, Peripherals, Reach, ReplicaStatus, Replication,
@@ -123,89 +123,86 @@ async fn events<T: LocalApi + Clone>(
     Sse::new(stream)
 }
 
-/// What every page shows: this Node's status and its Data Conflicts, from
-/// which the bar counts alerts.
-struct View {
-    status: Status,
-    conflicts: api::Conflicts,
-}
-
-impl View {
-    async fn read<T: LocalApi + Clone>(api: &Api<T>) -> View {
-        View {
-            status: api.status().await,
-            conflicts: api.list_conflicts().await,
-        }
-    }
-
-    fn alerts(&self) -> Vec<Alert> {
-        bar::alerts(&self.status, &self.conflicts)
-    }
+/// What a page is, which decides what its head loads and how its
+/// content sits under the bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// It keeps itself current.
+    Live,
+    /// A form's post answers with it, and it stays as it is: fetching its
+    /// address again would ask for a form's action.
+    Outcome,
+    /// Remote Input's controls, which fill the screen.
+    Controls,
 }
 
 /// A page titled `title`, at `place`, which keeps itself current.
 fn page(
+    status: &Status,
     port: u16,
-    view: &View,
     place: Place,
     title: &str,
     code: StatusCode,
     main: Markup,
 ) -> Response {
-    any_page(port, view, place, title, code, main, true)
+    any_page(status, port, place, title, code, Kind::Live, main)
 }
 
-/// The page a form's post answers with, which stays as it is: fetching
-/// its address again would ask for a form's action. Its bar leads `back`.
+/// The page a form's post answers with, whose bar leads `back`.
 fn outcome_page(
+    status: &Status,
     port: u16,
-    view: &View,
     back: &str,
     title: &str,
     code: StatusCode,
     main: Markup,
 ) -> Response {
-    any_page(
-        port,
-        view,
-        Place::within(back, back),
-        title,
-        code,
-        main,
-        false,
-    )
+    let place = Place::within(back, back);
+    any_page(status, port, place, title, code, Kind::Outcome, main)
 }
 
-/// A page showing `main` under the bar, which, if it is `live`, is kept
-/// current.
+/// A page of `kind` showing `content` under the bar, served by
+/// `status.node`.
 fn any_page(
+    status: &Status,
     port: u16,
-    view: &View,
     place: Place,
     title: &str,
     code: StatusCode,
-    main: Markup,
-    live: bool,
+    kind: Kind,
+    content: Markup,
 ) -> Response {
-    let status = &view.status;
     let me = node_name(status, &status.node);
+    let controls = kind == Kind::Controls;
     let markup = html! {
         (DOCTYPE)
         html lang="en" {
             head {
                 meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
+                @if controls {
+                    // The phone's keyboard shrinks the page rather than
+                    // covering it, so the touchpad shrinks and the keys stay
+                    // in view.
+                    meta name="viewport"
+                        content="width=device-width, initial-scale=1, interactive-widget=resizes-content";
+                } @else {
+                    meta name="viewport" content="width=device-width, initial-scale=1";
+                }
                 title { (title) " · heighliner on " (me) }
                 link rel="stylesheet" href="/ui/style.css";
                 script src="/ui/bar.js" defer {}
-                @if live {
-                    script src="/ui/live.js" defer {}
-                    noscript { meta http-equiv="refresh" content=(TICK.as_secs()); }
+                @match kind {
+                    Kind::Live => {
+                        script src="/ui/live.js" defer {}
+                        noscript { meta http-equiv="refresh" content=(TICK.as_secs()); }
+                    }
+                    Kind::Outcome => {}
+                    Kind::Controls => { script src="/ui/input.js" defer {} }
                 }
             }
-            body {
-                header { (bar::bar(status, port, place, &view.alerts())) }
-                main { (main) }
+            body.remote-page[controls] {
+                header { (bar::bar(status, port, place)) }
+                @if controls { (content) } @else { main { (content) } }
             }
         }
     };
@@ -225,12 +222,19 @@ fn respond(code: StatusCode, markup: Markup) -> Response {
         .into_response()
 }
 
-fn not_found(port: u16, view: &View, place: Place, what: &str) -> Response {
+fn not_found(status: &Status, port: u16, place: Place, what: &str) -> Response {
     let main = html! {
         h1 { "Not found" }
         p { (what) }
     };
-    page(port, view, place, "Not found", StatusCode::NOT_FOUND, main)
+    page(
+        status,
+        port,
+        place,
+        "Not found",
+        StatusCode::NOT_FOUND,
+        main,
+    )
 }
 
 /// A Node's machine name, or its node ID if it isn't on the tailnet.
@@ -510,9 +514,9 @@ fn track_form(status: &Status) -> Markup {
 }
 
 async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
-    let view = View::read(&api).await;
-    let status = &view.status;
-    let alerts = view.alerts();
+    let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
+    let status = &status;
+    let alerts = bar::alerts(status, &conflicts);
     let now = Timestamp::now();
     let main = html! {
         h1 { "Fleet" }
@@ -555,24 +559,19 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
             }
         }
     };
-    page(
-        api.port,
-        &view,
-        Place::app(App::Home),
-        "Fleet",
-        StatusCode::OK,
-        main,
-    )
+    let place = Place::app(App::Home);
+    page(status, api.port, place, "Fleet", StatusCode::OK, main)
 }
 
 /// The Data app's page: the Items, and its alerts.
 async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
-    let view = View::read(&api).await;
-    let status = &view.status;
+    let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
+    let status = &status;
+    let alerts = bar::alerts(status, &conflicts);
     let now = Timestamp::now();
     let main = html! {
         h1 { "Items" }
-        @for alert in view.alerts().iter().filter(|alert| alert.app == Some(App::Data)) {
+        @for alert in alerts.iter().filter(|alert| alert.app == Some(App::Data)) {
             p.callout { (bar::alert(alert)) }
         }
         @if status.items.is_empty() {
@@ -602,14 +601,8 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
             }
         }
     };
-    page(
-        api.port,
-        &view,
-        Place::app(App::Data),
-        "Items",
-        StatusCode::OK,
-        main,
-    )
+    let place = Place::app(App::Data);
+    page(status, api.port, place, "Items", StatusCode::OK, main)
 }
 
 /// Pausing, resuming and removing `replica` of `item`, coming `back`.
@@ -636,18 +629,16 @@ fn find_item<'a>(status: &'a Status, id: &str) -> Option<&'a ItemStatus> {
     status.items.iter().find(|item| item.id == id)
 }
 
-async fn item<T: LocalApi + Clone>(State(api): State<Api<T>>, Path(id): Path<String>) -> Response {
-    let view = View::read(&api).await;
-    let status = &view.status;
+async fn item<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Response {
+    let status = &api.status().await;
+    let place = Place::within(uri.path(), ITEMS);
     let Some(item) = find_item(status, &id) else {
-        let path = format!("{ITEMS}/{id}");
-        let place = Place::within(&path, ITEMS);
-        return not_found(
-            api.port,
-            &view,
-            place,
-            "No item has that ID; it may have been untracked.",
-        );
+        let what = "No item has that ID; it may have been untracked.";
+        return not_found(status, api.port, place, what);
     };
     let href = item_href(item.id);
     let now = Timestamp::now();
@@ -710,7 +701,7 @@ async fn item<T: LocalApi + Clone>(State(api): State<Api<T>>, Path(id): Path<Str
                     }
                     p.path { code { (replica.path) } }
                     p { (state(now, status, replica)) }
-                    (replica_actions(item, replica, &item_href(item.id)))
+                    (replica_actions(item, replica, &href))
                 }
             }
         }
@@ -732,52 +723,45 @@ async fn item<T: LocalApi + Clone>(State(api): State<Api<T>>, Path(id): Path<Str
             }
         }
     };
-    page(
-        api.port,
-        &view,
-        Place::within(&href, ITEMS),
-        &item.name,
-        StatusCode::OK,
-        main,
-    )
+    page(status, api.port, place, &item.name, StatusCode::OK, main)
 }
 
 async fn replica<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
     Path((id, node)): Path<(String, String)>,
+    uri: Uri,
 ) -> Response {
-    let view = View::read(&api).await;
-    let status = &view.status;
-    let found = find_item(status, &id).and_then(|item| {
-        let replica = item
-            .replicas
-            .iter()
-            .find(|replica| replica.node.as_str() == node)?;
-        Some((item, replica))
-    });
-    let Some((item, replica)) = found else {
-        let path = format!("{ITEMS}/{id}/replicas/{node}");
-        return not_found(
-            api.port,
-            &view,
-            Place::within(&path, ITEMS),
-            "That item has no replica there; it may have been removed.",
-        );
+    let status = &api.status().await;
+    let Some(item) = find_item(status, &id) else {
+        let place = Place::within(uri.path(), ITEMS);
+        let what = "No item has that ID; it may have been untracked.";
+        return not_found(status, api.port, place, what);
     };
-    let here = replica.node == status.node;
-    let conflicts = here.then(|| {
-        let mut listed = view.conflicts.clone();
+    let item_page = item_href(item.id);
+    let place = Place::within(uri.path(), &item_page);
+    let Some(replica) = item
+        .replicas
+        .iter()
+        .find(|replica| replica.node.as_str() == node)
+    else {
+        let what = "That item has no replica there; it may have been removed.";
+        return not_found(status, api.port, place, what);
+    };
+    let conflicts = if replica.node == status.node {
+        let mut listed = api.list_conflicts().await;
         listed.conflicts.retain(|conflict| conflict.item == item.id);
-        listed
-    });
-    let (href, item_page) = (replica_href(item.id, replica), item_href(item.id));
+        Some(listed)
+    } else {
+        None
+    };
+    let href = replica_href(item.id, replica);
     let now = Timestamp::now();
     let node = status.nodes.iter().find(|known| known.node == replica.node);
     let name = node_name(status, &replica.node);
     let main = html! {
-        h1 { a href=(item_href(item.id)) { (item.name) } " on " (name) }
+        h1 { a href=(item_page) { (item.name) } " on " (name) }
         p { (state(now, status, replica)) }
-        (replica_actions(item, replica, &replica_href(item.id, replica)))
+        (replica_actions(item, replica, &href))
         dl {
             dt { "Node" }
             dd {
@@ -800,7 +784,7 @@ async fn replica<T: LocalApi + Clone>(
         }
         h2 { "Data conflicts" }
         @match &conflicts {
-            Some(listed) => (conflict_list(now, listed, &replica_href(item.id, replica))),
+            Some(listed) => (conflict_list(now, listed, &href)),
             None => p.note {
                 "Its data conflicts are kept on its Node. "
                 @if let Some(url) = node.and_then(|node| node_url(node, api.port)) {
@@ -810,14 +794,7 @@ async fn replica<T: LocalApi + Clone>(
         }
     };
     let title = format!("{} on {name}", item.name);
-    page(
-        api.port,
-        &view,
-        Place::within(&href, &item_page),
-        &title,
-        StatusCode::OK,
-        main,
-    )
+    page(status, api.port, place, &title, StatusCode::OK, main)
 }
 
 /// This Node's Data Conflicts, to keep or swap, coming `back`.
@@ -858,11 +835,9 @@ fn conflict_list(now: Timestamp, listed: &api::Conflicts, back: &str) -> Markup 
 }
 
 async fn conflicts<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
-    let view = View::read(&api).await;
-    let status = &view.status;
-    let listed = &view.conflicts;
+    let (status, listed) = tokio::join!(api.status(), api.list_conflicts());
+    let status = &status;
     let now = Timestamp::now();
-    let others = other_nodes(status, api.port);
     let main = html! {
         h1 { "Data conflicts on " (node_name(status, &status.node)) }
         p.note {
@@ -874,20 +849,12 @@ async fn conflicts<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
             "content again, and Syncthing sends it to the other replicas. Either way, the "
             "side that isn't the file is kept until it expires."
         }
-        (conflict_list(now, listed, CONFLICTS))
-        @if !others.is_empty() {
-            h2 { "On other Nodes" }
-            ul {
-                @for (node, url) in &others {
-                    li { a href={ (url) "conflicts" } { (node_name(status, &node.node)) } }
-                }
-            }
-        }
+        (conflict_list(now, &listed, CONFLICTS))
     };
     let place = Place::within(CONFLICTS, ITEMS);
     page(
+        status,
         api.port,
-        &view,
         place,
         "Data conflicts",
         StatusCode::OK,
@@ -969,8 +936,8 @@ fn peripheral_card(view: &Peripherals, peripheral: &Peripheral) -> Markup {
 }
 
 async fn peripherals<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
-    let shown = View::read(&api).await;
-    let view = api.peripherals(shown.status.clone()).await;
+    let status = api.status().await;
+    let view = api.peripherals(status.clone()).await;
     let without: Vec<&str> = view
         .without_bluetooth()
         .map(|node| view.node_name(&node.node))
@@ -1004,7 +971,14 @@ async fn peripherals<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response
         }
     };
     let place = Place::app(App::Peripherals);
-    page(api.port, &shown, place, "Peripherals", StatusCode::OK, main)
+    page(
+        &status,
+        api.port,
+        place,
+        "Peripherals",
+        StatusCode::OK,
+        main,
+    )
 }
 
 mod actions;

@@ -1,6 +1,6 @@
 // Keeps a page current: whenever the daemon says something changed, the
-// page is fetched again and its main content and the bar's menus swapped
-// in, and the bar's icon shows whether the daemon can be heard. Without
+// page is fetched again and its main content and the bar's menu of Nodes
+// swapped in, and the bar shows whether the daemon can be heard. Without
 // this script, pages refresh on a timer instead.
 "use strict";
 (() => {
@@ -18,30 +18,21 @@
 
   let shownValues = values(document.querySelector("main"));
 
-  const connection = document.querySelector(".bar .connection");
-
+  // Has the bar show the connection's `state`, which `text` says.
   function show(state, text) {
-    connection.hidden = false;
-    connection.dataset.state = state;
-    connection.title = text;
-    connection.setAttribute("aria-label", text);
+    document.dispatchEvent(new CustomEvent("connection", { detail: { state, text } }));
   }
 
-  function heard(shown) {
-    if (shown) {
-      show("connected", "Live");
-    } else {
-      show("lost", "Lost touch with this Node's daemon; this is what it last showed");
-    }
+  function lost() {
+    show("lost", "Lost touch with this Node's daemon; this is what it last showed");
   }
 
-  // The bar's menus that follow the page, each updated unless it is open.
-  function swapMenus(page) {
-    for (const menu of document.querySelectorAll("#apps, #nodes")) {
-      const next = page.getElementById(menu.id);
-      if (next && next.innerHTML !== menu.innerHTML && !menu.matches(":popover-open")) {
-        menu.innerHTML = next.innerHTML;
-      }
+  // The menu of Nodes, updated unless it is open.
+  function swapNodes(page) {
+    const menu = document.getElementById("nodes");
+    const next = page.getElementById("nodes");
+    if (next && next.innerHTML !== menu.innerHTML && !menu.matches(":popover-open")) {
+      menu.innerHTML = next.innerHTML;
     }
   }
 
@@ -78,6 +69,12 @@
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       const next = page.querySelector("main");
       const main = document.querySelector("main");
+      // The page became another kind, such as KB/M's controls once Remote
+      // Input is on, which is loaded afresh.
+      if (response.ok && !next) {
+        location.reload();
+        return;
+      }
       if (next && main) {
         shown = true;
         if (next.innerHTML !== main.innerHTML && !inUse(main)) {
@@ -85,14 +82,19 @@
           document.title = page.title;
           shownValues = values(next);
         }
-        swapMenus(page);
+        swapNodes(page);
       }
     } catch {
       // Shown as lost below; the next change, or reconnecting, tries again.
     } finally {
       fetching = false;
     }
-    heard(shown);
+    // Whether the daemon is heard is the events' to say, once they are.
+    if (!shown) {
+      lost();
+    } else if (events.readyState === EventSource.OPEN) {
+      show("connected", "Live");
+    }
     if (again) {
       again = false;
       update();
@@ -107,10 +109,10 @@
     if (opened) {
       update();
     } else {
-      heard(true);
+      show("connected", "Live");
     }
     opened = true;
   });
-  events.addEventListener("error", () => heard(false));
+  events.addEventListener("error", lost);
   show("connecting", "Connecting");
 })();

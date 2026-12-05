@@ -55,7 +55,11 @@ code {
   overflow-wrap: anywhere;
 }
 
+/* The bar stays in view as the page scrolls. */
 header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
   background: var(--card);
   border-bottom: 1px solid var(--line);
 }
@@ -287,21 +291,26 @@ form.stack button {
   gap: 0.25rem 1rem;
 }
 
-/* Remote Input's page of controls, which fills the screen, or what of it
-   the phone's keyboard leaves, and never scrolls: the touchpad takes what
-   the rest doesn't. */
+/* KB/M's page of controls, which fills the screen, or what of it the
+   phone's keyboard leaves, and never scrolls: the touchpad takes what the
+   rest doesn't. */
 .remote-page {
+  display: flex;
+  flex-direction: column;
   height: 100vh;
   height: 100dvh;
   overflow: hidden;
   overscroll-behavior: none;
 }
 
+/* The controls, under the bar. */
 .remote {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 0.4rem;
-  height: 100%;
+  width: 100%;
   max-width: var(--page-width);
   margin: 0 auto;
   padding: 0.5rem;
@@ -311,7 +320,7 @@ form.stack button {
 .bar {
   position: relative;
   display: flex;
-  gap: 0.5rem;
+  gap: 0.25rem;
   align-items: center;
 }
 
@@ -319,7 +328,11 @@ form.stack button {
   padding: 0.15rem 0.6rem;
 }
 
+/* The app's name and the Node's give way together on a narrow screen. */
 .bar .app {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -330,6 +343,7 @@ form.stack button {
   align-items: center;
   gap: 0.25rem;
   min-width: 0;
+  padding: 0.15rem 0.25rem;
   color: var(--text);
   background: none;
   border-color: transparent;
@@ -394,10 +408,10 @@ form.stack button {
   display: none;
 }
 
-/* The bar's menus hang from its ends, just under it: its padding and
-   2.75rem buttons take 3.25rem. */
+/* The bar's menus hang from its ends, just under it: its padding,
+   2.75rem buttons and border take 3.75rem and a pixel. */
 .menu {
-  inset: 3.5rem auto auto auto;
+  inset: 4rem auto auto auto;
   /* At the ends of the bar, however wide the screen. */
   --edge: max(0.5rem, calc((100vw - var(--page-width)) / 2 + 0.5rem));
   width: max-content;
@@ -436,6 +450,7 @@ form.stack button {
 }
 
 #apps a {
+  flex: 1;
   display: block;
   padding: 0.75rem 0.5rem;
   text-decoration: none;

@@ -17,7 +17,7 @@ use axum::routing::post;
 use maud::html;
 use serde::Deserialize;
 
-use super::{CONFLICTS, ITEMS, PERIPHERALS, View, item_href, outcome_page};
+use super::{CONFLICTS, ITEMS, PERIPHERALS, item_href, outcome_page};
 use crate::api::{self, AddReplica, Done, PeripheralAction, Resolve, Track};
 use crate::daemon::api::{Api, Refusal};
 use crate::http::percent_encode;
@@ -124,15 +124,15 @@ async fn done<T: LocalApi + Clone>(
     match result {
         Ok(()) => Redirect::to(&back).into_response(),
         Err(Refusal(code, message)) => {
-            let view = View::read(api).await;
+            let status = api.status().await;
             let main = html! {
                 h1 { "Couldn't " (what) }
                 p.callout.refusal { (message) }
                 p { a href=(back) { "Back" } }
             };
             outcome_page(
+                &status,
                 api.port,
-                &view,
                 &back,
                 &format!("Couldn't {what}"),
                 code,
@@ -387,14 +387,14 @@ async fn peripheral<T: LocalApi + Clone>(
     let what = what(&action);
     match api.act_on_peripheral(&peripheral, action).await {
         Ok(Done { notes }) if !notes.is_empty() => {
-            let view = View::read(&api).await;
+            let status = api.status().await;
             let main = html! {
                 h1 { "Done, with problems" }
                 ul { @for note in &notes { li { (note) } } }
                 p { a href=(PERIPHERALS) { "Back" } }
             };
             let title = "Done, with problems";
-            outcome_page(api.port, &view, PERIPHERALS, title, StatusCode::OK, main)
+            outcome_page(&status, api.port, PERIPHERALS, title, StatusCode::OK, main)
         }
         result => done(&api, what, result.map(drop), PERIPHERALS.to_owned()).await,
     }

@@ -1,19 +1,21 @@
 //! The bar atop every page: the Apps sidebar, or Back on a page within an
 //! app, the app's name, the Node switcher, the connection's state, the
-//! Peripherals menu and Fullscreen. `ui/bar.js` works its buttons; the
-//! page's own script shows the state of its connection.
+//! Peripherals menu and Fullscreen. `ui/bar.js` works its buttons and
+//! shows the state of the connection the page's own script keeps.
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use maud::{Markup, html};
+use serde::Deserialize;
 
 use super::actions;
 use super::{CONFLICTS, ITEMS, PERIPHERALS, input, node_name, other_nodes, respond};
 use crate::api::{self, Peripherals, Status};
 use crate::daemon::api::Api;
+use crate::http::percent_encode;
 use crate::model::NodeId;
 use crate::tailscale::LocalApi;
 
@@ -21,9 +23,14 @@ use crate::tailscale::LocalApi;
 /// asking the other Nodes for theirs can take seconds.
 pub(super) const PERIPHERAL_MENU: &str = "/ui/peripheral-menu";
 
+/// The Apps sidebar's contents with each app's alerts counted, fetched
+/// each time it opens, since reading the Data Conflicts can take seconds.
+pub(super) const APP_MENU: &str = "/ui/app-menu";
+
 pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
     Router::new()
         .route(PERIPHERAL_MENU, get(peripheral_menu::<T>))
+        .route(APP_MENU, get(app_menu_contents::<T>))
         .route("/ui/bar.js", get(script))
         .with_state(api)
 }
@@ -111,7 +118,7 @@ impl<'a> Place<'a> {
 }
 
 /// Something that wants the user's attention, shown on Home, and counted
-/// against its app, if it has one, in the sidebar.
+/// against its app, if it has one, in the Apps sidebar.
 pub(super) struct Alert {
     pub app: Option<App>,
     pub text: String,
@@ -181,7 +188,7 @@ fn icon(paths: &[&str]) -> Markup {
 }
 
 /// The bar of the page at `place`, served by `status.node`, and its menus.
-pub(super) fn bar(status: &Status, port: u16, place: Place, alerts: &[Alert]) -> Markup {
+pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
     let app = App::of(place.path);
     html! {
         div.bar {
@@ -196,7 +203,7 @@ pub(super) fn bar(status: &Status, port: u16, place: Place, alerts: &[Alert]) ->
                 span { (node_name(status, &status.node)) }
                 (icon(MENU))
             }
-            // Shown by the script that keeps the connection.
+            // Shown once the page's script starts keeping its connection.
             span.connection hidden role="img" data-state="connecting" title="Connecting"
                 aria-label="Connecting" { (icon(DOT)) }
             button.icon-button.peripherals type="button" popovertarget="peripherals"
@@ -207,10 +214,14 @@ pub(super) fn bar(status: &Status, port: u16, place: Place, alerts: &[Alert]) ->
                 span.enter { (icon(ENTER_FULLSCREEN)) }
                 span.exit { (icon(EXIT_FULLSCREEN)) }
             }
+            // Notices from the page's script.
             p.note.bar-note role="status" {}
         }
         @if place.back.is_none() {
-            div #apps .menu popover { (app_menu(app, alerts)) }
+            div #apps .menu popover data-src={ (APP_MENU) "?from=" (percent_encode(place.path)) } {
+                // Without the script, which counts the alerts.
+                (app_menu(app, &[]))
+            }
         }
         div #nodes .menu popover { (node_menu(status, port, place.path)) }
         div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {
@@ -235,6 +246,21 @@ fn app_menu(here: App, alerts: &[Alert]) -> Markup {
             }
         }
     }
+}
+
+#[derive(Deserialize)]
+struct AppMenu {
+    /// The path of the page the sidebar is on.
+    from: String,
+}
+
+async fn app_menu_contents<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Query(AppMenu { from }): Query<AppMenu>,
+) -> Response {
+    let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
+    let markup = app_menu(App::of(&from), &alerts(&status, &conflicts));
+    respond(StatusCode::OK, markup)
 }
 
 /// The menu of Nodes: this one, and the others, each linking to the page at

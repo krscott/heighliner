@@ -10,7 +10,6 @@
   }
   const pad = remote.querySelector(".touchpad");
   const typing = remote.querySelector(".typing");
-  const connection = document.querySelector(".bar .connection");
   const note = document.querySelector(".bar-note");
 
   // Pointer pixels per CSS pixel a finger moves.
@@ -37,12 +36,9 @@
   // lifting.
   let gesture = null;
 
-  // The bar's connection icon, in `state`, which `text` says.
+  // Has the bar show the connection's `state`, which `text` says.
   function show(state, text) {
-    connection.hidden = false;
-    connection.dataset.state = state;
-    connection.title = text;
-    connection.setAttribute("aria-label", text);
+    document.dispatchEvent(new CustomEvent("connection", { detail: { state, text } }));
   }
 
   let noticed = null;

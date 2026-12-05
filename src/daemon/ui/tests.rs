@@ -104,7 +104,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         problems: Vec::new(),
     };
     let item = format!("/items/{ITEM}");
-    let bar = bar::bar(&status, 7130, Place::within(&item, ITEMS), &[]).into_string();
+    let bar = bar::bar(&status, 7130, Place::within(&item, ITEMS)).into_string();
     assert!(
         bar.contains(&format!("href=\"http://100.64.0.2:7130/items/{ITEM}\"")),
         "{bar}"
@@ -113,11 +113,15 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     assert!(bar.contains("href=\"/items\" title=\"Back\""), "{bar}");
     assert!(!bar.contains("id=\"apps\""), "{bar}");
 
-    let bar = bar::bar(&status, 7130, Place::app(App::Home), &[]).into_string();
+    let bar = bar::bar(&status, 7130, Place::app(App::Home)).into_string();
     assert!(bar.contains("href=\"http://100.64.0.2:7130/\""), "{bar}");
     assert!(bar.contains("popovertarget=\"apps\""), "{bar}");
     assert!(
         bar.contains("<a href=\"/\" aria-current=\"page\">Home</a>"),
+        "{bar}"
+    );
+    assert!(
+        bar.contains(&format!("data-src=\"{}?from=%2F\"", bar::APP_MENU)),
         "{bar}"
     );
 }
@@ -138,15 +142,22 @@ async fn item_and_replica_pages_show_their_details() {
     assert!(body.contains("docs on laptop"), "{body}");
     assert!(body.contains("Last confirmed current</dt><dd>never"));
 
-    // Gone, or never there.
-    for path in [
-        "/items/nonsense".to_owned(),
-        format!("/items/{}", ItemId::from_u128(2)),
-        format!("/items/{ITEM}/replicas/n-elsewhere"),
+    // Gone, or never there: Back leads to what is still there.
+    for (path, back) in [
+        ("/items/nonsense".to_owned(), ITEMS.to_owned()),
+        (format!("/items/{}", ItemId::from_u128(2)), ITEMS.to_owned()),
+        (
+            format!("/items/{ITEM}/replicas/n-elsewhere"),
+            format!("/items/{ITEM}"),
+        ),
     ] {
         let (code, _, body) = get_page(&daemon, &path).await;
         assert_eq!(code, StatusCode::NOT_FOUND, "{path}");
         assert!(body.contains("<main>"), "{body}");
+        assert!(
+            body.contains(&format!("href=\"{back}\" title=\"Back\"")),
+            "{path}: {body}"
+        );
     }
 }
 
@@ -217,19 +228,25 @@ async fn alerts_say_when_conflicts_cant_be_read() {
             config,
             outcomes: Ok(outcomes),
         }));
-    // Home's alerts say so, and Data's, which the sidebar counts.
+    // Home's alerts say so, and Data's.
     for path in ["/", ITEMS] {
         let (_, _, body) = get_page(&daemon, path).await;
         assert!(
-            body.contains("Some of this Node&#39;s data conflicts can&#39;t be read")
-                || body.contains("Some of this Node's data conflicts can't be read"),
+            body.contains("Some of this Node's data conflicts can't be read"),
             "{body}"
         );
-        assert!(
-            body.contains("Data</a><span class=\"badge warn\" title=\"Alerts\">1</span>"),
-            "{body}"
-        );
+        // The sidebar counts them only when it is fetched.
+        assert!(!body.contains("title=\"Alerts\""), "{body}");
     }
+    let (code, _, menu) = get_page(&daemon, &format!("{}?from=%2Fitems", bar::APP_MENU)).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(
+        menu.contains(
+            "<a href=\"/items\" aria-current=\"page\">Data</a><span class=\"badge warn\" title=\"Alerts\">1</span>"
+        ),
+        "{menu}"
+    );
+    assert!(!menu.contains("<html"), "{menu}");
 }
 
 /// Posts `form` to `path` from `origin`, if any, as a browser would, and

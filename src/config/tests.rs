@@ -525,6 +525,45 @@ fn unreadable_records_are_kept_but_not_used() {
 }
 
 #[test]
+fn a_node_declares_its_own_replicas_only() {
+    let mut a = db("a");
+    let mut b = db("b");
+    a.track(t(1), ITEM, &node("a"), peer("/a")).unwrap();
+    sync(&mut a, &mut b, t(1));
+    add(&mut b, t(2), ITEM, "b", "/b", false).unwrap();
+    // A record of a's that this version can't read.
+    let future = foreign_store(vec![(
+        replica_key(OTHER, &node("a")),
+        live(
+            SCHEMA + 1,
+            json!({"path": "/o", "name": "o", "role": "peer"}),
+        ),
+    )]);
+    a.merge(&future, t(2));
+    sync(&mut a, &mut b, t(2));
+
+    let mut declared = a.own_replicas();
+    assert_eq!(declared.keys().collect::<Vec<_>>(), [&ITEM]);
+    // Undeclared, the unreadable record is deleted.
+    assert!(a.declare(t(3), &declared));
+    assert_eq!(a.config().problems, []);
+    assert!(!a.declare(t(3), &declared));
+    declared.get_mut(&ITEM).unwrap().paused = true;
+    assert!(a.declare(t(3), &declared));
+    assert!(a.config().items[&ITEM].replicas[&node("a")].paused);
+    assert!(!a.declare(t(3), &declared));
+
+    // Undeclared, a's Replica goes; b's stays.
+    assert!(a.declare(t(4), &BTreeMap::new()));
+    let config = a.config();
+    assert_eq!(
+        config.items[&ITEM].replicas.keys().collect::<Vec<_>>(),
+        [&node("b")]
+    );
+    assert!(!a.declare(t(4), &BTreeMap::new()));
+}
+
+#[test]
 fn non_canonical_keys_are_unreadable() {
     let upper = ItemId::from_u128(0xabcdef).to_string().to_uppercase();
     let future = foreign_store(vec![(

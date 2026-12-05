@@ -24,6 +24,7 @@ use tokio::task::JoinSet;
 use crate::auth::{self, Authorizer};
 use crate::bluetooth::{Bluetooth, Bluez};
 use crate::config::{Config, ConfigDb};
+use crate::config_file::{self, ConfigFile, Declared};
 use crate::discovery;
 use crate::hlc::{Hlc, Timestamp};
 use crate::input::RemoteInput;
@@ -47,6 +48,9 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long pulling another Node's records may take.
 const PULL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the config file is read for changes.
+const RELOAD_EVERY: Duration = Duration::from_secs(2);
 
 const STATE_FILE: &str = "state.json";
 
@@ -253,6 +257,8 @@ pub struct Daemon<T> {
     _lock: File,
     db: Arc<Mutex<ConfigDb>>,
     state: Arc<StateFile>,
+    /// Locked before `db` where both are.
+    declarations: Arc<Mutex<Declarations>>,
     driver: Option<Driver>,
     replicas: Arc<Mutex<Replicas>>,
     /// Notified after each edit through the API.
@@ -300,6 +306,115 @@ impl StateFile {
         })?;
         *saved = bytes;
         Ok(())
+    }
+}
+
+/// This Node's config file and what it last declared, which the records
+/// of this Node's Replicas follow.
+pub(crate) struct Declarations {
+    file: ConfigFile,
+    /// The text last read, to notice changes, unless it couldn't be used.
+    read: Option<String>,
+    /// What the file last declared, unless it has never been usable.
+    declared: Option<Declared>,
+    /// Why the file can't be used, as last tried. Until it can, the
+    /// Replicas stay as it last declared them.
+    error: Option<String>,
+}
+
+impl Declarations {
+    /// Opens `file`, writing this Node's Replicas in `db` to it if it
+    /// doesn't exist, and makes `db` follow what it declares.
+    fn open(file: ConfigFile, db: &mut ConfigDb) -> Self {
+        let mut declarations = Self {
+            file,
+            read: None,
+            declared: None,
+            error: None,
+        };
+        let path = declarations.file.path().display().to_string();
+        if let Ok(None) = declarations.file.read() {
+            let declared = Declared {
+                replicas: db.own_replicas(),
+            };
+            match declarations.file.create(&declared) {
+                Ok(()) => tracing::info!(
+                    %path,
+                    replicas = declared.replicas.len(),
+                    "wrote this Node's replicas to its new config file"
+                ),
+                Err(error) => {
+                    declarations.fail(error.to_string());
+                }
+            }
+        }
+        declarations.reload(db);
+        declarations
+    }
+
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Reads the file again and, if it changed, makes `db` follow it.
+    /// Returns whether the records or the file's error changed.
+    fn reload(&mut self, db: &mut ConfigDb) -> bool {
+        let text = match self.file.read() {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                return self.fail(format!(
+                    "{} is missing; this Node's replicas stay as it last declared them until it is back",
+                    self.file.path().display()
+                ));
+            }
+            Err(error) => return self.fail(error.to_string()),
+        };
+        if self.read.as_ref() == Some(&text) {
+            return false;
+        }
+        match self.file.parse(&text) {
+            Ok(declared) => {
+                self.read = Some(text);
+                self.declared = Some(declared);
+                let fixed = self.error.take().is_some();
+                if fixed {
+                    tracing::info!(path = %self.file.path().display(), "the config file can be used again");
+                }
+                self.declare(db) || fixed
+            }
+            Err(error) => self.fail(error.to_string()),
+        }
+    }
+
+    /// Makes `db` follow what the file last declared, for example after a
+    /// merge brought in another version of this Node's records. A file never
+    /// usable since the daemon started leaves the records as they are.
+    fn declare(&self, db: &mut ConfigDb) -> bool {
+        self.declared
+            .as_ref()
+            .is_some_and(|declared| db.declare(Timestamp::now(), &declared.replicas))
+    }
+
+    /// Makes `edits` to the file, then has `db` follow it.
+    pub(crate) fn edit(
+        &mut self,
+        db: &mut ConfigDb,
+        edits: &[(ItemId, crate::config::Change)],
+    ) -> Result<(), config_file::Error> {
+        self.file.edit(edits)?;
+        self.reload(db);
+        Ok(())
+    }
+
+    /// Records why the file can't be used; returns whether that's news.
+    fn fail(&mut self, error: String) -> bool {
+        self.read = None;
+        if self.error.as_ref() == Some(&error) {
+            return false;
+        }
+        tracing::warn!(%error, "this Node's config file can't be used");
+        self.error = Some(error);
+        true
     }
 }
 
@@ -367,8 +482,21 @@ impl Replicas {
 
 impl<T: LocalApi + Clone> Daemon<T> {
     /// Opens the state in `state_dir`, creating it if needed, for this
-    /// device. Fails if another daemon uses it.
+    /// device, with the config file in it. Fails if another daemon uses it.
     pub async fn open(api: T, state_dir: &Path, port: u16) -> Result<Self, Error> {
+        let config_file = state_dir.join(config_file::DEFAULT_NAME);
+        Self::open_with(api, state_dir, config_file, port).await
+    }
+
+    /// Opens the state in `state_dir`, creating it if needed, for this
+    /// device, with the config file at `config_file`. Fails if another
+    /// daemon uses the state.
+    pub async fn open_with(
+        api: T,
+        state_dir: &Path,
+        config_file: PathBuf,
+        port: u16,
+    ) -> Result<Self, Error> {
         let tailnet = api.status().await?;
         let state_error = |path: &Path| {
             let path = path.to_owned();
@@ -387,10 +515,12 @@ impl<T: LocalApi + Clone> Daemon<T> {
             Err(fs::TryLockError::Error(source)) => return Err(state_error(&lock_file)(source)),
         }
         let state_file = state_dir.join(STATE_FILE);
-        let (db, last_current) = load(&state_file, tailnet.me().id.clone(), tailnet.owner())?;
+        let (mut db, last_current) = load(&state_file, tailnet.me().id.clone(), tailnet.owner())?;
         // Count the state as it was opened as saved, so nothing is written
         // until it changes; a daemon that changed nothing writes no file.
         let saved = Mutex::new(snapshot(&db, tailnet.owner(), &last_current));
+        let home = home(std::env::var("HOME").ok());
+        let declarations = Declarations::open(ConfigFile::new(config_file, home.clone()), &mut db);
         let db = Arc::new(Mutex::new(db));
         let replicas = Arc::new(Mutex::new(Replicas {
             reconciled: None,
@@ -417,6 +547,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             _lock: lock,
             db,
             state,
+            declarations: Arc::new(Mutex::new(declarations)),
             driver: None,
             replicas,
             edited: Arc::default(),
@@ -424,7 +555,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             changes: Arc::new(watch::Sender::new(())),
             conflict_gates: Arc::default(),
             retention: RETENTION_WINDOW,
-            home: home(std::env::var("HOME").ok()),
+            home,
             bluetooth: None,
             remote_input: RemoteInput::Off,
         })
@@ -496,6 +627,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             remote: self.remote.clone(),
             conflicts: self.conflict_ops(),
             state: self.state.clone(),
+            declarations: self.declarations.clone(),
             home: self.home.clone(),
             port: self.port,
             changes: self.changes.clone(),
@@ -604,7 +736,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
                             "skipped records or versions that can't be read"
                         );
                     }
-                    let rejected = self.db.lock().unwrap().merge(&store, Timestamp::now());
+                    let rejected = merge(&self.declarations, &self.db, &store);
                     if rejected > 0 {
                         tracing::warn!(
                             from = %device.name,
@@ -824,6 +956,20 @@ impl<T: LocalApi + Clone> Daemon<T> {
         signal(&self.changes);
     }
 
+    /// Reads the config file again, and makes the records follow it if it
+    /// changed. Returns whether what the API shows changed.
+    pub fn reload(&self) -> Result<bool, Error> {
+        let changed = {
+            let mut declarations = self.declarations.lock().unwrap();
+            declarations.reload(&mut self.db.lock().unwrap())
+        };
+        if changed {
+            self.save()?;
+            signal(&self.changes);
+        }
+        Ok(changed)
+    }
+
     /// This Node's Replicas' states, as last read.
     pub fn states(&self) -> BTreeMap<ItemId, ReplicaState> {
         self.replicas.lock().unwrap().states.clone()
@@ -844,6 +990,18 @@ impl<T: LocalApi + Clone> Daemon<T> {
     pub fn save(&self) -> Result<(), Error> {
         self.state.save()
     }
+}
+
+/// Merges `store`, another Node's records, into `db`, and returns how many
+/// versions were left out for being from too far ahead. What this Node's
+/// config file declares wins over any other version of its records the
+/// merge brought in.
+fn merge(declarations: &Mutex<Declarations>, db: &Mutex<ConfigDb>, store: &Store) -> usize {
+    let declarations = declarations.lock().unwrap();
+    let mut db = db.lock().unwrap();
+    let rejected = db.merge(store, Timestamp::now());
+    declarations.declare(&mut db);
+    rejected
 }
 
 /// The `Host`s a request to `device`'s daemon on `port` may name: its
@@ -961,6 +1119,9 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[derive(Clone, Debug)]
 pub struct Options {
     pub state_dir: PathBuf,
+    /// This Node's config file; `config.toml` in the state directory if
+    /// none.
+    pub config_file: Option<PathBuf>,
     pub port: u16,
     pub tailscale_socket: PathBuf,
     pub pull_every: Duration,
@@ -987,7 +1148,11 @@ pub struct SyncthingOptions {
 /// changes, since its records then belong to the old one.
 pub async fn run(options: Options) -> Result<(), Error> {
     let api = Client::new(options.tailscale_socket);
-    let mut daemon = open_when_ready(api, &options.state_dir, options.port)
+    let config_file = options
+        .config_file
+        .clone()
+        .unwrap_or_else(|| options.state_dir.join(config_file::DEFAULT_NAME));
+    let mut daemon = open_when_ready(api, &options.state_dir, &config_file, options.port)
         .await?
         .with_retention(options.retention)
         .with_remote_input(if options.remote_input {
@@ -1032,6 +1197,8 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
     let mut servers = daemon.relisten().await?;
     let mut pulls = tokio::time::interval(pull_every);
     pulls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut reloads = tokio::time::interval(RELOAD_EVERY);
+    reloads.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Dropped, and so stopped, with the daemon's other tasks.
     let mut tasks = JoinSet::new();
     let changed = Arc::new(Notify::new());
@@ -1063,6 +1230,11 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
         tokio::select! {
             // An edit is applied by a round, now rather than at its time.
             _ = edited.notified() => pulls.reset_immediately(),
+            _ = reloads.tick() => match daemon.reload() {
+                Ok(true) => pulls.reset_immediately(),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error, "saving the config file's changes failed"),
+            },
             _ = changed.notified() => {
                 tokio::select! {
                     () = daemon.refresh() => {}
@@ -1131,11 +1303,12 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
 async fn open_when_ready(
     api: Client,
     state_dir: &Path,
+    config_file: &Path,
     port: u16,
 ) -> Result<Daemon<Client>, Error> {
     let mut delay = Duration::from_secs(1);
     loop {
-        match Daemon::open(api.clone(), state_dir, port).await {
+        match Daemon::open_with(api.clone(), state_dir, config_file.to_owned(), port).await {
             Err(error) if error.is_transient() => {
                 tracing::warn!(%error, "can't start yet; retrying in {}s", delay.as_secs());
                 tokio::time::sleep(delay).await;

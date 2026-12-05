@@ -15,8 +15,8 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hlc::{Clock, Hlc, Timestamp};
@@ -491,7 +491,8 @@ impl Config {
 }
 
 /// A change to one Replica.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", content = "with", rename_all = "kebab-case")]
 pub enum Change {
     /// Adds it, which starts a new Item if the Item has no other Replica.
     Add(Replica),
@@ -642,6 +643,57 @@ impl ConfigDb {
     /// Drops versions and tombstones that expired more than `window` ago.
     pub fn prune(&mut self, now: Timestamp, window: Duration) {
         self.store.prune(now, window);
+    }
+
+    /// Makes this Node's Replica records match `declared`, its config
+    /// file's Replicas, which are the source of truth for them, whatever
+    /// Problems that brings. Returns whether anything changed.
+    pub fn declare(&mut self, now: Timestamp, declared: &BTreeMap<ItemId, Replica>) -> bool {
+        let me = self.node().clone();
+        let suffix = format!("/{me}");
+        let undeclared: Vec<RecordKey> = self
+            .store
+            .records()
+            .filter(|(key, record)| {
+                key.kind == REPLICA_KIND && key.id.ends_with(&suffix) && is_live(Some(record))
+            })
+            .filter(|(key, _)| {
+                parse_replica_id(&key.id).is_ok_and(|(item, _)| !declared.contains_key(&item))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let config = self.config();
+        let mut changed = !undeclared.is_empty();
+        for key in undeclared {
+            self.delete(now, key);
+        }
+        for (item, replica) in declared {
+            let current = config
+                .items
+                .get(item)
+                .and_then(|entry| entry.replicas.get(&me));
+            if current != Some(replica) {
+                self.write(now, replica_key(*item, &me), replica);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// This Node's readable Replicas, as its config file would declare
+    /// them.
+    pub fn own_replicas(&self) -> BTreeMap<ItemId, Replica> {
+        let me = self.node();
+        self.config()
+            .items
+            .into_iter()
+            .filter_map(|(item, mut entry)| Some((item, entry.replicas.remove(me)?)))
+            .collect()
+    }
+
+    /// Whether `edits` could be made, without making them.
+    pub fn check(&self, now: Timestamp, edits: &[Edit]) -> Result<(), EditError> {
+        self.clone().apply(now, edits)
     }
 
     /// Makes `edits`, all or none. Pausing keeps the fields this version

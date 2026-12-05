@@ -1,6 +1,8 @@
 # Two Nodes on a tailnet that headscale runs: an item tracked on one is
-# replicated to the other in both directions, each Node's daemon and web UI
-# see the Fleet, and Remote Input sent from one reaches the other's kernel.
+# replicated to the other in both directions, each Node's config file
+# declares its replicas and takes edits from the other, each Node's daemon
+# and web UI see the Fleet, and Remote Input sent from one reaches the
+# other's kernel.
 { pkgs, module }:
 
 let
@@ -39,7 +41,16 @@ pkgs.testers.runNixOSTest {
       imports = [ node ];
       services.heighliner.remoteInput.enable = true;
     };
-    beta = node;
+    beta = {
+      imports = [ node ];
+      # A symlink into a checkout of the user's configuration, which
+      # doesn't hold the file yet.
+      services.heighliner.configFile = "/home/alice/heighliner.toml";
+      systemd.tmpfiles.rules = [
+        "d /home/alice/fleet 0755 alice users -"
+        "L+ /home/alice/heighliner.toml - - - - /home/alice/fleet/beta.toml"
+      ];
+    };
 
     headscale = {
       services.headscale = {
@@ -121,6 +132,26 @@ pkgs.testers.runNixOSTest {
         beta.wait_until_succeeds("grep -q hello /home/alice/docs/hello.txt", timeout=120)
         assert beta.succeed("stat -c %U /home/alice/docs/hello.txt").strip() == "alice"
 
+    with subtest("Each Node's config file declares its replicas"):
+        alpha.succeed("grep -qF 'path = \"/home/alice/docs\"' /var/lib/heighliner/config.toml")
+        beta.succeed("test -L /home/alice/heighliner.toml")
+        beta.succeed("grep -qF 'path = \"/home/alice/docs\"' /home/alice/fleet/beta.toml")
+
+    with subtest("Another Node's replica is edited in its config file"):
+        as_alice(alpha, "heighliner pause docs beta")
+        beta.succeed("grep -qx 'paused = true' /home/alice/fleet/beta.toml")
+        beta.succeed("test -L /home/alice/heighliner.toml")
+        assert beta.succeed("stat -c %U /home/alice/fleet/beta.toml").strip() == "alice"
+        status = as_alice(alpha, "heighliner status")
+        assert "beta:/home/alice/docs peer, paused" in status, status
+        # And edits to the file reach the other Node.
+        as_alice(beta, "sed -i '/^paused = true$/d' ~/fleet/beta.toml")
+        alpha.wait_until_succeeds(
+            "su - alice -c 'heighliner status'"
+            " | grep '^  beta:/home/alice/docs peer' | grep -qv paused",
+            timeout=60,
+        )
+
     with subtest("Changes go both ways"):
         as_alice(beta, "echo from beta >~/docs/reply.txt")
         alpha.wait_until_succeeds("grep -q 'from beta' /home/alice/docs/reply.txt", timeout=120)
@@ -196,5 +227,9 @@ pkgs.testers.runNixOSTest {
         )
         status = as_alice(alpha, "heighliner status")
         assert "not confirmed fully replicated" in status, status
+
+    with subtest("A Node that can't be reached can't have its replicas edited"):
+        refused = alpha.fail("su - alice -c 'heighliner pause docs beta' 2>&1")
+        assert "can't be reached" in refused, refused
   '';
 }

@@ -204,7 +204,7 @@ async fn pause_item<T: LocalApi + Clone>(
     form: Result<Form<PauseForm>, FormRejection>,
 ) -> Response {
     let (result, back_to) = match fields(form) {
-        Ok(form) => (api.pause_item(&item, form.paused), form.back),
+        Ok(form) => (api.pause_item(&item, form.paused).await, form.back),
         Err(refused) => (Err(refused), None),
     };
     let back_to = back(back_to, format!("/items/{}", percent_encode(&item)));
@@ -215,7 +215,7 @@ async fn untrack_item<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
     Path(item): Path<String>,
 ) -> Response {
-    let result = api.untrack(&item);
+    let result = api.untrack(&item).await;
     let back_to = match result {
         Ok(()) => "/".to_owned(),
         Err(_) => format!("/items/{}", percent_encode(&item)),

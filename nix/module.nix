@@ -143,6 +143,26 @@ in
       '';
     };
 
+    configFile = lib.mkOption {
+      type = lib.types.strMatching "/.+";
+      default = "${stateDir}/config.toml";
+      example = "/home/alice/fleet/laptop.toml";
+      description = ''
+        This Node's config file: the TOML file declaring the replicas it
+        holds, which is the source of truth for them. The daemon writes the
+        replicas it holds to it if it doesn't exist, rereads it when it
+        changes, and edits it when the web UI or CLI changes them, keeping
+        its comments.
+
+        It may be a symlink, for example into a checkout of your
+        configuration; edits replace what it points to by writing a new
+        file beside it and renaming that over it. So the user must be able
+        to write the file and the directory it's in, which rules out /etc
+        and /usr, read-only to the daemon. It isn't copied into the Nix
+        store, which would make it read-only.
+      '';
+    };
+
     retentionDays = lib.mkOption {
       type = lib.types.ints.between 1 36500;
       default = 30;
@@ -221,6 +241,8 @@ in
               "daemon"
               "--state-dir"
               stateDir
+              "--config-file"
+              cfg.configFile
               "--pull-every"
               cfg.pullEvery
               "--retention-days"

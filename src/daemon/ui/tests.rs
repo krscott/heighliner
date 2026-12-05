@@ -6,6 +6,7 @@ use tower::ServiceExt;
 use std::sync::Arc;
 
 use super::*;
+use crate::config::{Change, ConfigDb};
 use crate::daemon::Daemon;
 use crate::input::{RemoteInput, VirtualInput};
 use crate::model::{AbsPath, Direction, Replica, Role};
@@ -20,15 +21,12 @@ async fn daemon(dir: &std::path::Path) -> Daemon<Fake> {
 }
 
 fn track(daemon: &Daemon<Fake>, name: &str) {
-    let mut db = daemon.db().lock().unwrap();
-    let node = db.node().clone();
-    db.track(
-        Timestamp::now(),
-        ITEM,
-        &node,
-        Replica::new(AbsPath::new("/srv/docs").unwrap(), name, Role::Peer),
-    )
-    .unwrap();
+    let mut replica = Replica::new(AbsPath::new("/srv/docs").unwrap(), name, Role::Peer);
+    replica.adopt = true;
+    daemon
+        .api()
+        .edit_here(&[(ITEM, Change::Add(replica))])
+        .unwrap();
 }
 
 /// The status, headers and body of the page at `path`.
@@ -231,23 +229,12 @@ async fn a_directory_is_tracked_and_edited_through_forms() {
         .new_replica(id, AbsPath::new("/srv/nas").unwrap(), false)
         .unwrap();
 
-    // A replica elsewhere, paused, then removed, coming back to the page
-    // the button was on.
-    daemon
-        .db()
-        .lock()
-        .unwrap()
-        .add_replica(
-            Timestamp::now(),
-            id,
-            &crate::model::NodeId::new("n-nas").unwrap(),
-            nas,
-        )
-        .unwrap();
-    let back = format!("/items/{id}/replicas/n-nas");
+    // This Node's replica, paused, coming back to the page the button was
+    // on.
+    let back = format!("/items/{id}/replicas/n-laptop");
     let (code, location, _) = post_form(
         &daemon,
-        &actions::replica_paused(id, "n-nas"),
+        &actions::replica_paused(id, "n-laptop"),
         &format!("paused=true&back={}", percent_encode(&back)),
         OURS,
     )
@@ -256,17 +243,57 @@ async fn a_directory_is_tracked_and_edited_through_forms() {
         (code, location.as_deref()),
         (StatusCode::SEE_OTHER, Some(back.as_str()))
     );
-    let paused = |daemon: &Daemon<Fake>| {
+    assert!(daemon.db().lock().unwrap().config().items[&id].paused());
+
+    // A replica on a Node that has left the Fleet can only be removed.
+    let nas_node = crate::model::NodeId::new("n-nas").unwrap();
+    let mut nas_db = ConfigDb::new(nas_node.clone(), crate::record::Store::default());
+    nas_db.merge(daemon.db().lock().unwrap().store(), Timestamp::now());
+    nas_db
+        .publish(
+            Timestamp::now(),
+            crate::model::DeviceId::new(
+                "MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD",
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+    nas_db
+        .add_replica(Timestamp::now(), id, &nas_node, nas)
+        .unwrap();
+    nas_db.leave(Timestamp::now()).unwrap();
+    daemon
+        .db()
+        .lock()
+        .unwrap()
+        .merge(nas_db.store(), Timestamp::now());
+    let on_nas = |daemon: &Daemon<Fake>| {
         let config = daemon.db().lock().unwrap().config();
-        config.items[&id]
-            .replicas
-            .get(&crate::model::NodeId::new("n-nas").unwrap())
-            .map(|replica| replica.paused)
+        config.items[&id].replicas.contains_key(&nas_node)
     };
-    assert_eq!(paused(&daemon), Some(true));
+    assert!(on_nas(&daemon));
+    let (code, _, body) = post_form(
+        &daemon,
+        &actions::replica_paused(id, "n-nas"),
+        "paused=true",
+        OURS,
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("has left the Fleet"), "{body}");
+    // The item can still be resumed, leaving it out.
+    let (code, _, body) = post_form(
+        &daemon,
+        &format!("/ui/items/{id}/paused"),
+        "paused=false",
+        OURS,
+    )
+    .await;
+    assert_eq!(code, StatusCode::SEE_OTHER, "{body}");
     let (code, _, _) = post_form(&daemon, &actions::remove(id, "n-nas"), "", OURS).await;
     assert_eq!(code, StatusCode::SEE_OTHER);
-    assert_eq!(paused(&daemon), None);
+    assert!(!on_nas(&daemon));
 
     let (code, location, _) = post_form(&daemon, &actions::untrack(id), "", OURS).await;
     assert_eq!(

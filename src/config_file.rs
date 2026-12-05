@@ -1,0 +1,398 @@
+//! A Node's config file: the TOML file declaring what the Node owns, which
+//! is the source of truth for it (ADR-0008).
+//!
+//! It holds this Node's Replicas, each keyed by its Item's ID, with the
+//! settings it gives the Item:
+//!
+//! ```toml
+//! [replicas.0f8fad5b-d9cb-469f-a165-70867728950e]
+//! name = "docs"
+//! path = "~/docs"          # absolute, or under this Node's user's home
+//! role = "peer"            # source, peer or mirror
+//! excludes = ["*.tmp"]     # optional
+//! paused = false           # optional
+//! retention_days = 90      # optional; the Retention Window otherwise
+//! adopt = true             # optional; may start where files already are
+//! ```
+//!
+//! Edits keep the file's comments and ordering. A write resolves symlinks
+//! first, then writes a temporary file next to the target and renames it
+//! over the target, so the write is atomic and a symlinked file stays a
+//! symlink.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::num::NonZeroU32;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use toml_edit::{Array, DocumentMut, Item, Table, value};
+
+use crate::config::Change;
+use crate::model::{AbsPath, ExcludePattern, ItemId, Replica, Role};
+
+/// The file's name in the state directory, unless another is configured.
+pub const DEFAULT_NAME: &str = "config.toml";
+
+/// What a file the daemon writes anew starts with.
+const HEADER: &str = "\
+# This Node's heighliner config: the replicas it holds, each keyed by its
+# item's ID. heighliner edits it too, keeping comments and order.
+";
+
+/// How many symlinks resolving the file's path follows.
+const MAX_LINKS: usize = 40;
+
+/// What a config file declares.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Declared {
+    pub replicas: BTreeMap<ItemId, Replica>,
+}
+
+/// Why a config file couldn't be read, written or edited.
+#[derive(Debug)]
+pub enum Error {
+    Read {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Write {
+        path: PathBuf,
+        source: io::Error,
+    },
+    /// It isn't valid, saying where.
+    Invalid {
+        path: PathBuf,
+        error: String,
+    },
+    /// An edit adds a Replica the file already declares.
+    Declared(ItemId),
+    /// An edit changes a Replica the file doesn't declare.
+    Undeclared(ItemId),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, source } => write!(f, "can't read {}: {source}", path.display()),
+            Self::Write { path, source } => write!(f, "can't write {}: {source}", path.display()),
+            Self::Invalid { path, error } => write!(f, "{} is invalid: {error}", path.display()),
+            Self::Declared(item) => write!(
+                f,
+                "this Node's config file already declares a replica of item {item}"
+            ),
+            Self::Undeclared(item) => write!(
+                f,
+                "this Node's config file declares no replica of item {item}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A Replica as the file declares it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declaration {
+    name: String,
+    path: String,
+    role: Role,
+    #[serde(default)]
+    excludes: Vec<ExcludePattern>,
+    #[serde(default)]
+    paused: bool,
+    retention_days: Option<NonZeroU32>,
+    #[serde(default)]
+    adopt: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Contents {
+    #[serde(default)]
+    replicas: BTreeMap<String, Declaration>,
+}
+
+/// A Node's config file at `path`, where `~` in a Replica's path stands
+/// for `home`.
+#[derive(Clone, Debug)]
+pub struct ConfigFile {
+    path: PathBuf,
+    home: Option<AbsPath>,
+}
+
+impl ConfigFile {
+    pub fn new(path: PathBuf, home: Option<AbsPath>) -> Self {
+        Self { path, home }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file's text, or none if it doesn't exist.
+    pub fn read(&self) -> Result<Option<String>, Error> {
+        match fs::read_to_string(&self.path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(Error::Read {
+                path: self.path.clone(),
+                source,
+            }),
+        }
+    }
+
+    /// What `text`, the file's contents, declares.
+    pub fn parse(&self, text: &str) -> Result<Declared, Error> {
+        let invalid = |error: String| Error::Invalid {
+            path: self.path.clone(),
+            error,
+        };
+        let contents: Contents =
+            toml_edit::de::from_str(text).map_err(|e| invalid(e.to_string()))?;
+        let mut declared = Declared::default();
+        for (key, declaration) in contents.replicas {
+            let item: ItemId = key
+                .parse()
+                .ok()
+                .filter(|item: &ItemId| item.to_string() == key)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "replicas.{key}: the key must be an item ID, a lowercase UUID"
+                    ))
+                })?;
+            let path = self
+                .expand(&declaration.path)
+                .map_err(|error| invalid(format!("replicas.{key}.path: {error}")))?;
+            let mut replica = Replica::new(path, declaration.name, declaration.role);
+            replica.excludes = declaration.excludes;
+            replica.paused = declaration.paused;
+            replica.retention_days = declaration.retention_days;
+            replica.adopt = declaration.adopt;
+            declared.replicas.insert(item, replica);
+        }
+        Ok(declared)
+    }
+
+    /// `path` with a leading `~` standing for the home.
+    fn expand(&self, path: &str) -> Result<AbsPath, String> {
+        let expanded = match path.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                let home = self
+                    .home
+                    .as_ref()
+                    .ok_or("the daemon doesn't know its user's home, so ~ can't be used")?;
+                format!("{}{rest}", home.as_str())
+            }
+            _ => path.to_owned(),
+        };
+        AbsPath::new(expanded).map_err(|error| error.to_string())
+    }
+
+    /// Makes `edits` to the file, all or none, and returns what it then
+    /// declares. A missing file starts empty.
+    pub fn edit(&self, edits: &[(ItemId, Change)]) -> Result<Declared, Error> {
+        let text = self.read()?.unwrap_or_default();
+        self.edit_text(&text, edits)
+    }
+
+    /// Writes `declared` as a new file.
+    pub fn create(&self, declared: &Declared) -> Result<(), Error> {
+        let edits: Vec<(ItemId, Change)> = declared
+            .replicas
+            .iter()
+            .map(|(item, replica)| (*item, Change::Add(replica.clone())))
+            .collect();
+        self.edit_text(HEADER, &edits).map(|_| ())
+    }
+
+    /// Writes `text`, the file's contents, with `edits` made to it.
+    fn edit_text(&self, text: &str, edits: &[(ItemId, Change)]) -> Result<Declared, Error> {
+        let mut declared = self.parse(text)?;
+        let mut doc: DocumentMut =
+            text.parse()
+                .map_err(|e: toml_edit::TomlError| Error::Invalid {
+                    path: self.path.clone(),
+                    error: e.to_string(),
+                })?;
+        for (item, change) in edits {
+            let key = item.to_string();
+            match change {
+                Change::Add(replica) => {
+                    if declared.replicas.contains_key(item) {
+                        return Err(Error::Declared(*item));
+                    }
+                    let mut table = declaration(replica);
+                    // In a file with no Replicas yet, comments are at its
+                    // end, and stay above the first one.
+                    if replicas(&mut doc).is_empty() {
+                        let trailing = doc.trailing().as_str().unwrap_or_default().to_owned();
+                        if !trailing.trim().is_empty() {
+                            table.decor_mut().set_prefix(trailing);
+                            doc.set_trailing("");
+                        }
+                    }
+                    replicas(&mut doc).insert(&key, Item::Table(table));
+                    declared.replicas.insert(*item, replica.clone());
+                }
+                Change::Pause(paused) => {
+                    let replica = declared
+                        .replicas
+                        .get_mut(item)
+                        .ok_or(Error::Undeclared(*item))?;
+                    replica.paused = *paused;
+                    let entry = replicas(&mut doc)
+                        .get_mut(&key)
+                        .and_then(Item::as_table_like_mut)
+                        .ok_or(Error::Undeclared(*item))?;
+                    if *paused {
+                        entry.insert("paused", value(true));
+                    } else {
+                        entry.remove("paused");
+                    }
+                }
+                Change::Remove => {
+                    declared
+                        .replicas
+                        .remove(item)
+                        .ok_or(Error::Undeclared(*item))?;
+                    replicas(&mut doc).remove(&key);
+                }
+            }
+        }
+        let text = doc.to_string();
+        // What was written must read back as what was meant.
+        let written = self.parse(&text)?;
+        debug_assert_eq!(written, declared);
+        self.write(&text)?;
+        Ok(written)
+    }
+
+    /// Replaces the file's target with `text`, atomically, keeping the
+    /// target's permissions.
+    fn write(&self, text: &str) -> Result<(), Error> {
+        let target = resolve(&self.path).map_err(|source| Error::Write {
+            path: self.path.clone(),
+            source,
+        })?;
+        write_atomically(&target, text.as_bytes()).map_err(|source| Error::Write {
+            path: target,
+            source,
+        })
+    }
+}
+
+/// The `replicas` table, made if missing.
+fn replicas(doc: &mut DocumentMut) -> &mut dyn toml_edit::TableLike {
+    let replicas = doc.entry("replicas").or_insert_with(|| {
+        let mut table = Table::new();
+        // Shown only through its entries' headers.
+        table.set_implicit(true);
+        Item::Table(table)
+    });
+    replicas
+        .as_table_like_mut()
+        .expect("the file was read, so replicas is a table")
+}
+
+/// How `replica` is written to the file: its settings, leaving out the ones
+/// at their defaults.
+fn declaration(replica: &Replica) -> Table {
+    let mut table = Table::new();
+    table.insert("name", value(replica.name.as_str()));
+    table.insert("path", value(replica.path().as_str()));
+    table.insert("role", value(replica.role.to_string()));
+    if !replica.excludes.is_empty() {
+        let excludes: Array = replica
+            .excludes
+            .iter()
+            .map(ExcludePattern::as_str)
+            .collect();
+        table.insert("excludes", value(excludes));
+    }
+    if replica.paused {
+        table.insert("paused", value(true));
+    }
+    if let Some(days) = replica.retention_days {
+        table.insert("retention_days", value(i64::from(days.get())));
+    }
+    if replica.adopt {
+        table.insert("adopt", value(true));
+    }
+    table
+}
+
+/// `path` with its symlinks followed, so that writing replaces what it
+/// points to rather than the link. A dangling link resolves to where it
+/// points.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_owned();
+    for _ in 0..MAX_LINKS {
+        match fs::read_link(&path) {
+            Ok(target) => {
+                path = match path.parent() {
+                    Some(dir) => dir.join(target),
+                    None => target,
+                };
+            }
+            // Not a symlink, or nothing there yet.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
+                ) =>
+            {
+                return Ok(path);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(format!(
+        "more than {MAX_LINKS} symlinks to follow"
+    )))
+}
+
+/// Replaces `path` with `bytes` so that a crash leaves either the old or
+/// the new file, keeping its permissions, or making it readable by all if
+/// it is new.
+fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mode = match fs::metadata(path) {
+        Ok(metadata) => metadata.permissions().mode() & 0o7777,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0o644,
+        Err(error) => return Err(error),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("the path has no file name"))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(".heighliner-tmp");
+    let tmp = path.with_file_name(tmp_name);
+    // A file left by a crash may have other permissions, so start afresh.
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
+    // The umask may have narrowed the mode.
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

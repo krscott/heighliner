@@ -39,6 +39,12 @@ enum Command {
         /// Where the daemon keeps its state.
         #[arg(long, default_value = "/var/lib/heighliner")]
         state_dir: PathBuf,
+        /// The TOML file declaring this Node's Replicas, which the daemon
+        /// writes edits to and follows when it changes; config.toml in the
+        /// state directory if not given. Made from the Node's Replicas if
+        /// it doesn't exist.
+        #[arg(long)]
+        config_file: Option<PathBuf>,
         /// Seconds between pulls of the other Nodes' records.
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         pull_every: u64,
@@ -198,6 +204,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Daemon {
             state_dir,
+            config_file,
             pull_every,
             retention_days,
             syncthing_socket,
@@ -205,6 +212,7 @@ fn main() -> ExitCode {
             remote_input,
         } => run_daemon(daemon::Options {
             state_dir,
+            config_file,
             port,
             tailscale_socket,
             pull_every: Duration::from_secs(pull_every),

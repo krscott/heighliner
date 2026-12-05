@@ -45,8 +45,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How the latest try at one of a Backup's destinations went.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DestinationRun {
-    /// When the run that tried it started or, if it was missed, when it
-    /// was, which retries count from.
+    /// When the try there ended, which its schedule and retries count
+    /// from.
     pub at: Timestamp,
     /// Why no snapshot was taken there, if none was.
     pub error: Option<String>,
@@ -165,22 +165,14 @@ impl Runner {
     ) -> Result<Vec<Destination>, String> {
         let runs = self.state.lock().unwrap().runs.get(name).cloned();
         let runs = runs.unwrap_or_default();
-        // The destinations tried in one run share its start.
-        let mut elapsed = BTreeMap::new();
         let mut due = Vec::new();
         for destination in &backup.destinations {
             let is_due = match runs.get(destination) {
                 None => true,
                 Some(run) if run.retry_at().is_some_and(|at| at <= now) => true,
-                Some(run) => match elapsed.get(&run.at) {
-                    Some(&elapsed) => elapsed,
-                    None => {
-                        let next = schedule::next_after(&backup.schedule, run.at).await?;
-                        let is_elapsed = next.is_some_and(|next| next <= now);
-                        elapsed.insert(run.at, is_elapsed);
-                        is_elapsed
-                    }
-                },
+                Some(run) => schedule::next_after(&backup.schedule, run.at)
+                    .await?
+                    .is_some_and(|next| next <= now),
             };
             if is_due {
                 due.push(destination.clone());
@@ -201,7 +193,6 @@ impl Runner {
         tailnet: &Tailnet,
     ) -> Runs {
         tracing::info!(backup = %name, "taking a backup's snapshots");
-        let at = Timestamp::now();
         let blocked = match &backup.hook {
             _ if self.password_file.is_none() => {
                 Some("this Node has no restic password file, so it can't take snapshots".to_owned())
@@ -218,19 +209,18 @@ impl Runner {
                     Err(error) => Err(error),
                 },
             };
-            let run = self.keep(name, destination, at, taken);
+            let run = self.keep(name, destination, taken);
             tried.insert(destination.clone(), run);
         }
         tried
     }
 
-    /// Keeps that `name`'s run started `at` took a snapshot at
-    /// `destination`, missing what it says, if anything, or why it didn't.
+    /// Keeps that `name`'s try at `destination` just took a snapshot,
+    /// missing what it says, if anything, or why it didn't.
     fn keep(
         &self,
         name: &BackupName,
         destination: &Destination,
-        at: Timestamp,
         taken: Result<Option<String>, String>,
     ) -> DestinationRun {
         match &taken {
@@ -244,6 +234,7 @@ impl Runner {
         }
         let mut state = self.state.lock().unwrap();
         let runs = state.runs.entry(name.clone()).or_default();
+        let at = Timestamp::now();
         let run = match taken {
             Ok(missing) => DestinationRun {
                 at,
@@ -252,7 +243,7 @@ impl Runner {
                 failures: 0,
             },
             Err(error) => DestinationRun {
-                at: Timestamp::now(),
+                at,
                 error: Some(error),
                 missing: None,
                 failures: runs
@@ -323,7 +314,7 @@ impl Runner {
                         let output = tail(&init);
                         let hint = match output.contains("already contains keys") {
                             true => format!(
-                                "; making it stopped partway before, so delete {path} on {} and it will be made afresh",
+                                "; {path} on {} has keys but no config, as when making it stopped partway. If its snapshots directory is empty, delete it there and it will be made afresh; if not, its config was lost, so keep it and restore that from a copy",
                                 destination.node
                             ),
                             false => String::new(),
@@ -432,7 +423,7 @@ async fn run_hook(hook: &str) -> Result<(), String> {
             group.kill();
             status
         };
-        let (status, stdout, stderr) = tokio::join!(wait, read_all(stdout), read_all(stderr));
+        let (status, stdout, stderr) = tokio::join!(wait, read_tail(stdout), read_tail(stderr));
         status.map(|status| Output {
             status,
             stdout,
@@ -460,13 +451,20 @@ async fn run_hook(hook: &str) -> Result<(), String> {
     }
 }
 
-/// All that `pipe` gives, if there is one.
-async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
-    let mut read = Vec::new();
+/// The end of what `pipe` gives, if there is one, as much as [`tail`]
+/// keeps, so a hook that writes a dump to its output isn't held in memory.
+async fn read_tail(pipe: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
+    // A character takes up to 4 bytes.
+    const KEPT: usize = KEPT_OUTPUT * 4;
+    let mut kept = Vec::new();
     if let Some(mut pipe) = pipe {
-        let _ = pipe.read_to_end(&mut read).await;
+        let mut read = [0; 8192];
+        while let Ok(n @ 1..) = pipe.read(&mut read).await {
+            kept.extend_from_slice(&read[..n]);
+            kept.drain(..kept.len().saturating_sub(KEPT));
+        }
     }
-    read
+    kept
 }
 
 /// Where the receiver of `destination`, which may be this Node, serves its
@@ -630,13 +628,15 @@ mod tests {
 
         let runner = Runner::open(&state, Some(password), as_alpha.port()).unwrap();
         let name = BackupName::new("docs").unwrap();
-        let backup = Backup::new(
+        let mut backup = Backup::new(
             vec![abs(&data)],
             vec![
                 format!("nas:{dest}").parse().unwrap(),
                 "laptop:/b".parse().unwrap(),
             ],
         );
+        // Past, so only first tries and retries are due.
+        backup.schedule = "2000-01-01".into();
         let (nas, laptop) = (
             backup.destinations[0].clone(),
             backup.destinations[1].clone(),
@@ -891,6 +891,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the hook's sleep outlived it");
+    }
+
+    #[tokio::test]
+    async fn only_the_end_of_a_hooks_output_is_kept() {
+        let mut output = vec![b'a'; 100_000];
+        output.extend_from_slice(b"the end");
+        let kept = read_tail(Some(output.as_slice())).await;
+        assert_eq!(kept.len(), KEPT_OUTPUT * 4);
+        assert!(kept.ends_with(b"the end"));
     }
 
     #[tokio::test]

@@ -193,19 +193,23 @@ made again, since either may be on a disk that isn't mounted. So name a
 directory on the disk, not its mount point, and don't have it made at boot, as
 `systemd.tmpfiles.rules` would. To start a repository afresh where one is gone,
 take its Destination out of the Node's Backups for a few minutes, then put it
-back. If making a repository stopped partway, restic refuses to make it again,
-saying it "already contains keys"; delete that repository's directory on the
-Receiver. The Receiver marks each repository with a `.heighliner-repository`
-file, and snapshots leave out directories holding one, so no Node backs up the
-repositories it keeps, even once no Backup sends to them.
+back. A repository with keys but no `config`, as when making it stopped
+partway, can't be made again: restic says it "already contains keys". If its
+`snapshots` directory is empty, delete the repository's directory on the
+Receiver. If not, its `config` was lost: keep the repository, and restore
+`config` from a copy of the disk. The Receiver marks each repository with a
+`.heighliner-repository` file, and snapshots leave out directories holding one,
+so no Node backs up the repositories it keeps, even once no Backup sends to
+them.
 
 A Backup first runs as soon as it's declared, then at each Destination whenever
 its schedule has come due since it last ran there, so a Node that was off
 catches up when it starts. A Destination added later is tried at once. A
 Destination missed is tried again a minute later, then after twice as long each
-time, up to an hour. If the hook fails, or takes over an hour, no snapshot is
-taken. Whatever the hook started is stopped when it exits or is stopped. A run
-whose Backup is changed or removed is stopped. Each snapshot is tagged
+time, up to an hour. If the hook fails or takes over an hour, no snapshot is
+taken. When the hook exits, takes over an hour, or its run is stopped, whatever
+it started in its process group is stopped too. A run whose Backup is changed
+or removed is stopped. Each snapshot is tagged
 `heighliner-backup=<name>` and has the Node's ID as its host. The daemon logs
 each run.
 

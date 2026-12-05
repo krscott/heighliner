@@ -222,9 +222,10 @@ kept, and a snapshot any level keeps is kept, a snapshot missing files too. A
 Backup without `keep` keeps 30 daily and 12 monthly snapshots. Only the Receiver
 deletes snapshots: once a day, and soon after a Backup's `keep` changes, it runs
 `restic forget` on each repository it keeps, for each Backup by its tag, then
-`restic prune` if any snapshot was forgotten. First it removes stale locks, such
-as those of a snapshot that was stopped; a repository locked by a running
-snapshot is tried again a little later. While a Backup's record can't be read,
+`restic prune` if any snapshot was forgotten. First it removes the locks no
+restic has written for half an hour, such as those of a snapshot that was
+stopped, since restic rewrites its own every few minutes; a repository locked by
+a running snapshot is tried again a little later. While a Backup's record can't be read,
 as one written by a newer version may not be, it applies no retention, since
 that Backup's `keep` may keep more than the last one it saw. Levels count
 periods that have snapshots, not time, so a removed Backup's snapshots stay as
@@ -273,9 +274,11 @@ restic restore latest --tag heighliner-backup=docs --target /tmp/restore \
 need. `restic ls latest --tag heighliner-backup=docs` lists a snapshot's files,
 and `restic dump` writes one to stdout.
 
-Otherwise, as when the Node is gone, run restic on the Receiver, as root or
-heighliner's user, with `RESTIC_REPOSITORY=/srv/backups/<node ID>`, and copy the
-restored files to where they belong. No other Node can read the repository
+Otherwise, as when the Node is gone, run restic on the Receiver as heighliner's
+user (`services.heighliner.user`, as with `sudo -u <user>`), with
+`RESTIC_REPOSITORY=/srv/backups/<node ID>`, and copy the restored files to where
+they belong. As another user, restic would leave files in the repository that
+heighliner can't read. No other Node can read the repository
 through the Receiver.
 
 ## Partition limits

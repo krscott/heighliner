@@ -96,7 +96,7 @@ async fn retention_forgets_each_backups_snapshots_by_its_own_keep() {
         ),
     ]);
     let now = Timestamp::now();
-    retention.apply_due(now, || declared.clone()).await;
+    retention.apply_due(now, || Some(declared.clone())).await;
     let mut left = tags(&path, &password).await;
     left.sort();
     assert_eq!(
@@ -128,10 +128,14 @@ async fn retention_forgets_each_backups_snapshots_by_its_own_keep() {
         BTreeMap::from([(photos.clone(), keep_last(1))]),
     )]));
     assert!(retention.runs().is_empty());
+    // Nothing is applied while the declared `keep`s can't all be read.
+    retention.apply_due(now, || None).await;
+    assert!(retention.runs().is_empty());
+    assert_eq!(tags(&path, &password).await.len(), 3);
 
     // Kept, and read back by the next Retention, which has no password.
     let reopened = Retention::open(&state, None).unwrap();
-    reopened.apply_due(now, BTreeMap::new).await;
+    reopened.apply_due(now, || Some(BTreeMap::new())).await;
     let failed = reopened.runs()[&repository].clone();
     let error = failed.error.as_deref().unwrap();
     assert!(error.contains("no restic password file"), "{error}");
@@ -178,7 +182,13 @@ async fn retention_removes_locks_left_by_a_stopped_restic() {
     );
     taking.stdin(std::process::Stdio::piped());
     let mut taking = taking.spawn().unwrap();
-    while fs::read_dir(path.join("locks")).unwrap().count() == 0 {
+    // Once it has written its lock, named by its ID, not a temporary name.
+    let locked = || {
+        fs::read_dir(path.join("locks"))
+            .unwrap()
+            .any(|lock| lock.unwrap().file_name().len() == 64)
+    };
+    while !locked() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     taking.kill().await.unwrap();
@@ -186,9 +196,21 @@ async fn retention_removes_locks_left_by_a_stopped_restic() {
     let repository = AbsPath::new(path.to_str().unwrap()).unwrap();
     let retention = Retention::open(&state, Some(password.clone())).unwrap();
     let declared = BTreeMap::from([(repository.clone(), BTreeMap::from([(docs, keep_last(1))]))]);
+    // Written lately, the lock may be a running restic's, so it is kept,
+    // and retention is tried again later.
     retention
-        .apply_due(Timestamp::now(), || declared.clone())
+        .apply_due(Timestamp::now(), || Some(declared.clone()))
         .await;
+    assert!(retention.runs().is_empty());
+    assert_eq!(tags(&path, &password).await.len(), 2);
+    // Unwritten for half an hour, it is a stopped restic's.
+    let long_ago = std::time::SystemTime::now() - STALE_LOCK_AGE;
+    for lock in fs::read_dir(path.join("locks")).unwrap() {
+        let lock = fs::File::open(lock.unwrap().path()).unwrap();
+        lock.set_modified(long_ago).unwrap();
+    }
+    let later = Timestamp::now().saturating_add(BUSY_RETRY_AFTER);
+    retention.apply_due(later, || Some(declared.clone())).await;
     let run = retention.runs()[&repository].clone();
     assert_eq!(run.error, None);
     assert_eq!(tags(&path, &password).await.len(), 1);

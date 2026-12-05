@@ -42,6 +42,15 @@ const APPLY_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 /// The exit code with which restic says it couldn't lock the repository.
 const LOCKED: i32 = 11;
 
+/// The exit codes with which restic says it found no repository, or
+/// couldn't open it with the password, so it forgot nothing.
+const UNOPENED: [i32; 2] = [10, 12];
+
+/// How long since a lock was last written it is taken to be left by a
+/// restic that was stopped: restic rewrites its own every 5 minutes, and
+/// takes one 30 minutes old to be stale.
+const STALE_LOCK_AGE: Duration = Duration::from_secs(30 * 60);
+
 /// How retention was last applied in a repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionRun {
@@ -164,11 +173,13 @@ impl Retention {
 
     /// Applies retention in each repository it is due in at `now`, with the
     /// `keep` each Backup sending there declares as `declared` gives it just
-    /// before, so a `keep` changed meanwhile isn't applied as it was. One
-    /// that doesn't exist, perhaps on a disk that isn't mounted, is left
-    /// for later.
-    pub async fn apply_due(&self, now: Timestamp, declared: impl Fn() -> Declared) {
-        self.learn(declared());
+    /// before, so a `keep` changed meanwhile isn't applied as it was; when
+    /// it gives none, as when a `keep` can't be read, it stops. A
+    /// repository that doesn't exist, perhaps on a disk that isn't mounted,
+    /// is left for later.
+    pub async fn apply_due(&self, now: Timestamp, declared: impl Fn() -> Option<Declared>) {
+        let Some(first) = declared() else { return };
+        self.learn(first);
         let paths: Vec<AbsPath> = self
             .state
             .lock()
@@ -182,7 +193,8 @@ impl Retention {
                 continue;
             }
             // Learnt again, since applying the last one may have taken long.
-            self.learn(declared());
+            let Some(declared) = declared() else { return };
+            self.learn(declared);
             let Some(keep) = self.due_keep(&path, now) else {
                 continue;
             };
@@ -279,10 +291,20 @@ impl Retention {
         keep: &BTreeMap<BackupName, Keep>,
     ) -> Result<bool, Failure> {
         // On a thread of its own, since a hung disk hangs it.
-        let config = Path::new(path.as_str()).join("config");
-        let exists = tokio::task::spawn_blocking(move || config.is_file()).await;
-        if !exists.unwrap_or(false) {
-            return Ok(false);
+        let repository = PathBuf::from(path.as_str());
+        let found = tokio::task::spawn_blocking(move || {
+            if !repository.join("config").is_file() {
+                return Ok(false);
+            }
+            remove_stale_locks(&repository.join("locks")).map(|()| true)
+        })
+        .await;
+        match found {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) | Err(_) => return Ok(false),
+            Ok(Err(error)) => {
+                return Err(Failure::Error(format!("can't remove stale locks: {error}")));
+            }
         }
         let Some(password_file) = &self.password_file else {
             return Err(Failure::Error(
@@ -304,13 +326,6 @@ impl Retention {
                 _ => Failure::Error(format!("{what}: {said}")),
             }
         };
-        // Only stale locks: those not refreshed for 30 minutes, or of a
-        // process on this machine that is gone. A running snapshot keeps
-        // its own.
-        let output = restic(&["unlock"]).await.map_err(Failure::Error)?;
-        if !output.status.success() {
-            return Err(failed(&output, "removing stale locks"));
-        }
         // Kept first, since a forget cut short may have forgotten some.
         let pruning_due = self.unpruned(path);
         self.set_unpruned(path, true);
@@ -334,7 +349,10 @@ impl Retention {
                     Failure::Error(error) => errors.push(error),
                 }
                 // It may have forgotten some before failing.
-                forgot = true;
+                forgot |= !output
+                    .status
+                    .code()
+                    .is_some_and(|code| UNOPENED.contains(&code));
                 continue;
             }
             forgot |= forgot_any(&output.stdout);
@@ -347,10 +365,14 @@ impl Retention {
         }
         if self.unpruned(path) {
             let output = restic(&["prune"]).await.map_err(Failure::Error)?;
-            if !output.status.success() {
-                return Err(failed(&output, "pruning"));
+            match output.status.success() {
+                true => self.set_unpruned(path, false),
+                false => match failed(&output, "pruning") {
+                    locked @ Failure::Locked(_) if errors.is_empty() => return Err(locked),
+                    Failure::Locked(error) => errors.push(format!("pruning: {error}")),
+                    Failure::Error(error) => errors.push(error),
+                },
             }
-            self.set_unpruned(path, false);
         }
         match errors.is_empty() {
             true => Ok(true),
@@ -382,6 +404,29 @@ impl Retention {
             tracing::warn!(%error, path = %self.state_file.display(), "can't save backups' retention");
         }
     }
+}
+
+/// Removes the locks in `locks`, a repository's, that no restic has written
+/// for [`STALE_LOCK_AGE`], by this machine's clock, whichever machine took
+/// them, so that a running restic keeps its own.
+fn remove_stale_locks(locks: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(locks) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
+        if age >= STALE_LOCK_AGE {
+            tracing::info!(lock = %entry.path().display(), "removing a stale restic lock");
+            match fs::remove_file(entry.path()) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What restic said on failing: with `--json`, the message of the error it

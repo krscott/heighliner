@@ -255,20 +255,28 @@ impl Runner {
                     Err(error) => Err(error),
                 },
             };
-            let run = self.keep(name, destination, taken);
+            let next_due = match taken {
+                Ok(_) => schedule::next_after(&backup.schedule, Timestamp::now())
+                    .await
+                    .ok()
+                    .flatten(),
+                Err(_) => None,
+            };
+            let run = self.keep(name, destination, taken, next_due);
             tried.insert(destination.clone(), run);
         }
         tried
     }
 
     /// Keeps that `name`'s try at `destination` just took a snapshot,
-    /// missing what it says, if anything, or why it didn't. When the next
-    /// is due is kept by [`Runner::due`].
+    /// missing what it says, if anything, after which the next is due at
+    /// `next_due`, or why it didn't.
     fn keep(
         &self,
         name: &BackupName,
         destination: &Destination,
         taken: Result<Option<String>, String>,
+        next_due: Option<Timestamp>,
     ) -> DestinationRun {
         match &taken {
             Ok(None) => tracing::info!(backup = %name, %destination, "took a snapshot"),
@@ -290,7 +298,7 @@ impl Runner {
                 missing,
                 failures: 0,
                 snapshot_at: Some(at),
-                next_due: None,
+                next_due,
             },
             Err(error) => DestinationRun {
                 at,

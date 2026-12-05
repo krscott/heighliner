@@ -74,6 +74,9 @@ pub struct Backups {
     retention: retention::Retention,
     /// Why this Node can't tell when some of its Backups are due.
     unscheduled: Mutex<BTreeMap<BackupName, String>>,
+    /// Whether this Node has pulled the records of the Nodes it could
+    /// reach, so that it knows a `keep` changed while it was down.
+    pulled: tokio::sync::watch::Sender<bool>,
 }
 
 impl Backups {
@@ -87,7 +90,14 @@ impl Backups {
             receiver: Arc::new(receiver::Receiver::new(state_dir.to_owned())),
             retention: retention::Retention::open(state_dir, password_file)?,
             unscheduled: Mutex::default(),
+            pulled: tokio::sync::watch::Sender::new(false),
         })
+    }
+
+    /// Says that this Node has pulled the records of the Nodes it could
+    /// reach.
+    pub fn pulled(&self) {
+        self.pulled.send_replace(true);
     }
 
     /// How this Node's part in Backups goes.
@@ -222,22 +232,19 @@ impl Backups {
     }
 
     /// Applies Backups' retention in the repositories this Node keeps, as
-    /// it comes due, until dropped. It waits while a Backup's record can't
-    /// be read, since that Backup's `keep` may keep more than the last one
-    /// seen, and it can't be told where it sends.
+    /// it comes due, until dropped. It starts once this Node has pulled
+    /// the records of the Nodes it could reach, so that a `keep` changed
+    /// while it was down isn't applied as it was. It waits while a
+    /// Backup's record can't be read, since that Backup's `keep` may keep
+    /// more than the last one seen, and it can't be told where it sends.
     pub async fn retain<T: LocalApi>(&self, api: &T, db: &Mutex<ConfigDb>) {
+        let _ = self.pulled.subscribe().wait_for(|pulled| *pulled).await;
         let mut checks = tokio::time::interval(RETENTION_CHECK_EVERY);
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut waiting = false;
         loop {
             checks.tick().await;
-            let unreadable = {
-                let config = db.lock().unwrap().config();
-                config
-                    .unreadable_backups
-                    .iter()
-                    .any(|node| !config.departed.contains(node))
-            };
+            let unreadable = has_unreadable_backups(&db.lock().unwrap().config());
             if unreadable != waiting {
                 waiting = unreadable;
                 match waiting {
@@ -262,11 +269,21 @@ impl Backups {
             };
             let declared = || {
                 let db = db.lock().unwrap();
-                receiver::kept(&db.config(), db.node(), &me.name)
+                let config = db.config();
+                (!has_unreadable_backups(&config))
+                    .then(|| receiver::kept(&config, db.node(), &me.name))
             };
             self.retention.apply_due(Timestamp::now(), declared).await;
         }
     }
+}
+
+/// Whether a Node in the Fleet has a Backup whose record can't be read.
+fn has_unreadable_backups(config: &crate::config::Config) -> bool {
+    config
+        .unreadable_backups
+        .iter()
+        .any(|node| !config.departed.contains(node))
 }
 
 /// The tag on every snapshot a Backup takes, naming it, so that a

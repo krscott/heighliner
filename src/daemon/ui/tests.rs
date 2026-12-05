@@ -53,6 +53,7 @@ async fn home_shows_the_nodes_and_data_the_items() {
     assert!(home.contains("this Node"), "{home}");
     assert!(home.contains("<script src=\"/ui/live.js\" defer>"));
     assert!(home.contains("<script src=\"/ui/bar.js\" defer>"));
+    assert!(home.contains("<body data-kind=\"live\">"), "{home}");
     assert!(!home.contains("docs"), "{home}");
 
     let (code, _, data) = get_page(&daemon, ITEMS).await;
@@ -236,13 +237,13 @@ async fn alerts_say_when_conflicts_cant_be_read() {
             "{body}"
         );
         // The sidebar counts them only when it is fetched.
-        assert!(!body.contains("title=\"Alerts\""), "{body}");
+        assert!(!body.contains("title=\"1 alert\""), "{body}");
     }
     let (code, _, menu) = get_page(&daemon, bar::APP_MENU).await;
     assert_eq!(code, StatusCode::OK);
     assert!(
         menu.contains(
-            "<a href=\"/items\">Data</a><span class=\"badge warn\" title=\"Alerts\">1</span>"
+            "<a href=\"/items\">Data <span class=\"badge warn\" title=\"1 alert\">1</span></a>"
         ),
         "{menu}"
     );
@@ -637,6 +638,9 @@ async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
     assert!(controls.contains("<script src=\"/ui/bar.js\" defer>"));
     assert!(controls.contains("class=\"touchpad\""), "{controls}");
     assert!(controls.contains("interactive-widget=resizes-content"));
+    // Its kind, which tells live.js to load it afresh in place of the page
+    // saying Remote Input is off.
+    assert!(controls.contains("<body data-kind=\"controls\">"), "{controls}");
     assert!(controls.contains("popovertarget=\"apps\""), "{controls}");
     assert!(controls.contains("popovertarget=\"nodes\""), "{controls}");
     assert!(

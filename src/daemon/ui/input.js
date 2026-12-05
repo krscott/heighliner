@@ -56,12 +56,14 @@
     if (socket || document.hidden) {
       return;
     }
-    show("connecting", "Connecting");
     const url = new URL(remote.dataset.socket, location.href);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     const opened = new WebSocket(url);
     socket = opened;
+    let connected = false;
     opened.addEventListener("open", () => {
+      connected = true;
+      pageChecked = false;
       // What was typed while disconnected never arrived, and the daemon
       // released what the last connection held.
       forget();
@@ -79,10 +81,6 @@
         // Not an answer this page knows.
       }
     });
-    let connected = false;
-    opened.addEventListener("open", () => {
-      connected = true;
-    });
     opened.addEventListener("close", () => {
       if (socket !== opened) {
         return;
@@ -98,17 +96,31 @@
     });
   }
 
+  // Whether the page was found to be the same kind since the last
+  // connection, and whether it is being checked.
+  let pageChecked = false;
+  let checking = false;
+
   // Loads the page afresh if it is now another kind, such as one saying
-  // why this Node takes no Remote Input.
+  // why this Node takes no Remote Input. It is checked once per run of
+  // refusals the daemon answers.
   async function reloadIfChanged() {
+    if (pageChecked || checking) {
+      return;
+    }
+    checking = true;
     try {
       const response = await fetch(location.href);
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
-      if (response.ok && page.body.className !== document.body.className) {
+      if (response.ok && page.body.dataset.kind !== document.body.dataset.kind) {
         location.reload();
+      } else {
+        pageChecked = true;
       }
     } catch {
-      // The daemon can't be reached; trying again says so.
+      // The daemon can't be reached; it is checked at the next refusal.
+    } finally {
+      checking = false;
     }
   }
 
@@ -120,6 +132,7 @@
       socket = null;
       closing?.close();
     } else {
+      show("connecting", "Connecting");
       connect();
     }
   });
@@ -527,5 +540,6 @@
     });
   }
 
+  show("connecting", "Connecting");
   connect();
 })();

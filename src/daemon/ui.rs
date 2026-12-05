@@ -124,7 +124,8 @@ async fn events<T: LocalApi + Clone>(
 }
 
 /// What a page is, which decides what its head loads and how its
-/// content sits under the bar.
+/// content sits under the bar. Its body names it, so that a page's script
+/// can tell when the page at its address has become another kind.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     /// It keeps itself current.
@@ -134,6 +135,16 @@ enum Kind {
     Outcome,
     /// Remote Input's controls, which fill the screen.
     Controls,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Live => "live",
+            Kind::Outcome => "outcome",
+            Kind::Controls => "controls",
+        }
+    }
 }
 
 /// A page titled `title`, at `place`, which keeps itself current.
@@ -200,7 +211,7 @@ fn any_page(
                     Kind::Controls => { script src="/ui/input.js" defer {} }
                 }
             }
-            body.remote-page[controls] {
+            body data-kind=(kind.name()) {
                 header { (bar::bar(status, port, place)) }
                 main { (content) }
             }

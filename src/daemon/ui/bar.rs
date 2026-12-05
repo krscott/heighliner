@@ -255,8 +255,11 @@ fn app_menu(here: Option<App>, alerts: &[Alert]) -> Markup {
                 li {
                     a href=(app.href()) aria-current=[(Some(app) == here).then_some("page")] {
                         (app.name())
+                        @if count > 0 {
+                            @let alerts = if count == 1 { "alert" } else { "alerts" };
+                            " " span.badge.warn title={ (count) " " (alerts) } { (count) }
+                        }
                     }
-                    @if count > 0 { span.badge.warn title="Alerts" { (count) } }
                 }
             }
         }

@@ -299,7 +299,7 @@ form.stack button {
 /* KB/M's page of controls, which fills the screen, or what of it the
    phone's keyboard leaves, and never scrolls: the touchpad takes what the
    rest doesn't. */
-.remote-page {
+[data-kind="controls"] {
   display: flex;
   flex-direction: column;
   height: 100vh;
@@ -309,7 +309,7 @@ form.stack button {
 }
 
 /* The controls, under the bar. */
-.remote-page main {
+[data-kind="controls"] main {
   flex: 1;
   min-height: 0;
   display: flex;
@@ -479,7 +479,9 @@ form.stack button {
 
 #apps a {
   flex: 1;
-  display: block;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
   padding: 0.75rem 0.5rem;
   text-decoration: none;
 }

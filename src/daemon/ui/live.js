@@ -27,14 +27,18 @@
     show("lost", "Lost touch with this Node's daemon; this is what it last showed");
   }
 
-  // The bar's Back, or Apps, and its menu of Nodes, unless that is open.
+  // The bar's Back, which keeps focus, and its menu of Nodes, unless that
+  // is open. A page's Back never turns into Apps, nor Apps into Back.
   function swapBar(page) {
-    for (const id of ["up", "nodes"]) {
-      const shown = document.getElementById(id);
-      const next = page.getElementById(id);
-      if (next && next.outerHTML !== shown.outerHTML && !shown.matches(":popover-open")) {
-        shown.replaceWith(next);
-      }
+    const up = document.getElementById("up");
+    const href = page.getElementById("up")?.getAttribute("href");
+    if (href && href !== up.getAttribute("href")) {
+      up.setAttribute("href", href);
+    }
+    const nodes = document.getElementById("nodes");
+    const next = page.getElementById("nodes");
+    if (next && next.innerHTML !== nodes.innerHTML && !nodes.matches(":popover-open")) {
+      nodes.innerHTML = next.innerHTML;
     }
   }
 
@@ -73,7 +77,7 @@
       const main = document.querySelector("main");
       // The page became another kind, such as KB/M's controls once Remote
       // Input is on, which is loaded afresh.
-      if (response.ok && page.body.className !== document.body.className) {
+      if (response.ok && page.body.dataset.kind !== document.body.dataset.kind) {
         location.reload();
         return;
       }

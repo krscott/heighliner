@@ -1138,7 +1138,14 @@ async fn edits_go_to_the_node_that_owns_the_replica() {
     fs::write(config_file(b_dir.path()), text).unwrap();
     settle(&b);
     drop(b_servers);
-    tokio::task::yield_now().await;
+    // Until its listener has closed, a connection would still be taken,
+    // and then dropped.
+    while tokio::net::TcpStream::connect(("127.0.0.2", port))
+        .await
+        .is_ok()
+    {
+        tokio::task::yield_now().await;
+    }
     let refused = a
         .api()
         .pause_replica("docs", "127.0.0.2", false)

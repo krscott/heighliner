@@ -1351,16 +1351,18 @@ fn backups_show_how_they_went_and_their_problems() {
     use crate::backup::{Backup, BackupName, BackupStates};
 
     let node = |id: &str| NodeId::new(id).unwrap();
-    let (alpha, nas, gone, old) = (
+    let (alpha, nas, gone, old, away) = (
         node("n-alpha"),
         node("n-nas"),
         node("n-gone"),
         node("n-old"),
+        node("n-away"),
     );
     let names = BTreeMap::from([
         (alpha.clone(), "alpha".to_owned()),
         (nas.clone(), "nas".to_owned()),
         (old.clone(), "old".to_owned()),
+        (away.clone(), "away".to_owned()),
     ]);
     let name = |name: &str| BackupName::new(name).unwrap();
     let backup = |destinations: &[&str]| {
@@ -1379,10 +1381,12 @@ fn backups_show_how_they_went_and_their_problems() {
             (name("stale"), backup(&["nas:/b"])),
         ]),
     );
-    config.backups.insert(
-        old.clone(),
-        BTreeMap::from([(name("docs"), backup(&["nas:/b"]))]),
-    );
+    for node in [&old, &away] {
+        config.backups.insert(
+            node.clone(),
+            BTreeMap::from([(name("docs"), backup(&["nas:/b"]))]),
+        );
+    }
     config.backups.insert(
         gone.clone(),
         BTreeMap::from([(name("docs"), backup(&["nas:/b"]))]),
@@ -1469,6 +1473,18 @@ fn backups_show_how_they_went_and_their_problems() {
     remote
         .states
         .insert(old.clone(), (at, protocol::NodeStates::default()));
+    // A Node that is off, whose snapshot was recent when it was last read.
+    let away_states = protocol::NodeStates {
+        states: BTreeMap::new(),
+        backups: Some(BackupStates {
+            runs: BTreeMap::from([(
+                name("docs"),
+                BTreeMap::from([("nas:/b".parse().unwrap(), ok.clone())]),
+            )]),
+            ..BackupStates::default()
+        }),
+    };
+    remote.states.insert(away.clone(), (at, away_states));
 
     let (backups, problems) =
         api::backup_status(&config, &alpha, Some(&mine), &remote, &names, now);
@@ -1498,6 +1514,7 @@ fn backups_show_how_they_went_and_their_problems() {
             ("n-alpha", "new"),
             ("n-alpha", "slow"),
             ("n-alpha", "stale"),
+            ("n-away", "docs"),
             ("n-old", "docs"),
         ]
     );
@@ -1517,7 +1534,7 @@ fn backups_show_how_they_went_and_their_problems() {
         Some("permission denied")
     );
     assert!(backups[0].departed);
-    let unsaid = &backups[7];
+    let unsaid = &backups[8];
     assert_eq!((unsaid.read_at, unsaid.reported), (Some(at), false));
 
     // Another Node's Backups are shown as last read, and a Node never read

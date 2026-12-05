@@ -74,9 +74,6 @@ pub struct Backups {
     retention: retention::Retention,
     /// Why this Node can't tell when some of its Backups are due.
     unscheduled: Mutex<BTreeMap<BackupName, String>>,
-    /// Whether a round has pulled the other Nodes' records, so that the
-    /// `keep` this Node knows is current.
-    pulled: tokio::sync::watch::Sender<bool>,
 }
 
 impl Backups {
@@ -90,13 +87,7 @@ impl Backups {
             receiver: Arc::new(receiver::Receiver::new(state_dir.to_owned())),
             retention: retention::Retention::open(state_dir, password_file)?,
             unscheduled: Mutex::default(),
-            pulled: tokio::sync::watch::Sender::new(false),
         })
-    }
-
-    /// Says that a round has pulled the other Nodes' records.
-    pub fn pulled(&self) {
-        self.pulled.send_replace(true);
     }
 
     /// How this Node's part in Backups goes.
@@ -231,15 +222,36 @@ impl Backups {
     }
 
     /// Applies Backups' retention in the repositories this Node keeps, as
-    /// it comes due, until dropped. It starts once a round has pulled the
-    /// other Nodes' records, so that a `keep` changed while this Node was
-    /// away isn't applied as it was.
+    /// it comes due, until dropped. It waits while a Backup's record can't
+    /// be read, since that Backup's `keep` may keep more than the last one
+    /// seen, and it can't be told where it sends.
     pub async fn retain<T: LocalApi>(&self, api: &T, db: &Mutex<ConfigDb>) {
-        let _ = self.pulled.subscribe().wait_for(|pulled| *pulled).await;
         let mut checks = tokio::time::interval(RETENTION_CHECK_EVERY);
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut waiting = false;
         loop {
             checks.tick().await;
+            let unreadable = {
+                let config = db.lock().unwrap().config();
+                config
+                    .unreadable_backups
+                    .iter()
+                    .any(|node| !config.departed.contains(node))
+            };
+            if unreadable != waiting {
+                waiting = unreadable;
+                match waiting {
+                    true => tracing::warn!(
+                        "a backup's record can't be read; applying no retention until it can"
+                    ),
+                    false => tracing::info!(
+                        "every backup's record can be read; applying retention again"
+                    ),
+                }
+            }
+            if waiting {
+                continue;
+            }
             // Destinations name Nodes by machine name, which can change.
             let me = match api.this_device().await {
                 Ok(me) => me,
@@ -250,7 +262,7 @@ impl Backups {
             };
             let declared = || {
                 let db = db.lock().unwrap();
-                Some(receiver::kept(&db.config(), db.node(), &me.name))
+                receiver::kept(&db.config(), db.node(), &me.name)
             };
             self.retention.apply_due(Timestamp::now(), declared).await;
         }

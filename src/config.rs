@@ -395,6 +395,9 @@ pub struct Config {
     pub nodes: BTreeMap<NodeId, NodeInfo>,
     /// Each Node's Backups.
     pub backups: BTreeMap<NodeId, BTreeMap<BackupName, Backup>>,
+    /// The Nodes with a Backup whose record can't be read, as one written
+    /// by a newer version may not be.
+    pub unreadable_backups: BTreeSet<NodeId>,
     /// Departed Nodes, which have left the Fleet; none syncs with them.
     pub departed: BTreeSet<NodeId>,
     pub problems: Vec<Problem>,
@@ -466,7 +469,10 @@ impl Config {
                         Some(Ok(backup)) => {
                             config.backups.entry(node).or_default().insert(name, backup);
                         }
-                        Some(Err(e)) => config.problems.push(unreadable(e)),
+                        Some(Err(e)) => {
+                            config.unreadable_backups.insert(node);
+                            config.problems.push(unreadable(e));
+                        }
                         None => {}
                     }
                 }

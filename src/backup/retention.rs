@@ -167,10 +167,8 @@ impl Retention {
     /// before, so a `keep` changed meanwhile isn't applied as it was. One
     /// that doesn't exist, perhaps on a disk that isn't mounted, is left
     /// for later.
-    pub async fn apply_due(&self, now: Timestamp, declared: impl Fn() -> Option<Declared>) {
-        if let Some(declared) = declared() {
-            self.learn(declared);
-        }
+    pub async fn apply_due(&self, now: Timestamp, declared: impl Fn() -> Declared) {
+        self.learn(declared());
         let paths: Vec<AbsPath> = self
             .state
             .lock()
@@ -184,9 +182,7 @@ impl Retention {
                 continue;
             }
             // Learnt again, since applying the last one may have taken long.
-            if let Some(declared) = declared() {
-                self.learn(declared);
-            }
+            self.learn(declared());
             let Some(keep) = self.due_keep(&path, now) else {
                 continue;
             };
@@ -198,11 +194,13 @@ impl Retention {
                         APPLY_TIMEOUT.as_secs() / 3600
                     )))
                 });
+            if !matches!(applied, Err(Failure::Locked(_))) {
+                self.busy.lock().unwrap().remove(&path);
+            }
             let error = match applied {
                 Ok(false) => continue,
                 Ok(true) => {
                     tracing::info!(repository = %path, "applied backups' retention");
-                    self.busy.lock().unwrap().remove(&path);
                     None
                 }
                 Err(Failure::Locked(error)) => {
@@ -274,6 +272,7 @@ impl Retention {
     /// Applies `keep`, each Backup's, in the repository at `path`, then
     /// prunes it if any snapshot was forgotten, here or by a try cut short,
     /// and says whether it could: not if there's no repository there.
+    /// Locks left by restic runs that were stopped are removed first.
     async fn apply(
         &self,
         path: &AbsPath,
@@ -298,11 +297,27 @@ impl Retention {
                 &self.cache_dir,
             ))
         };
-        let failed = |output: &std::process::Output, what: &str| match output.status.code() {
-            Some(LOCKED) => Failure::Locked(tail(output)),
-            _ => Failure::Error(format!("{what}: {}", tail(output))),
+        let failed = |output: &std::process::Output, what: &str| {
+            let said = said(output);
+            match output.status.code() {
+                Some(LOCKED) => Failure::Locked(said),
+                _ => Failure::Error(format!("{what}: {said}")),
+            }
         };
-        // Each Backup's snapshots are forgotten, even if another's fail.
+        // Only stale locks: those not refreshed for 30 minutes, or of a
+        // process on this machine that is gone. A running snapshot keeps
+        // its own.
+        let output = restic(&["unlock"]).await.map_err(Failure::Error)?;
+        if !output.status.success() {
+            return Err(failed(&output, "removing stale locks"));
+        }
+        // Kept first, since a forget cut short may have forgotten some.
+        let pruning_due = self.unpruned(path);
+        self.set_unpruned(path, true);
+        let mut forgot = false;
+        // Each Backup's snapshots are forgotten, even if another's fail,
+        // unless the repository is locked, which forgets nothing.
+        let mut locked = None;
         let mut errors = Vec::new();
         for (name, keep) in keep {
             let tag = snapshot_tag(name);
@@ -312,14 +327,23 @@ impl Retention {
             let output = restic(&args).await.map_err(Failure::Error)?;
             if !output.status.success() {
                 match failed(&output, &format!("backup {name}")) {
-                    locked @ Failure::Locked(_) => return Err(locked),
+                    failure @ Failure::Locked(_) => {
+                        locked = Some(failure);
+                        break;
+                    }
                     Failure::Error(error) => errors.push(error),
                 }
+                // It may have forgotten some before failing.
+                forgot = true;
                 continue;
             }
-            if forgot_any(&output.stdout) {
-                self.set_unpruned(path, true);
-            }
+            forgot |= forgot_any(&output.stdout);
+        }
+        if !forgot && !pruning_due {
+            self.set_unpruned(path, false);
+        }
+        if let Some(locked) = locked {
+            return Err(locked);
         }
         if self.unpruned(path) {
             let output = restic(&["prune"]).await.map_err(Failure::Error)?;
@@ -358,6 +382,23 @@ impl Retention {
             tracing::warn!(%error, path = %self.state_file.display(), "can't save backups' retention");
         }
     }
+}
+
+/// What restic said on failing: with `--json`, the message of the error it
+/// writes as JSON.
+fn said(output: &std::process::Output) -> String {
+    #[derive(Deserialize)]
+    struct ExitError {
+        message_type: String,
+        message: String,
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stderr
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<ExitError>(line).ok())
+        .filter(|error| error.message_type == "exit_error")
+        .map_or_else(|| tail(output), |error| error.message.trim().to_owned())
 }
 
 /// Whether `restic forget --json`, saying `json`, forgot any snapshot. If

@@ -1348,11 +1348,7 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 }
                 Err(error @ Error::IdentityChanged) => return Err(error),
                 Err(error) => tracing::warn!(%error, "pulling records failed"),
-                Ok(_) => {
-                    if let Some(backups) = &daemon.backups {
-                        backups.pulled();
-                    }
-                }
+                Ok(_) => {}
                 }
                 if last_sweep.is_none_or(|at| at.elapsed() >= conflicts::SWEEP_EVERY) {
                     queue.sweep();

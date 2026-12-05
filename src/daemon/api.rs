@@ -105,8 +105,10 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
 const SNAPSHOT_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// Every Node's Backups, as their Nodes and receivers last said, by their
-/// Nodes' `names` on the tailnet, and the problems that shows at `now`.
-/// `mine` is how this Node, `me`, takes part.
+/// Nodes' `names` on the tailnet, and the problems that shows. `mine` is
+/// how this Node, `me`, takes part, at `now`; another Node's Backups are
+/// judged as of when its states were read, so one that is off isn't a
+/// problem for it.
 pub(super) fn backup_status(
     config: &Config,
     me: &NodeId,
@@ -162,7 +164,8 @@ pub(super) fn backup_status(
                 })
                 .collect();
             // Only what its Node said is a problem, as it last said it.
-            if !departed && read.is_some() {
+            if let Some((read_at, _)) = read.filter(|_| !departed) {
+                let as_of = read_at.unwrap_or(now);
                 let backup = format!("backup {name} on {}", shown(node));
                 if let Some(error) = &unscheduled {
                     problems.push(format!("{backup} can't run: {error}"));
@@ -198,7 +201,7 @@ pub(super) fn backup_status(
                             Some(run) => match run.snapshot_at {
                                 Some(_) => run
                                     .next_due
-                                    .is_none_or(|due| now <= due.saturating_add(SNAPSHOT_GRACE)),
+                                    .is_none_or(|due| as_of <= due.saturating_add(SNAPSHOT_GRACE)),
                                 None => run.failures < 2,
                             },
                         }

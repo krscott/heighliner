@@ -30,6 +30,14 @@ async fn restic(path: &Path, password: &Path, args: &[&str]) -> std::process::Ou
     output
 }
 
+/// How many pack files the repository at `path` holds.
+fn packs(path: &Path) -> usize {
+    fs::read_dir(path.join("data"))
+        .unwrap()
+        .map(|dir| fs::read_dir(dir.unwrap().path()).unwrap().count())
+        .sum()
+}
+
 /// The tags of each snapshot in the repository at `path`.
 async fn tags(path: &Path, password: &Path) -> Vec<String> {
     let listed = restic(path, password, &["snapshots", "--json"]).await;
@@ -55,7 +63,12 @@ async fn retention_forgets_each_backups_snapshots_by_its_own_keep() {
         BackupName::new("docs").unwrap(),
         BackupName::new("photos").unwrap(),
     );
-    for name in [&docs, &docs, &docs, &photos, &photos] {
+    for (i, name) in [&docs, &docs, &docs, &photos, &photos]
+        .into_iter()
+        .enumerate()
+    {
+        // Each snapshot holds data of its own, so a prune has some to drop.
+        fs::write(data.join("notes"), format!("version {i}")).unwrap();
         let tag = snapshot_tag(name);
         let args = [
             "backup",
@@ -70,6 +83,7 @@ async fn retention_forgets_each_backups_snapshots_by_its_own_keep() {
     let repository = AbsPath::new(path.to_str().unwrap()).unwrap();
     let missing = AbsPath::new(dir.path().join("gone").to_str().unwrap()).unwrap();
 
+    let packs_before = packs(&path);
     let retention = Retention::open(&state, Some(password.clone())).unwrap();
     let declared = BTreeMap::from([
         (
@@ -82,7 +96,7 @@ async fn retention_forgets_each_backups_snapshots_by_its_own_keep() {
         ),
     ]);
     let now = Timestamp::now();
-    retention.apply_due(now, || Some(declared.clone())).await;
+    retention.apply_due(now, || declared.clone()).await;
     let mut left = tags(&path, &password).await;
     left.sort();
     assert_eq!(
@@ -100,6 +114,7 @@ async fn retention_forgets_each_backups_snapshots_by_its_own_keep() {
     assert_eq!((run.error.as_deref(), run.failures), (None, 0));
     // Pruned, since snapshots were forgotten.
     assert!(!retention.unpruned(&repository));
+    assert!(packs(&path) < packs_before);
 
     // Not again until a day has passed, unless the retention changes. A
     // Backup no longer declared keeps the retention last seen.
@@ -116,7 +131,7 @@ async fn retention_forgets_each_backups_snapshots_by_its_own_keep() {
 
     // Kept, and read back by the next Retention, which has no password.
     let reopened = Retention::open(&state, None).unwrap();
-    reopened.apply_due(now, || None).await;
+    reopened.apply_due(now, BTreeMap::new).await;
     let failed = reopened.runs()[&repository].clone();
     let error = failed.error.as_deref().unwrap();
     assert!(error.contains("no restic password file"), "{error}");
@@ -136,4 +151,46 @@ fn retention_prunes_only_after_forgetting_or_not_knowing() {
     // Something removed, or it can't be told.
     assert!(forgot_any(br#"[{"remove": null}, {"remove": [{}]}]"#));
     assert!(forgot_any(b"not json"));
+}
+
+#[tokio::test]
+async fn retention_removes_locks_left_by_a_stopped_restic() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    fs::create_dir(&state).unwrap();
+    let password = dir.path().join("password");
+    fs::write(&password, "secret").unwrap();
+    let path = dir.path().join("n-alpha");
+    restic(&path, &password, &["init"]).await;
+    let docs = BackupName::new("docs").unwrap();
+    let tag = snapshot_tag(&docs);
+    let data = password.to_str().unwrap();
+    for _ in 0..2 {
+        restic(&path, &password, &["backup", "--tag", &tag, data]).await;
+    }
+
+    // A snapshot stopped as the daemon stops it, leaving its lock.
+    let mut taking = restic_command(
+        path.to_str().unwrap(),
+        &["backup", "--tag", &tag, "--stdin"],
+        Some(&password),
+        &path.with_extension("cache"),
+    );
+    taking.stdin(std::process::Stdio::piped());
+    let mut taking = taking.spawn().unwrap();
+    while fs::read_dir(path.join("locks")).unwrap().count() == 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    taking.kill().await.unwrap();
+
+    let repository = AbsPath::new(path.to_str().unwrap()).unwrap();
+    let retention = Retention::open(&state, Some(password.clone())).unwrap();
+    let declared = BTreeMap::from([(repository.clone(), BTreeMap::from([(docs, keep_last(1))]))]);
+    retention
+        .apply_due(Timestamp::now(), || declared.clone())
+        .await;
+    let run = retention.runs()[&repository].clone();
+    assert_eq!(run.error, None);
+    assert_eq!(tags(&path, &password).await.len(), 1);
+    assert_eq!(fs::read_dir(path.join("locks")).unwrap().count(), 0);
 }

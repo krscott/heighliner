@@ -209,8 +209,8 @@ catches up when it starts. A Destination added later is tried at once. A
 Destination missed is tried again a minute later, then after twice as long each
 time, up to an hour. If the hook fails or takes over an hour, no snapshot is
 taken. When the hook exits, takes over an hour, or its run is stopped, whatever
-it started in its process group is stopped too. A run whose Backup is changed
-or removed is stopped. Each snapshot is tagged
+it started in its process group is stopped too. A run whose Backup is changed,
+other than its `keep`, or removed is stopped. Each snapshot is tagged
 `heighliner-backup=<name>` and has the Node's ID as its host. The daemon logs
 each run, and `heighliner status` and the web UI show how each Backup last went
 at each Destination.
@@ -222,18 +222,25 @@ kept, and a snapshot any level keeps is kept, a snapshot missing files too. A
 Backup without `keep` keeps 30 daily and 12 monthly snapshots. Only the Receiver
 deletes snapshots: once a day, and soon after a Backup's `keep` changes, it runs
 `restic forget` on each repository it keeps, for each Backup by its tag, then
-`restic prune` if any snapshot was forgotten. A repository that is locked, as
-while a snapshot is taken, is tried again a little later. Levels count periods
-that have snapshots, not time, so a removed Backup's snapshots stay as its last
-`keep` trimmed them until its repository is moved aside. A Receiver needs the
-password file to do this too.
+`restic prune` if any snapshot was forgotten. First it removes stale locks, such
+as those of a snapshot that was stopped; a repository locked by a running
+snapshot is tried again a little later. While a Backup's record can't be read,
+as one written by a newer version may not be, it applies no retention, since
+that Backup's `keep` may keep more than the last one it saw. Levels count
+periods that have snapshots, not time, so a removed Backup's snapshots stay as
+its last `keep` trimmed them, until you forget them on the Receiver (see
+[Restoring](#restoring)) with
+`restic forget --tag heighliner-backup=<name> --unsafe-allow-remove-all --prune`.
+A Receiver needs the password file to do this too.
 
 Status lists as Problems a snapshot that failed twice in a row, with the hook's
 output if the hook failed; a snapshot missing files it couldn't read; a schedule
 systemd can't read; retention that failed on a Receiver; a Backup with no
 Destination on another Node; and a Backup with no recent snapshot on another
 Node, that is, one whose next snapshot is over a day overdue at each of its
-Destinations on other Nodes. A Destination on the Node itself
+Destinations on other Nodes, or, where it never took one, that failed twice in a
+row. Another Node's Backups are judged as of when its states were last read, so
+a Node that is off doesn't fall behind. A Destination on the Node itself
 guards against deleted or damaged files, but not against losing its disk.
 
 restic and the hook run as heighliner's user, in its service's sandbox, which

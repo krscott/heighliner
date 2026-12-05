@@ -368,6 +368,20 @@ async fn pages_offer_their_actions() {
         );
     }
 
+    /// The labels of the Item page's pause buttons.
+    async fn item_buttons(daemon: &Daemon<Fake>) -> Vec<String> {
+        let (_, _, page) = get_page(daemon, &format!("/items/{ITEM}")).await;
+        let form = format!("action=\"{}\"", actions::item_paused(ITEM));
+        page.split(&form)
+            .skip(1)
+            .map(|rest| {
+                let label = &rest[rest.find("<button>").unwrap() + "<button>".len()..];
+                label[..label.find("</button>").unwrap()].to_owned()
+            })
+            .collect()
+    }
+    assert_eq!(item_buttons(&daemon).await, ["Pause"]);
+
     // Partly paused, it can be paused or resumed.
     let nas = crate::model::NodeId::new("n-nas").unwrap();
     let mut nas_db = ConfigDb::new(nas.clone(), crate::record::Store::default());
@@ -379,23 +393,46 @@ async fn pages_offer_their_actions() {
     nas_db
         .add_replica(Timestamp::now(), ITEM, &nas, replica)
         .unwrap();
-    daemon
-        .db()
-        .lock()
-        .unwrap()
-        .merge(nas_db.store(), Timestamp::now());
-    let item_buttons = |page: &str| {
-        page.matches(&format!("action=\"{}\"", actions::item_paused(ITEM)))
-            .count()
+    let merge = |nas_db: &ConfigDb| {
+        daemon
+            .db()
+            .lock()
+            .unwrap()
+            .merge(nas_db.store(), Timestamp::now());
     };
-    assert_eq!(item_buttons(&item), 1);
+    merge(&nas_db);
     daemon
         .api()
         .pause_replica("docs", "n-laptop", true)
         .await
         .unwrap();
-    let (_, _, item) = get_page(&daemon, &format!("/items/{ITEM}")).await;
-    assert_eq!(item_buttons(&item), 2, "{item}");
+    assert_eq!(item_buttons(&daemon).await, ["Pause", "Resume"]);
+
+    // Wholly paused, only resumed.
+    let pause = crate::config::Edit {
+        item: ITEM,
+        node: nas.clone(),
+        change: Change::Pause(true),
+    };
+    nas_db.apply(Timestamp::now(), &[pause]).unwrap();
+    merge(&nas_db);
+    assert_eq!(item_buttons(&daemon).await, ["Resume"]);
+
+    // A departed Node's paused Replica doesn't count.
+    nas_db
+        .publish(
+            Timestamp::now(),
+            crate::model::DeviceId::new(
+                "MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD",
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+    nas_db.leave(Timestamp::now()).unwrap();
+    merge(&nas_db);
+    daemon.api().pause_item("docs", false).await.unwrap();
+    assert_eq!(item_buttons(&daemon).await, ["Pause"]);
 }
 
 #[tokio::test]

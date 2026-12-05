@@ -248,7 +248,8 @@ pkgs.testers.runNixOSTest {
         )
         alpha_id = json.loads(alpha.succeed("tailscale status --json"))["Self"]["ID"]
         repository = f"/srv/backups/{alpha_id}"
-        restic = "RESTIC_PASSWORD_FILE=/etc/heighliner-restic restic --no-cache"
+        # Waiting, as the receiver applies retention to new snapshots.
+        restic = "RESTIC_PASSWORD_FILE=/etc/heighliner-restic restic --no-cache --retry-lock 5m"
         # The first run may come before beta has heard of the Backup; it's
         # tried again a minute later.
         beta.wait_until_succeeds(

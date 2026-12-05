@@ -273,7 +273,8 @@ restic restore latest --tag heighliner-backup=docs --target /tmp/restore \
 `restore` writes the snapshot's paths under the target, here
 `/tmp/restore/home/alice/docs/report.txt`, from which you copy back what you
 need. `restic ls latest --tag heighliner-backup=docs` lists a snapshot's files,
-and `restic dump` writes one to stdout.
+and `restic dump` writes one to stdout. While the Receiver applies retention,
+restic finds the repository locked; `--retry-lock 1h` waits for it.
 
 Otherwise, as when the Node is gone, run restic on the Receiver as heighliner's
 user (`services.heighliner.user`, as with `sudo -u <user>`), with

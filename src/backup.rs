@@ -5,7 +5,7 @@
 //! named as a destination serves an append-only restic REST server for it
 //! ([`receiver`]), so a source can add snapshots but not delete them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,11 @@ pub mod schedule;
 /// The port Nodes serve the repositories they receive Backups in on,
 /// unless configured otherwise. Every Node must use the same one.
 pub const DEFAULT_PORT: u16 = 7131;
+
+/// The file in each repository that a receiver serves, which marks it for
+/// snapshots to leave out, so that no Node backs up the repositories it
+/// keeps, whether or not any Backup still sends there.
+pub const REPOSITORY_MARKER: &str = ".heighliner-repository";
 
 /// How often this Node's Backups are checked for being due.
 const RUN_CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -134,19 +139,11 @@ impl Backups {
                     }
                 }
                 let tailnet = tailnet.clone().expect("asked above");
-                let excluded = repositories_on(&config, &tailnet.me().name);
                 let (this, me, run_name, run_backup) =
                     (self.clone(), me.clone(), name.clone(), backup.clone());
                 let run = runs.spawn(async move {
                     this.runner
-                        .run(
-                            &run_name,
-                            &run_backup,
-                            &destinations,
-                            &me,
-                            &tailnet,
-                            &excluded,
-                        )
+                        .run(&run_name, &run_backup, &destinations, &me, &tailnet)
                         .await;
                 });
                 running.insert(run.id(), (name, backup, run));
@@ -173,30 +170,9 @@ impl Backups {
                 let db = db.lock().unwrap();
                 receiver::served(&db.config(), db.node(), &me.name)
             };
-            // Off the runtime's threads, since a hung disk hangs a look at
-            // its directory.
-            let receiver = self.receiver.clone();
-            let _ = tokio::task::spawn_blocking(move || receiver.serve(served)).await;
+            self.receiver.serve(served);
         }
     }
-}
-
-/// The repositories on the Node named `name`, which its snapshots leave
-/// out: every Node's that sends there, departed Nodes' included, since
-/// their repositories stay.
-fn repositories_on(config: &crate::config::Config, name: &str) -> Vec<AbsPath> {
-    let repositories: BTreeSet<AbsPath> = config
-        .backups
-        .iter()
-        .flat_map(|(source, backups)| {
-            backups
-                .values()
-                .flat_map(|backup| &backup.destinations)
-                .filter(|destination| destination.node == name)
-                .filter_map(move |destination| AbsPath::new(destination.repository(source)).ok())
-        })
-        .collect();
-    repositories.into_iter().collect()
 }
 
 /// The tag on every snapshot a Backup takes, naming it, so that a

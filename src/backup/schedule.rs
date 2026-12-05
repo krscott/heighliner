@@ -11,7 +11,11 @@ pub async fn next_after(schedule: &str, after: Timestamp) -> Result<Option<Times
     let output = Command::new("systemd-analyze")
         .arg("calendar")
         .arg("--iterations=1")
-        .arg(format!("--base-time=@{}", after.as_millis() / 1000))
+        .arg(format!(
+            "--base-time=@{}.{:03}",
+            after.as_millis() / 1000,
+            after.as_millis() % 1000
+        ))
         .arg("--")
         .arg(schedule)
         .output()
@@ -115,6 +119,10 @@ Normalized form: Mon *-*-* 03:00:00
         assert_eq!(next.unwrap().to_string(), "2023-11-15T00:00:00Z");
         let next = next_after("*:0/15", after).await.unwrap();
         assert_eq!(next.unwrap().to_string(), "2023-11-14T22:15:00Z");
+        // An event within the second it last ran in isn't due again.
+        let later = Timestamp::from_millis(1_700_000_000_600);
+        let next = next_after("*:*:20.5", later).await.unwrap();
+        assert_eq!(next.unwrap().to_string(), "2023-11-14T22:14:20Z");
         let past = next_after("2020-01-01 00:00:00 UTC", after).await;
         assert_eq!(past, Ok(None));
         assert!(next_after("nightly", after).await.is_err());

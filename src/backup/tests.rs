@@ -130,30 +130,3 @@ fn a_node_receives_for_the_other_nodes_that_name_it() {
     config.departed.insert(node("n-nas"));
     assert!(receiver::served(&config, &node("n-nas"), "nas").is_empty());
 }
-
-#[test]
-fn snapshots_leave_out_the_repositories_on_their_node() {
-    let node = |id: &str| NodeId::new(id).unwrap();
-    let backup =
-        |destination: &str| Backup::new(vec![path("/a")], vec![destination.parse().unwrap()]);
-    let docs = BackupName::new("docs").unwrap();
-    let mut config = crate::config::Config::default();
-    config.backups.insert(
-        node("n-alpha"),
-        BTreeMap::from([(docs.clone(), backup("nas:/srv/b"))]),
-    );
-    config.backups.insert(
-        node("n-gone"),
-        BTreeMap::from([(docs.clone(), backup("nas:/srv/b"))]),
-    );
-    config.backups.insert(
-        node("n-beta"),
-        BTreeMap::from([(docs, backup("laptop:/b"))]),
-    );
-    // A departed Node's repository stays, so it is left out too.
-    config.departed.insert(node("n-gone"));
-    assert_eq!(
-        repositories_on(&config, "nas"),
-        [path("/srv/b/n-alpha"), path("/srv/b/n-gone")]
-    );
-}

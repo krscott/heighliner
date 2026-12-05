@@ -48,7 +48,8 @@ pkgs.testers.runNixOSTest {
     alpha = {
       imports = [ node ];
       services.heighliner.remoteInput.enable = true;
-      # Where alpha keeps its own Backup's snapshots.
+      # Where alpha keeps its own Backup's snapshots. Made at boot, which
+      # suits only a directory with no disk of its own to mount.
       systemd.tmpfiles.rules = [ "d /srv/local 0700 alice users -" ];
     };
     beta = {
@@ -59,6 +60,7 @@ pkgs.testers.runNixOSTest {
       systemd.tmpfiles.rules = [
         "d /home/alice/fleet 0755 alice users -"
         "L+ /home/alice/heighliner.toml - - - - /home/alice/fleet/beta.toml"
+        # Made at boot, as alpha's /srv/local is.
         "d /srv/backups 0700 alice users -"
       ];
     };

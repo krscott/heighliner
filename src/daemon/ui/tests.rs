@@ -640,7 +640,10 @@ async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
     assert!(controls.contains("interactive-widget=resizes-content"));
     // Its kind, which tells live.js to load it afresh in place of the page
     // saying Remote Input is off.
-    assert!(controls.contains("<body data-kind=\"controls\">"), "{controls}");
+    assert!(
+        controls.contains("<body data-kind=\"controls\">"),
+        "{controls}"
+    );
     assert!(controls.contains("popovertarget=\"apps\""), "{controls}");
     assert!(controls.contains("popovertarget=\"nodes\""), "{controls}");
     assert!(

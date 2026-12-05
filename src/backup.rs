@@ -48,6 +48,10 @@ const RECEIVE_CHECK_EVERY: Duration = Duration::from_secs(15);
 /// being due.
 const RETENTION_CHECK_EVERY: Duration = Duration::from_secs(60);
 
+/// How long retention waits to pull another Node's records before it
+/// starts without them.
+const FIRST_PULL_WAIT: Duration = Duration::from_secs(10 * 60);
+
 /// How this Node's part in Backups goes, as the Node protocol gives it to
 /// other Nodes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,8 +78,8 @@ pub struct Backups {
     retention: retention::Retention,
     /// Why this Node can't tell when some of its Backups are due.
     unscheduled: Mutex<BTreeMap<BackupName, String>>,
-    /// Whether this Node has pulled the records of the Nodes it could
-    /// reach, so that it knows a `keep` changed while it was down.
+    /// Whether this Node has pulled another Node's records, so that it
+    /// knows a `keep` changed while it was down.
     pulled: tokio::sync::watch::Sender<bool>,
 }
 
@@ -94,8 +98,7 @@ impl Backups {
         })
     }
 
-    /// Says that this Node has pulled the records of the Nodes it could
-    /// reach.
+    /// Says that this Node has pulled another Node's records.
     pub fn pulled(&self) {
         self.pulled.send_replace(true);
     }
@@ -233,12 +236,14 @@ impl Backups {
 
     /// Applies Backups' retention in the repositories this Node keeps, as
     /// it comes due, until dropped. It starts once this Node has pulled
-    /// the records of the Nodes it could reach, so that a `keep` changed
-    /// while it was down isn't applied as it was. It waits while a
+    /// another Node's records, so that a `keep` changed while it was down
+    /// isn't applied as it was, or after [`FIRST_PULL_WAIT`] if it can
+    /// reach none, as when they are all off. It waits while a
     /// Backup's record can't be read, since that Backup's `keep` may keep
     /// more than the last one seen, and it can't be told where it sends.
     pub async fn retain<T: LocalApi>(&self, api: &T, db: &Mutex<ConfigDb>) {
-        let _ = self.pulled.subscribe().wait_for(|pulled| *pulled).await;
+        let mut pulled = self.pulled.subscribe();
+        let _ = tokio::time::timeout(FIRST_PULL_WAIT, pulled.wait_for(|pulled| *pulled)).await;
         let mut checks = tokio::time::interval(RETENTION_CHECK_EVERY);
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut waiting = false;

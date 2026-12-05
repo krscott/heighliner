@@ -50,7 +50,7 @@ pub struct DestinationRun {
     pub at: Timestamp,
     /// Why no snapshot was taken there, if none was.
     pub error: Option<String>,
-    /// What the snapshot taken there is missing, if anything.
+    /// What the latest snapshot there is missing, if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<String>,
     /// How many tries in a row, this one included, took no snapshot there.
@@ -303,7 +303,7 @@ impl Runner {
             Err(error) => DestinationRun {
                 at,
                 error: Some(error),
-                missing: None,
+                missing: last.and_then(|run| run.missing.clone()),
                 failures: last.map_or(0, |run| run.failures).saturating_add(1),
                 snapshot_at: last.and_then(|run| run.snapshot_at),
                 next_due: last.and_then(|run| run.next_due),
@@ -878,6 +878,20 @@ mod tests {
         backup.schedule = "monthly".into();
         runner.due(&name, &backup, at).await.unwrap();
         assert!(runner.last_runs()[&name][&nas].next_due.unwrap() > daily);
+    }
+
+    #[test]
+    fn a_failed_try_keeps_what_the_latest_snapshot_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner::open(dir.path(), None, 0).unwrap();
+        let name = BackupName::new("docs").unwrap();
+        let nas: Destination = "nas:/b".parse().unwrap();
+        let taken = runner.keep(&name, &nas, Ok(Some("/a/secret".into())), None);
+        let failed = runner.keep(&name, &nas, Err("refused".into()), None);
+        assert_eq!(failed.snapshot_at, taken.snapshot_at);
+        assert_eq!(failed.missing.as_deref(), Some("/a/secret"));
+        let complete = runner.keep(&name, &nas, Ok(None), None);
+        assert_eq!(complete.missing, None);
     }
 
     #[tokio::test]

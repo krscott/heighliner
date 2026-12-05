@@ -225,9 +225,9 @@ deletes snapshots: once a day, and soon after a Backup's `keep` changes, it runs
 `restic prune` if any snapshot was forgotten. First it removes the locks no
 restic has written for half an hour, such as those of a snapshot that was
 stopped, since restic rewrites its own every few minutes; a repository locked by
-a running snapshot is tried again a little later. While a Backup's record can't be read,
-as one written by a newer version may not be, it applies no retention, since
-that Backup's `keep` may keep more than the last one it saw. Levels count
+a running snapshot is tried again a little later. While a Backup's record can't
+be read, as one written by a newer version may not be, it applies no retention,
+since that Backup's `keep` may keep more than the last one it saw. Levels count
 periods that have snapshots, not time, so a removed Backup's snapshots stay as
 its last `keep` trimmed them, until you forget them on the Receiver (see
 [Restoring](#restoring)) with

@@ -1349,10 +1349,8 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 Err(error @ Error::IdentityChanged) => return Err(error),
                 Err(error) => tracing::warn!(%error, "pulling records failed"),
                 Ok(round) => {
-                    // Unless every Node that answered failed to give its
-                    // records.
                     if let Some(backups) = &daemon.backups
-                        && (!round.pulled.is_empty() || round.failed.is_empty())
+                        && !round.pulled.is_empty()
                     {
                         backups.pulled();
                     }

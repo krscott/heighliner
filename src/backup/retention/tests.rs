@@ -207,12 +207,14 @@ async fn retention_removes_locks_left_by_a_stopped_restic() {
     retention.apply_due(now, || declared(keep_last(2))).await;
     assert!(retention.runs().is_empty());
     // Unwritten for half an hour, it is a stopped restic's, removed once
-    // retention is tried again: at once, since its `keep` changed.
+    // retention is tried again.
     let long_ago = std::time::SystemTime::now() - STALE_LOCK_AGE;
     for lock in fs::read_dir(path.join("locks")).unwrap() {
         let lock = fs::File::open(lock.unwrap().path()).unwrap();
         lock.set_modified(long_ago).unwrap();
     }
+    // Not with the same `keep` so soon after it was found locked, but at
+    // once when its `keep` changes.
     retention.apply_due(now, || declared(keep_last(2))).await;
     assert!(retention.runs().is_empty());
     assert_eq!(tags(&path, &password).await.len(), 2);

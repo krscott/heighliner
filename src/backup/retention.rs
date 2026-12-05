@@ -344,8 +344,8 @@ impl Retention {
             let output = restic(&args).await.map_err(Failure::Error)?;
             if !output.status.success() {
                 match failed(&output, &format!("backup {name}")) {
-                    failure @ Failure::Locked(_) => {
-                        locked = Some(failure);
+                    Failure::Locked(said) => {
+                        locked = Some(said);
                         break;
                     }
                     Failure::Error(error) => errors.push(error),
@@ -362,8 +362,12 @@ impl Retention {
         if !forgot && !pruning_due {
             self.set_unpruned(path, false);
         }
-        if let Some(locked) = locked {
-            return Err(locked);
+        if let Some(said) = locked {
+            if errors.is_empty() {
+                return Err(Failure::Locked(said));
+            }
+            errors.push(said);
+            return Err(Failure::Error(errors.join("; ")));
         }
         if self.unpruned(path) {
             let output = restic(&["prune"]).await.map_err(Failure::Error)?;
@@ -419,7 +423,13 @@ fn remove_stale_locks(locks: &Path) -> io::Result<()> {
     };
     for entry in entries {
         let entry = entry?;
-        let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
+        // restic removes its lock when it rewrites it, and when it's done.
+        let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
+            Ok(modified) => modified,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let age = modified.elapsed().unwrap_or_default();
         if age >= STALE_LOCK_AGE {
             tracing::info!(lock = %entry.path().display(), "removing a stale restic lock");
             match fs::remove_file(entry.path()) {

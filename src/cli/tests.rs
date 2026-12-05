@@ -1,10 +1,9 @@
 use std::path::PathBuf;
 
-use tokio::net::TcpListener;
-
 use super::*;
 use crate::api::{AddReplica, Track};
 use crate::daemon::Daemon;
+use crate::syncthing::test_instance::free_port;
 use crate::tailscale::UserId;
 use crate::tailscale::fake::{Fake, device};
 
@@ -64,12 +63,7 @@ fn track(path: &str) -> Track {
 
 #[tokio::test]
 async fn the_cli_edits_through_the_daemon() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let fake = Fake::new(device("laptop", OWNER, "127.0.0.1"));
     fake.add_device(device("nas", OWNER, "127.0.0.2"));
     let state = tempfile::tempdir().unwrap();
@@ -156,12 +150,7 @@ async fn a_tilde_is_the_daemons_users_home() {
     let Some(home) = std::env::var_os("HOME") else {
         return;
     };
-    let port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let fake = Fake::new(device("laptop", OWNER, "127.0.0.1"));
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::open(fake.clone(), state.path(), port)
@@ -177,12 +166,7 @@ async fn a_tilde_is_the_daemons_users_home() {
 
 #[tokio::test]
 async fn a_tilde_on_another_node_is_its_users_home() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let fake = Fake::new(device("laptop", OWNER, "127.0.0.1"));
     fake.add_device(device("nas", OWNER, "127.0.0.2"));
     let state = tempfile::tempdir().unwrap();
@@ -242,12 +226,7 @@ async fn a_tilde_on_another_node_is_its_users_home() {
 
 #[tokio::test]
 async fn edits_are_saved_and_ids_are_only_ids() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     // The first address isn't this machine's, so the daemon skips it.
     let mut me = device("laptop", OWNER, "192.0.2.1");
     me.ips.push("127.0.0.1".parse().unwrap());

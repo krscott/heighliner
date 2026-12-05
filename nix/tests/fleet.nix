@@ -1,7 +1,8 @@
 # Two Nodes on a tailnet that headscale runs: an item tracked on one is
 # replicated to the other in both directions, each Node's config file
 # declares its replicas and takes edits from the other, each Node's daemon
-# and web UI see the Fleet, and Remote Input sent from one reaches the
+# and web UI see the Fleet, a Backup declared on one keeps snapshots on the
+# other, which only adds to them, and Remote Input sent from one reaches the
 # other's kernel.
 { pkgs, module }:
 
@@ -25,10 +26,17 @@ let
       enable = true;
       user = "alice";
       pullEvery = 2;
+      backups.passwordFile = "/etc/heighliner-restic";
     };
     users.users.alice.isNormalUser = true;
+    environment.etc.heighliner-restic = {
+      text = "correct horse battery staple";
+      user = "alice";
+      mode = "0400";
+    };
     environment.systemPackages = [
       pkgs.curl
+      pkgs.restic
       pkgs.websocat
     ];
   };
@@ -40,6 +48,9 @@ pkgs.testers.runNixOSTest {
     alpha = {
       imports = [ node ];
       services.heighliner.remoteInput.enable = true;
+      # Where alpha keeps its own Backup's snapshots. Made at boot, which
+      # suits only a directory with no disk of its own to mount.
+      systemd.tmpfiles.rules = [ "d /srv/local 0700 alice users -" ];
     };
     beta = {
       imports = [ node ];
@@ -49,6 +60,8 @@ pkgs.testers.runNixOSTest {
       systemd.tmpfiles.rules = [
         "d /home/alice/fleet 0755 alice users -"
         "L+ /home/alice/heighliner.toml - - - - /home/alice/fleet/beta.toml"
+        # Made at boot, as alpha's /srv/local is.
+        "d /srv/backups 0700 alice users -"
       ];
     };
 
@@ -97,6 +110,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import json
     import shlex
 
     def as_alice(machine, command):
@@ -223,6 +237,41 @@ pkgs.testers.runNixOSTest {
         assert 'data-socket="/ui/input"' in page, page
         menu = beta.succeed("curl -sf http://alpha.tailnet:7130/input/peripherals")
         assert "Pair, forget or rename them" in menu, menu
+
+    with subtest("A Backup keeps snapshots on the Node it names, which only adds to them"):
+        as_alice(
+            alpha,
+            "printf '%s\\n' '[backups.docs]' 'paths = [\"~/docs\"]'"
+            " 'destinations = [\"beta:/srv/backups\", \"alpha:/srv/local\"]'"
+            " >>/var/lib/heighliner/config.toml",
+        )
+        alpha_id = json.loads(alpha.succeed("tailscale status --json"))["Self"]["ID"]
+        repository = f"/srv/backups/{alpha_id}"
+        restic = "RESTIC_PASSWORD_FILE=/etc/heighliner-restic restic --no-cache"
+        # The first run may come before beta has heard of the Backup; it's
+        # tried again a minute later.
+        beta.wait_until_succeeds(
+            f"{restic} -r {repository} snapshots --json --tag heighliner-backup=docs"
+            f" | grep -qF '\"hostname\":\"{alpha_id}\"'",
+            timeout=300,
+        )
+        beta.succeed(f"{restic} -r {repository} dump latest /home/alice/docs/hello.txt | grep -qx hello")
+        # alpha's own destination goes through its own receiver.
+        alpha.wait_until_succeeds(
+            f"{restic} -r /srv/local/{alpha_id} snapshots --json | grep -qF '\"hostname\":\"{alpha_id}\"'",
+            timeout=60,
+        )
+        snapshot = json.loads(beta.succeed(f"{restic} -r {repository} snapshots --json"))[0]["id"]
+        # alpha can add to its repository but not delete from it.
+        url = f"rest:http://{beta_ip}:7131{repository}/"
+        refused = alpha.fail(f"su - alice -c '{restic} -r {url} forget {snapshot}' 2>&1")
+        assert "403" in refused, refused
+        beta.succeed(f"{restic} -r {repository} snapshots --json | grep -qF '{snapshot}'")
+        # beta, whose Backups don't send there, can't reach it.
+        code = beta.succeed(
+            f"curl -s -o /dev/null -w '%{{http_code}}' http://{beta_ip}:7131{repository}/config"
+        )
+        assert code == "403", code
 
     with subtest("A Node that stops is shown unreachable, as last read"):
         beta.succeed("systemctl stop heighliner.service heighliner-syncthing.service")

@@ -59,6 +59,8 @@
             shfmt
             shellcheck
             syncthing
+            restic
+            restic-rest-server
             bash
           ];
         };

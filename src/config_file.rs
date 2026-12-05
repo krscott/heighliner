@@ -15,6 +15,17 @@
 //! adopt = true             # optional; may start where files already are
 //! ```
 //!
+//! and its Backups, each keyed by its name:
+//!
+//! ```toml
+//! [backups.photos]
+//! paths = ["~/photos"]               # absolute, or under the home
+//! destinations = ["nas:/srv/backups"] # node:path, a restic repository each
+//! excludes = ["*.tmp"]               # optional; restic exclude patterns
+//! hook = "/run/current-system/sw/bin/dump-db" # optional; run before each
+//! schedule = "daily"                 # optional; a systemd calendar event
+//! ```
+//!
 //! Edits keep the file's comments and ordering. A write resolves symlinks
 //! first, then writes a temporary file next to the target and renames it
 //! over the target, so the write is atomic and a symlinked file stays a
@@ -31,6 +42,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
+use crate::backup::{Backup, BackupName, Destination};
 use crate::config::Change;
 use crate::model::{AbsPath, ExcludePattern, ItemId, Replica, Role};
 
@@ -40,7 +52,8 @@ pub const DEFAULT_NAME: &str = "config.toml";
 /// What a file the daemon writes anew starts with.
 const HEADER: &str = "\
 # This Node's heighliner config: the replicas it holds, each keyed by its
-# item's ID. heighliner edits it too, keeping comments and order.
+# item's ID, and its backups, each keyed by its name. heighliner edits it
+# too, keeping comments and order.
 ";
 
 /// How many symlinks resolving the file's path follows.
@@ -50,6 +63,7 @@ const MAX_LINKS: usize = 40;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Declared {
     pub replicas: BTreeMap<ItemId, Replica>,
+    pub backups: BTreeMap<BackupName, Backup>,
 }
 
 /// Why a config file couldn't be read, written or edited.
@@ -122,14 +136,28 @@ struct Declaration {
     adopt: bool,
 }
 
+/// A Backup as the file declares it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupDeclaration {
+    paths: Vec<String>,
+    destinations: Vec<String>,
+    #[serde(default)]
+    excludes: Vec<String>,
+    hook: Option<String>,
+    schedule: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contents {
     #[serde(default)]
     replicas: BTreeMap<String, Declaration>,
+    #[serde(default)]
+    backups: BTreeMap<String, BackupDeclaration>,
 }
 
-/// A Node's config file at `path`, where `~` in a Replica's path stands
+/// A Node's config file at `path`, where `~` in a path on this Node stands
 /// for `home`.
 #[derive(Clone, Debug)]
 pub struct ConfigFile {
@@ -190,11 +218,37 @@ impl ConfigFile {
             replica.adopt = declaration.adopt;
             declared.replicas.insert(item, replica);
         }
+        for (key, declaration) in contents.backups {
+            let name = BackupName::new(key.clone())
+                .map_err(|error| invalid(format!("backups.{key}: {error}")))?;
+            let paths = declaration
+                .paths
+                .iter()
+                .map(|path| self.expand(path))
+                .collect::<Result<_, _>>()
+                .map_err(|error| invalid(format!("backups.{key}.paths: {error}")))?;
+            let destinations = declaration
+                .destinations
+                .iter()
+                .map(|destination| destination.parse::<Destination>())
+                .collect::<Result<_, _>>()
+                .map_err(|error| invalid(format!("backups.{key}.destinations: {error}")))?;
+            let mut backup = Backup::new(paths, destinations);
+            backup.excludes = declaration.excludes;
+            backup.hook = declaration.hook;
+            if let Some(schedule) = declaration.schedule {
+                backup.schedule = schedule;
+            }
+            backup
+                .check()
+                .map_err(|error| invalid(format!("backups.{key}.{error}")))?;
+            declared.backups.insert(name, backup);
+        }
         Ok(declared)
     }
 
-    /// `path` with a leading `~` standing for the home, written as a
-    /// Replica's path is.
+    /// `path`, a path on this Node, with a leading `~` standing for the
+    /// home.
     fn expand(&self, path: &str) -> Result<AbsPath, String> {
         let expanded = match path.strip_prefix('~') {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => {
@@ -216,12 +270,26 @@ impl ConfigFile {
             .iter()
             .map(|(item, replica)| (*item, Change::Add(replica.clone())))
             .collect();
-        self.edit(HEADER, &edits).map(|_| ())
+        let (text, _) = self.edited(HEADER, &edits, &declared.backups)?;
+        self.write(&text)
     }
 
     /// Writes the file as `text`, its contents as read, with `edits` made
     /// to it, all or none, and returns what it then declares.
     pub fn edit(&self, text: &str, edits: &[(ItemId, Change)]) -> Result<Declared, Error> {
+        let (text, declared) = self.edited(text, edits, &BTreeMap::new())?;
+        self.write(&text)?;
+        Ok(declared)
+    }
+
+    /// `text` with `edits` made to it and `backups` added, and what it then
+    /// declares.
+    fn edited(
+        &self,
+        text: &str,
+        edits: &[(ItemId, Change)],
+        backups: &BTreeMap<BackupName, Backup>,
+    ) -> Result<(String, Declared), Error> {
         let mut declared = self.parse(text)?;
         let mut doc: DocumentMut =
             text.parse()
@@ -286,15 +354,26 @@ impl ConfigFile {
                 }
             }
         }
+        for (name, backup) in backups {
+            declared.backups.insert(name.clone(), backup.clone());
+            let table = doc.entry("backups").or_insert_with(|| {
+                let mut table = Table::new();
+                table.set_implicit(true);
+                Item::Table(table)
+            });
+            table
+                .as_table_like_mut()
+                .expect("the file was read, so backups is a table")
+                .insert(name.as_str(), Item::Table(backup_declaration(backup)));
+        }
         let text = doc.to_string();
         // What is written must read back as what was meant, which a Replica
-        // with settings this version doesn't know wouldn't.
+        // or Backup with settings this version doesn't know wouldn't.
         let written = self.parse(&text)?;
         if written != declared {
             return Err(Error::Unsupported);
         }
-        self.write(&text)?;
-        Ok(written)
+        Ok((text, written))
     }
 
     /// Replaces the file's target with `text`, atomically, keeping the
@@ -396,6 +475,39 @@ fn declaration(replica: &Replica) -> Table {
     }
     if replica.adopt {
         table.insert("adopt", value(true));
+    }
+    table
+}
+
+/// How `backup` is written to the file, leaving out the settings at their
+/// defaults.
+fn backup_declaration(backup: &Backup) -> Table {
+    let strings = |strings: Vec<&str>| value(strings.into_iter().collect::<Array>());
+    let mut table = Table::new();
+    table.insert(
+        "paths",
+        strings(backup.paths.iter().map(AbsPath::as_str).collect()),
+    );
+    let destinations: Vec<String> = backup
+        .destinations
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    table.insert(
+        "destinations",
+        strings(destinations.iter().map(String::as_str).collect()),
+    );
+    if !backup.excludes.is_empty() {
+        table.insert(
+            "excludes",
+            strings(backup.excludes.iter().map(String::as_str).collect()),
+        );
+    }
+    if let Some(hook) = &backup.hook {
+        table.insert("hook", value(hook.as_str()));
+    }
+    if backup.schedule != crate::backup::DEFAULT_SCHEDULE {
+        table.insert("schedule", value(backup.schedule.as_str()));
     }
     table
 }

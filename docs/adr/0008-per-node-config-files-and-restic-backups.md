@@ -28,12 +28,12 @@ user's configuration, stays a symlink. It edits the file with `toml_edit`, so
 comments and ordering are kept, and reloads the file when it changes.
 
 Backups use restic, separately from Items and Syncthing. Each destination is a
-restic repository at `node:path`. A Node named as a destination runs restic's
-REST server in append-only mode on a Unix socket, and heighliner serves it on
-its own port, behind the same WhoIs authorization as everything else, giving
-each source Node its own repository. Only the receiver runs `forget` and
-`prune`, with the retention the Backup declares, so a source Node can add
-snapshots but can't delete history.
+directory at `node:path` holding restic repositories. A Node named as a
+destination runs restic's REST server in append-only mode on a Unix socket, and
+heighliner serves it on its own port, behind the same WhoIs authorization as
+everything else, giving each source Node its own repository. Only the receiver
+runs `forget` and `prune`, with the retention the Backup declares, so a source
+Node can add snapshots but can't delete history.
 
 ## Considered Options
 

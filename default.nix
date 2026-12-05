@@ -1,7 +1,10 @@
 {
   lib,
   rustPlatform,
+  restic,
+  restic-rest-server,
   syncthing,
+  systemd,
 }:
 
 let
@@ -34,8 +37,14 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ./Cargo.lock;
 
-  # The Syncthing driver's tests run real Syncthing instances.
-  nativeCheckInputs = [ syncthing ];
+  # The Syncthing driver's tests run real Syncthing instances, and the
+  # Backup tests real restic, REST servers and systemd-analyze.
+  nativeCheckInputs = [
+    restic
+    restic-rest-server
+    syncthing
+    systemd
+  ];
 
   meta = {
     license = lib.licenses.gpl3Plus;

@@ -72,6 +72,23 @@ How long Displaced Versions and the losing side of a Data Conflict are kept and
 can be restored.
 _Avoid_: TTL, grace period
 
+## Backups
+
+**Backup**:
+Snapshots of chosen paths on a Node, taken with restic on a schedule and kept
+at each of its Destinations, where the Node can add snapshots but not delete
+them. Declared in the Node's config file.
+_Avoid_: Archive, sync (a Backup keeps history; replication doesn't)
+
+**Destination**:
+A directory on a Node, written `node:path`, holding a restic repository for
+each Node whose Backups name it.
+_Avoid_: Target, remote
+
+**Receiver**:
+A Node serving its Destinations to the Nodes whose Backups name them.
+_Avoid_: Backup server
+
 ## Peripherals
 
 **Peripheral**:

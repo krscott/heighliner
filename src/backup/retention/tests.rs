@@ -195,22 +195,28 @@ async fn retention_removes_locks_left_by_a_stopped_restic() {
 
     let repository = AbsPath::new(path.to_str().unwrap()).unwrap();
     let retention = Retention::open(&state, Some(password.clone())).unwrap();
-    let declared = BTreeMap::from([(repository.clone(), BTreeMap::from([(docs, keep_last(1))]))]);
+    let declared = |keep| {
+        Some(BTreeMap::from([(
+            repository.clone(),
+            BTreeMap::from([(docs.clone(), keep)]),
+        )]))
+    };
     // Written lately, the lock may be a running restic's, so it is kept,
     // and retention is tried again later.
-    retention
-        .apply_due(Timestamp::now(), || Some(declared.clone()))
-        .await;
+    let now = Timestamp::now();
+    retention.apply_due(now, || declared(keep_last(2))).await;
     assert!(retention.runs().is_empty());
-    assert_eq!(tags(&path, &password).await.len(), 2);
-    // Unwritten for half an hour, it is a stopped restic's.
+    // Unwritten for half an hour, it is a stopped restic's, removed once
+    // retention is tried again: at once, since its `keep` changed.
     let long_ago = std::time::SystemTime::now() - STALE_LOCK_AGE;
     for lock in fs::read_dir(path.join("locks")).unwrap() {
         let lock = fs::File::open(lock.unwrap().path()).unwrap();
         lock.set_modified(long_ago).unwrap();
     }
-    let later = Timestamp::now().saturating_add(BUSY_RETRY_AFTER);
-    retention.apply_due(later, || Some(declared.clone())).await;
+    retention.apply_due(now, || declared(keep_last(2))).await;
+    assert!(retention.runs().is_empty());
+    assert_eq!(tags(&path, &password).await.len(), 2);
+    retention.apply_due(now, || declared(keep_last(1))).await;
     let run = retention.runs()[&repository].clone();
     assert_eq!(run.error, None);
     assert_eq!(tags(&path, &password).await.len(), 1);

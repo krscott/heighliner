@@ -142,16 +142,18 @@ impl Retention {
     }
 
     /// Keeps `declared` over what was seen before. A repository whose
-    /// retention changed has it applied at once.
+    /// retention changed has it applied at once, even if it was lately
+    /// found locked.
     pub fn learn(&self, declared: Declared) {
         let mut state = self.state.lock().unwrap();
         let mut changed = false;
         for (path, backups) in declared {
-            let repository = state.repositories.entry(path).or_default();
+            let repository = state.repositories.entry(path.clone()).or_default();
             for (name, keep) in backups {
                 if repository.keep.get(&name) != Some(&keep) {
                     repository.keep.insert(name, keep);
                     repository.last = None;
+                    self.busy.lock().unwrap().remove(&path);
                     changed = true;
                 }
             }

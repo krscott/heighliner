@@ -998,8 +998,7 @@ async fn a_missing_config_file_starts_with_the_replicas_held() {
     let dir = tempfile::tempdir().unwrap();
     let fake = tailnet("127.0.0.1", &[]);
     let open = || Daemon::open_with(fake.clone(), dir.path(), config_file(dir.path()), 1);
-    // With no saved state, not until the first pull round, before which
-    // edits are refused.
+    // Not until the first pull round, before which edits are refused.
     let daemon = open().await.unwrap();
     assert!(!config_file(dir.path()).exists());
     let replica = Replica::new(AbsPath::new("/srv/x").unwrap(), "docs", Role::Peer);
@@ -1007,7 +1006,7 @@ async fn a_missing_config_file_starts_with_the_replicas_held() {
         .api()
         .edit_for_another(&[(ITEM, Change::Add(replica))])
         .unwrap_err();
-    assert!(refused.1.contains("without saved state"), "{}", refused.1);
+    assert!(refused.1.contains("once it has pulled"), "{}", refused.1);
     daemon.pull_round().await.unwrap();
     let text = fs::read_to_string(config_file(dir.path())).unwrap();
     assert!(!text.contains("[replicas"), "{text}");
@@ -1015,9 +1014,11 @@ async fn a_missing_config_file_starts_with_the_replicas_held() {
     daemon.save().unwrap();
     drop(daemon);
 
-    // With saved state, at once, from it.
+    // With saved state, from it, still after the first pull round.
     fs::remove_file(config_file(dir.path())).unwrap();
     let reopened = open().await.unwrap();
+    assert!(!config_file(dir.path()).exists());
+    reopened.pull_round().await.unwrap();
     let text = fs::read_to_string(config_file(dir.path())).unwrap();
     assert!(text.contains(&format!("[replicas.{ITEM}]")), "{text}");
     assert!(text.contains("path = \"/srv/x\""), "{text}");
@@ -1206,13 +1207,6 @@ async fn a_node_gone_from_the_tailnet_has_its_replicas_removed_here() {
         .unwrap();
     track(&daemon, "docs");
     replica_elsewhere(&daemon, "n-gone", "/srv/gone");
-    let status = daemon.api().status().await;
-    assert!(
-        status.items[0]
-            .replicas
-            .iter()
-            .any(|replica| replica.departed)
-    );
 
     let refused = daemon
         .api()
@@ -1222,7 +1216,16 @@ async fn a_node_gone_from_the_tailnet_has_its_replicas_removed_here() {
     assert!(refused.1.contains("can only be removed"), "{}", refused.1);
     // Pausing the Item leaves it out.
     daemon.api().pause_item("docs", true).await.unwrap();
-    assert!(daemon.api().status().await.items[0].paused);
+    let status = daemon.api().status().await;
+    let paused = |path: &str| {
+        status.items[0]
+            .replicas
+            .iter()
+            .find(|replica| replica.path == path)
+            .unwrap()
+            .paused
+    };
+    assert!(paused("/srv/x") && !paused("/srv/gone"));
     daemon.api().untrack("docs").await.unwrap();
     assert!(daemon.db().lock().unwrap().config().items.is_empty());
 }

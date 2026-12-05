@@ -85,7 +85,7 @@ pub struct NodeStatus {
     pub name: Option<String>,
     /// A Tailscale address of it, if it is on the tailnet.
     pub ip: Option<IpAddr>,
-    /// Whether it left the Fleet, or the tailnet.
+    /// Whether it left the Fleet.
     pub departed: bool,
     pub reach: Reach,
 }
@@ -135,8 +135,8 @@ pub struct ItemStatus {
     /// Its Direction, unless its Replicas' Roles fit neither.
     pub direction: Option<Direction>,
     pub excludes: Vec<String>,
-    /// Whether every Replica is paused, leaving out those on Nodes that
-    /// have left unless only those are left.
+    /// Whether every Replica is paused, leaving out a Departed Node's
+    /// unless only those are left.
     pub paused: bool,
     pub retention_days: Option<NonZeroU32>,
     /// Whether its Replicas give it different settings, or Roles that
@@ -151,6 +151,21 @@ pub struct ItemStatus {
     pub replicas: Vec<ReplicaStatus>,
 }
 
+impl ItemStatus {
+    /// Why it has no Direction, for one that has none.
+    pub fn no_direction(&self) -> &'static str {
+        if self
+            .replicas
+            .iter()
+            .all(|replica| replica.role == Role::Mirror)
+        {
+            "no replica sends"
+        } else {
+            "roles that don't fit together"
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicaStatus {
     pub node: NodeId,
@@ -160,7 +175,7 @@ pub struct ReplicaStatus {
     pub role: Role,
     /// Whether the Replica is paused.
     pub paused: bool,
-    /// Whether its Node left the Fleet, or the tailnet.
+    /// Whether its Node left the Fleet.
     #[serde(default)]
     pub departed: bool,
     /// Its state: live for a Replica on the Node answering, and otherwise

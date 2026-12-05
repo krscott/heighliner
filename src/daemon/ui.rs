@@ -350,7 +350,7 @@ fn direction(status: &Status, item: &ItemStatus) -> String {
     match &item.direction {
         Some(Direction::OneWay { source }) => format!("one-way from {}", node_name(status, source)),
         Some(Direction::TwoWay) => "two-way".to_owned(),
-        None => "roles that don't fit together".to_owned(),
+        None => item.no_direction().to_owned(),
     }
 }
 
@@ -556,7 +556,10 @@ fn replica_actions(item: &ItemStatus, replica: &ReplicaStatus, back: &str) -> Ma
     let node = replica.node.as_str();
     html! {
         div.actions {
-            (pause_button(&actions::replica_paused(item.id, node), replica.paused, back))
+            // A Departed Node's can only be removed.
+            @if !replica.departed {
+                (pause_button(&actions::replica_paused(item.id, node), replica.paused, back))
+            }
             (confirmed(
                 "Remove",
                 "It stops syncing. Its files stay where they are.",

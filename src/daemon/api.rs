@@ -175,13 +175,6 @@ impl<T: LocalApi + Clone> Api<T> {
             let db = self.db.lock().unwrap();
             (db.config(), db.node().clone())
         };
-        // Having left the Fleet, or the tailnet.
-        let departed = |node: &NodeId| {
-            config.departed.contains(node)
-                || devices
-                    .as_ref()
-                    .is_some_and(|devices| !devices.contains_key(node))
-        };
         let remote = self.remote.lock().unwrap().clone();
         let replicas = self.replicas.lock().unwrap();
         let mut items: Vec<ItemStatus> = config
@@ -232,7 +225,7 @@ impl<T: LocalApi + Clone> Api<T> {
                             path: path.as_str().to_owned(),
                             role: replica.role,
                             paused: replica.paused,
-                            departed: departed(node),
+                            departed: config.departed.contains(node),
                             state,
                             state_read_at,
                             confirmed_at,
@@ -262,13 +255,7 @@ impl<T: LocalApi + Clone> Api<T> {
                         .iter()
                         .map(|pattern| pattern.as_str().to_owned())
                         .collect(),
-                    // Leaving out Replicas on Nodes that have left, unless
-                    // only those are left.
-                    paused: if counted.is_empty() {
-                        shown.iter().all(|(replica, _)| replica.paused)
-                    } else {
-                        counted.iter().all(|(replica, _)| replica.paused)
-                    },
+                    paused: config.paused(*id),
                     retention_days: entry.retention_days(),
                     inconsistent: config.problems.iter().any(|problem| {
                         matches!(problem, Problem::Disagreement { item, .. } | Problem::MixedRoles { item } if item == id)
@@ -323,7 +310,7 @@ impl<T: LocalApi + Clone> Api<T> {
                     node: node.clone(),
                     name: name_of(node),
                     ip: device(node).and_then(|(_, ip)| *ip),
-                    departed: departed(node),
+                    departed: config.departed.contains(node),
                     reach,
                 }
             })
@@ -524,15 +511,26 @@ impl<T: LocalApi + Clone> Api<T> {
             }
             changes.retain(|(_, change)| matches!(change, Change::Remove));
         }
-        let mut made = 0;
-        let mut failed = Vec::new();
+        let mut results = Vec::new();
+        let mut others = Vec::new();
         for (node, changes) in staying {
-            let result = if node == me {
-                self.edit_here(&changes)
+            if node == me {
+                results.push(self.edit_here(&changes));
             } else {
-                let tailnet = tailnet.as_ref().expect("asked for another Node's edits");
+                others.push((node, changes));
+            }
+        }
+        // At once, so that Nodes that can't be reached don't add up.
+        let tailnet = tailnet.as_ref();
+        results.extend(
+            futures_util::future::join_all(others.into_iter().map(|(node, changes)| async move {
+                let tailnet = tailnet.expect("asked for another Node's edits");
                 self.edit_on(&node, tailnet, changes).await
-            };
+            }))
+            .await,
+        );
+        let (mut made, mut failed) = (0, Vec::new());
+        for result in results {
             match result {
                 Ok(()) => made += 1,
                 Err(refusal) => failed.push(refusal),
@@ -556,7 +554,9 @@ impl<T: LocalApi + Clone> Api<T> {
                 Err(error) => failed.push(error.into()),
             }
         }
-        self.applied()?;
+        if made > 0 {
+            self.applied()?;
+        }
         if failed.is_empty() {
             return Ok(());
         }
@@ -583,7 +583,7 @@ impl<T: LocalApi + Clone> Api<T> {
         }
         if declarations.awaiting_pull() {
             return Err(conflict(
-                "this Node started without saved state, so its replicas can be edited once it has pulled the other Nodes' records, in a few seconds".to_owned(),
+                "this Node started without its config file, so its replicas can be edited once it has pulled the other Nodes' records and written the file".to_owned(),
             ));
         }
         let mut db = self.db.lock().unwrap();
@@ -597,8 +597,7 @@ impl<T: LocalApi + Clone> Api<T> {
                 config_file::Error::Read { .. } | config_file::Error::Write { .. } => {
                     StatusCode::INTERNAL_SERVER_ERROR
                 }
-                config_file::Error::Missing(_)
-                | config_file::Error::Changed(_)
+                config_file::Error::Changed(_)
                 | config_file::Error::Unsupported
                 | config_file::Error::Invalid { .. }
                 | config_file::Error::Declared(_)
@@ -698,9 +697,9 @@ impl<T: LocalApi + Clone> Api<T> {
     }
 }
 
-/// The Item `name` names, by ID or, when only one has it, by name. An ID
-/// is only ever an ID, so retrying an edit by ID can't reach another Item
-/// named with it.
+/// The Item `name` names, by ID or, when only one has it, by its name as
+/// most of its Replicas give it. An ID is only ever an ID, so retrying an
+/// edit by ID can't reach another Item named with it.
 fn item(config: &Config, name: &str) -> Result<ItemId, Refusal> {
     if let Ok(id) = name.parse::<ItemId>() {
         return if config.items.contains_key(&id) {
@@ -712,7 +711,7 @@ fn item(config: &Config, name: &str) -> Result<ItemId, Refusal> {
     let matching: Vec<ItemId> = config
         .items
         .iter()
-        .filter(|(_, entry)| entry.replicas.values().any(|replica| replica.name == name))
+        .filter(|(_, entry)| entry.name() == name)
         .map(|(id, _)| *id)
         .collect();
     match &matching[..] {

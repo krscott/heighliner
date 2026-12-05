@@ -355,7 +355,7 @@ pub fn format_status(status: &Status) -> String {
                 format!("one-way from {name}")
             }
             Some(Direction::TwoWay) => "two-way".to_owned(),
-            None => "roles that don't fit together".to_owned(),
+            None => item.no_direction().to_owned(),
         };
         let mut flags = String::new();
         for (set, flag) in [

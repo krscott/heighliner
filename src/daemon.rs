@@ -311,11 +311,10 @@ impl StateFile {
 /// This Node's config file and what it last declared, which the records
 /// of this Node's Replicas follow.
 ///
-/// A daemon that starts without the file writes it from the records it
-/// saved. One that has no saved state either, being new or having lost its
-/// state directory, writes it after its first pull round, which brings
-/// back what the Nodes it reaches know of its Replicas; until then, edits
-/// of its Replicas are refused.
+/// A daemon that starts without the file writes it after its first pull
+/// round, from the records it saved and what the Nodes it reaches know of
+/// its Replicas, so that a Node whose state directory was lost gets them
+/// back; until then, edits of its Replicas are refused.
 pub(crate) struct Declarations {
     file: ConfigFile,
     /// The text last applied, to notice changes, unless it couldn't be
@@ -329,21 +328,20 @@ pub(crate) struct Declarations {
     /// Why the file can't be used, as last tried. Until it can, the
     /// Replicas stay as it last declared them.
     error: Option<String>,
-    /// Whether a missing file waits for a pull round before it is written.
+    /// Whether the file, missing, waits for a pull round to be written.
     awaiting_pull: bool,
 }
 
 impl Declarations {
-    /// Opens `file`, and makes `db` follow what it declares. Without
-    /// `saved` state, a missing file waits for [`Declarations::pulled`].
-    fn open(file: ConfigFile, db: &mut ConfigDb, saved: bool) -> Self {
+    /// Opens `file`, and makes `db` follow what it declares.
+    fn open(file: ConfigFile, db: &mut ConfigDb) -> Self {
         let mut declarations = Self {
             file,
             read: None,
             pending: None,
             declared: None,
             error: None,
-            awaiting_pull: !saved,
+            awaiting_pull: true,
         };
         declarations.reload(db, true);
         declarations
@@ -396,6 +394,7 @@ impl Declarations {
             Ok(declared) => {
                 self.read = Some(text);
                 self.declared = Some(declared);
+                self.awaiting_pull = false;
                 let fixed = self.error.take().is_some();
                 if fixed {
                     tracing::info!(path = %self.file.path().display(), "the config file can be used again");
@@ -432,17 +431,21 @@ impl Declarations {
         db: &mut ConfigDb,
         edits: &[(ItemId, crate::config::Change)],
     ) -> Result<(), config_file::Error> {
-        if self.file.read()? != self.read {
+        let text = self.file.read()?;
+        let (Some(text), Some(read)) = (text, &self.read) else {
+            return Err(config_file::Error::Changed(self.file.path().to_owned()));
+        };
+        if text != *read {
             return Err(config_file::Error::Changed(self.file.path().to_owned()));
         }
-        self.file.edit(edits)?;
+        self.file.edit(&text, edits)?;
         self.reload(db, true);
         Ok(())
     }
 
-    /// Whether the file waits for a pull round before it is written.
+    /// Whether the file, missing, waits for a pull round to be written.
     pub(crate) fn awaiting_pull(&self) -> bool {
-        self.awaiting_pull && self.read.is_none()
+        self.awaiting_pull
     }
 
     /// Records why the file can't be used; returns whether that's news.
@@ -548,17 +551,12 @@ impl<T: LocalApi + Clone> Daemon<T> {
             Err(fs::TryLockError::Error(source)) => return Err(state_error(&lock_file)(source)),
         }
         let state_file = state_dir.join(STATE_FILE);
-        let saved_state = state_file.exists();
         let (mut db, last_current) = load(&state_file, tailnet.me().id.clone(), tailnet.owner())?;
         // Count the state as it was opened as saved, so nothing is written
         // until it changes; a daemon that changed nothing writes no file.
         let saved = Mutex::new(snapshot(&db, tailnet.owner(), &last_current));
         let home = home(std::env::var("HOME").ok());
-        let declarations = Declarations::open(
-            ConfigFile::new(config_file, home.clone()),
-            &mut db,
-            saved_state,
-        );
+        let declarations = Declarations::open(ConfigFile::new(config_file, home.clone()), &mut db);
         let db = Arc::new(Mutex::new(db));
         let replicas = Arc::new(Mutex::new(Replicas {
             reconciled: None,

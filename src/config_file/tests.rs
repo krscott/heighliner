@@ -9,6 +9,12 @@ fn file(path: &Path) -> ConfigFile {
     ConfigFile::new(path.to_owned(), Some(AbsPath::new("/home/alice").unwrap()))
 }
 
+/// Edits the file as it is now.
+fn edit(config: &ConfigFile, edits: &[(ItemId, Change)]) -> Result<Declared, Error> {
+    let text = config.read()?.expect("the file exists");
+    config.edit(&text, edits)
+}
+
 fn peer(path: &str) -> Replica {
     Replica::new(AbsPath::new(path).unwrap(), "docs", Role::Peer)
 }
@@ -138,12 +144,14 @@ paused = false # until the disk is in
     fs::write(&path, &original).unwrap();
     let config = file(&path);
 
-    let declared = config
-        .edit(&[
+    let declared = edit(
+        &config,
+        &[
             (ITEM, Change::Add(peer("/srv/docs"))),
             (OTHER, Change::Pause(true)),
-        ])
-        .unwrap();
+        ],
+    )
+    .unwrap();
     assert!(declared.replicas[&OTHER].paused);
     let text = fs::read_to_string(&path).unwrap();
     assert_eq!(
@@ -166,9 +174,11 @@ role = "peer"
         )
     );
 
-    config
-        .edit(&[(OTHER, Change::Pause(false)), (ITEM, Change::Remove)])
-        .unwrap();
+    edit(
+        &config,
+        &[(OTHER, Change::Pause(false)), (ITEM, Change::Remove)],
+    )
+    .unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
 }
 
@@ -177,28 +187,26 @@ fn an_edit_that_doesnt_fit_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let config = file(&path);
-    assert!(matches!(
-        config.edit(&[(ITEM, Change::Add(peer("/x")))]),
-        Err(Error::Missing(_))
-    ));
-    assert!(!path.exists());
     config.create(&Declared::default()).unwrap();
-    config.edit(&[(ITEM, Change::Add(peer("/x")))]).unwrap();
+    edit(&config, &[(ITEM, Change::Add(peer("/x")))]).unwrap();
     let before = fs::read_to_string(&path).unwrap();
 
     assert!(matches!(
-        config.edit(&[
-            (OTHER, Change::Add(peer("/y"))),
-            (ITEM, Change::Add(peer("/x")))
-        ]),
+        edit(
+            &config,
+            &[
+                (OTHER, Change::Add(peer("/y"))),
+                (ITEM, Change::Add(peer("/x")))
+            ]
+        ),
         Err(Error::Declared(ITEM))
     ));
     assert!(matches!(
-        config.edit(&[(OTHER, Change::Pause(true))]),
+        edit(&config, &[(OTHER, Change::Pause(true))]),
         Err(Error::Undeclared(OTHER))
     ));
     assert!(matches!(
-        config.edit(&[(OTHER, Change::Remove)]),
+        edit(&config, &[(OTHER, Change::Remove)]),
         Err(Error::Undeclared(OTHER))
     ));
     assert_eq!(fs::read_to_string(&path).unwrap(), before);
@@ -242,9 +250,7 @@ fn writes_go_through_symlinks_and_keep_permissions() {
     let link = dir.path().join("config.toml");
     symlink(&middle, &link).unwrap();
 
-    file(&link)
-        .edit(&[(ITEM, Change::Add(peer("/x")))])
-        .unwrap();
+    edit(&file(&link), &[(ITEM, Change::Add(peer("/x")))]).unwrap();
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
     assert!(fs::symlink_metadata(&middle).unwrap().is_symlink());
     let text = fs::read_to_string(&target).unwrap();
@@ -277,9 +283,7 @@ fn a_symlink_loop_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let link = dir.path().join("config.toml");
     symlink(&link, &link).unwrap();
-    let error = file(&link)
-        .edit(&[(ITEM, Change::Add(peer("/x")))])
-        .unwrap_err();
+    let error = edit(&file(&link), &[(ITEM, Change::Add(peer("/x")))]).unwrap_err();
     assert!(
         matches!(error, Error::Read { .. } | Error::Write { .. }),
         "{error}"
@@ -296,8 +300,7 @@ fn settings_this_version_cant_write_are_refused() {
         "path": "/x", "name": "x", "role": "peer", "backup": "daily",
     }))
     .unwrap();
-    let error = config
-        .edit(&[(ITEM, Change::Add(newer))])
+    let error = edit(&config, &[(ITEM, Change::Add(newer))])
         .unwrap_err()
         .to_string();
     assert!(error.contains("upgrade heighliner there"), "{error}");
@@ -310,20 +313,20 @@ fn removing_the_first_replica_keeps_the_files_comments() {
     let path = dir.path().join("config.toml");
     let config = file(&path);
     config.create(&Declared::default()).unwrap();
-    config.edit(&[(ITEM, Change::Add(peer("/x")))]).unwrap();
+    edit(&config, &[(ITEM, Change::Add(peer("/x")))]).unwrap();
     assert!(
         fs::read_to_string(&path)
             .unwrap()
             .starts_with(&format!("{HEADER}\n[replicas."))
     );
-    config.edit(&[(ITEM, Change::Remove)]).unwrap();
+    edit(&config, &[(ITEM, Change::Remove)]).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), HEADER);
 
     let original = format!(
         "# My Nodes.\n\n# The first.\n[replicas.{ITEM}]\nname = \"a\"\npath = \"/a\"\nrole = \"peer\"\n\n[replicas.{OTHER}]\nname = \"b\"\npath = \"/b\"\nrole = \"peer\"\n"
     );
     fs::write(&path, &original).unwrap();
-    config.edit(&[(ITEM, Change::Remove)]).unwrap();
+    edit(&config, &[(ITEM, Change::Remove)]).unwrap();
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
         format!(

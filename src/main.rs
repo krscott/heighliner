@@ -41,8 +41,8 @@ enum Command {
         state_dir: PathBuf,
         /// The TOML file declaring this Node's Replicas, which the daemon
         /// writes edits to and follows when it changes; config.toml in the
-        /// state directory if not given. Made from the Node's Replicas if
-        /// it doesn't exist.
+        /// state directory if not given. Written from the Node's Replicas
+        /// after the first pull round if it doesn't exist.
         #[arg(long)]
         config_file: Option<PathBuf>,
         /// Seconds between pulls of the other Nodes' records.

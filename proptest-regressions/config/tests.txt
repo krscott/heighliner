@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 8f77a42e7266a2f958ffb128f551b69dd4f7b6bf1e868ceaf8536ed019c855b2 # shrinks to skew = 0, steps = [(0, 0, Track { item: 1, node: 1, path: 0, role: 0 }), (0, 0, Sync { to: 1 }), (1, 0, RemoveReplica { item: 1, node: 1 }), (0, 0, AddReplica { item: 1, node: 0, path: 0, mirror: false })]

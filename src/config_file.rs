@@ -59,8 +59,6 @@ pub enum Error {
         path: PathBuf,
         source: io::Error,
     },
-    /// An edit found no file to edit.
-    Missing(PathBuf),
     /// An edit found the file changed since it was last read.
     Changed(PathBuf),
     /// An edit sets something this version can't write.
@@ -84,7 +82,6 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read { path, source } => write!(f, "can't read {}: {source}", path.display()),
-            Self::Missing(path) => write!(f, "{} is missing", path.display()),
             Self::Changed(path) => write!(
                 f,
                 "{} changed since heighliner last read it; try again in a few seconds",
@@ -212,15 +209,6 @@ impl ConfigFile {
         crate::api::replica_path(&expanded)
     }
 
-    /// Makes `edits` to the file, all or none, and returns what it then
-    /// declares.
-    pub fn edit(&self, edits: &[(ItemId, Change)]) -> Result<Declared, Error> {
-        let text = self
-            .read()?
-            .ok_or_else(|| Error::Missing(self.path.clone()))?;
-        self.edit_text(&text, edits)
-    }
-
     /// Writes `declared` as a new file.
     pub fn create(&self, declared: &Declared) -> Result<(), Error> {
         let edits: Vec<(ItemId, Change)> = declared
@@ -228,11 +216,12 @@ impl ConfigFile {
             .iter()
             .map(|(item, replica)| (*item, Change::Add(replica.clone())))
             .collect();
-        self.edit_text(HEADER, &edits).map(|_| ())
+        self.edit(HEADER, &edits).map(|_| ())
     }
 
-    /// Writes `text`, the file's contents, with `edits` made to it.
-    fn edit_text(&self, text: &str, edits: &[(ItemId, Change)]) -> Result<Declared, Error> {
+    /// Writes the file as `text`, its contents as read, with `edits` made
+    /// to it, all or none, and returns what it then declares.
+    pub fn edit(&self, text: &str, edits: &[(ItemId, Change)]) -> Result<Declared, Error> {
         let mut declared = self.parse(text)?;
         let mut doc: DocumentMut =
             text.parse()

@@ -54,6 +54,14 @@ fn a_backup_needs_paths_and_destinations() {
             .is_err()
     );
     assert!(Backup::new(vec![path("/a")], vec![]).check().is_err());
+    let twice = Backup::new(
+        vec![path("/a")],
+        vec![destination.clone(), destination.clone()],
+    );
+    assert_eq!(
+        twice.check(),
+        Err("destinations: nas:/b is named twice".into())
+    );
     let mut blank = backup.clone();
     blank.excludes = vec![" ".into()];
     assert!(blank.check().is_err());

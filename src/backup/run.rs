@@ -45,7 +45,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How the latest try at one of a Backup's destinations went.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DestinationRun {
-    /// When the run that tried it started.
+    /// When the run that tried it started or, if it was missed, when it
+    /// was, which retries count from.
     pub at: Timestamp,
     /// Why no snapshot was taken there, if none was.
     pub error: Option<String>,
@@ -164,16 +165,22 @@ impl Runner {
     ) -> Result<Vec<Destination>, String> {
         let runs = self.state.lock().unwrap().runs.get(name).cloned();
         let runs = runs.unwrap_or_default();
+        // The destinations tried in one run share its start.
+        let mut elapsed = BTreeMap::new();
         let mut due = Vec::new();
         for destination in &backup.destinations {
             let is_due = match runs.get(destination) {
                 None => true,
-                Some(run) => {
-                    run.retry_at().is_some_and(|at| at <= now)
-                        || schedule::next_after(&backup.schedule, run.at)
-                            .await?
-                            .is_some_and(|next| next <= now)
-                }
+                Some(run) if run.retry_at().is_some_and(|at| at <= now) => true,
+                Some(run) => match elapsed.get(&run.at) {
+                    Some(&elapsed) => elapsed,
+                    None => {
+                        let next = schedule::next_after(&backup.schedule, run.at).await?;
+                        let is_elapsed = next.is_some_and(|next| next <= now);
+                        elapsed.insert(run.at, is_elapsed);
+                        is_elapsed
+                    }
+                },
             };
             if is_due {
                 due.push(destination.clone());
@@ -183,7 +190,8 @@ impl Runner {
     }
 
     /// Runs `backup`, named `name`, from this Node, `me`, at `destinations`,
-    /// and keeps how it went there.
+    /// and keeps how it went at each as soon as it's known, so a run
+    /// stopped partway keeps what it took.
     pub async fn run(
         &self,
         name: &BackupName,
@@ -193,31 +201,69 @@ impl Runner {
         tailnet: &Tailnet,
     ) -> Runs {
         tracing::info!(backup = %name, "taking a backup's snapshots");
-        let mut tried = self
-            .snapshot(Timestamp::now(), name, backup, destinations, me, tailnet)
-            .await;
-        for (destination, run) in &tried {
-            match (&run.error, &run.missing) {
-                (None, None) => tracing::info!(backup = %name, %destination, "took a snapshot"),
-                (None, Some(missing)) => {
-                    tracing::warn!(backup = %name, %destination, %missing, "took a snapshot without files it couldn't read")
-                }
-                (Some(error), _) => {
-                    tracing::warn!(backup = %name, %destination, %error, "couldn't take a snapshot")
-                }
+        let at = Timestamp::now();
+        let blocked = match &backup.hook {
+            _ if self.password_file.is_none() => {
+                Some("this Node has no restic password file, so it can't take snapshots".to_owned())
+            }
+            Some(hook) => run_hook(hook).await.err(),
+            None => None,
+        };
+        let mut tried = Runs::new();
+        for destination in destinations {
+            let taken = match &blocked {
+                Some(error) => Err(error.clone()),
+                None => match receiver_address(destination, tailnet, self.port) {
+                    Ok(addr) => self.snapshot_to(addr, destination, name, backup, me).await,
+                    Err(error) => Err(error),
+                },
+            };
+            let run = self.keep(name, destination, at, taken);
+            tried.insert(destination.clone(), run);
+        }
+        tried
+    }
+
+    /// Keeps that `name`'s run started `at` took a snapshot at
+    /// `destination`, missing what it says, if anything, or why it didn't.
+    fn keep(
+        &self,
+        name: &BackupName,
+        destination: &Destination,
+        at: Timestamp,
+        taken: Result<Option<String>, String>,
+    ) -> DestinationRun {
+        match &taken {
+            Ok(None) => tracing::info!(backup = %name, %destination, "took a snapshot"),
+            Ok(Some(missing)) => {
+                tracing::warn!(backup = %name, %destination, %missing, "took a snapshot without files it couldn't read")
+            }
+            Err(error) => {
+                tracing::warn!(backup = %name, %destination, %error, "couldn't take a snapshot")
             }
         }
         let mut state = self.state.lock().unwrap();
         let runs = state.runs.entry(name.clone()).or_default();
-        for (destination, run) in &mut tried {
-            if run.error.is_some() {
-                let before = runs.get(destination).map_or(0, |run| run.failures);
-                run.failures = before.saturating_add(1);
-            }
-            runs.insert(destination.clone(), run.clone());
-        }
+        let run = match taken {
+            Ok(missing) => DestinationRun {
+                at,
+                error: None,
+                missing,
+                failures: 0,
+            },
+            Err(error) => DestinationRun {
+                at: Timestamp::now(),
+                error: Some(error),
+                missing: None,
+                failures: runs
+                    .get(destination)
+                    .map_or(0, |run| run.failures)
+                    .saturating_add(1),
+            },
+        };
+        runs.insert(destination.clone(), run.clone());
         self.save(&state);
-        tried
+        run
     }
 
     fn save(&self, state: &State) {
@@ -225,54 +271,6 @@ impl Runner {
         if let Err(error) = crate::atomic::write(&self.state_file, &saved, 0o600) {
             tracing::warn!(%error, path = %self.state_file.display(), "can't save when backups last ran");
         }
-    }
-
-    /// Takes `backup`'s snapshots at `destinations`.
-    #[allow(clippy::too_many_arguments)]
-    async fn snapshot(
-        &self,
-        at: Timestamp,
-        name: &BackupName,
-        backup: &Backup,
-        destinations: &[Destination],
-        me: &NodeId,
-        tailnet: &Tailnet,
-    ) -> Runs {
-        let ran = |error: Option<String>, missing: Option<String>| DestinationRun {
-            at,
-            error,
-            missing,
-            failures: 0,
-        };
-        let failed = |error: String| {
-            destinations
-                .iter()
-                .map(|destination| (destination.clone(), ran(Some(error.clone()), None)))
-                .collect()
-        };
-        if self.password_file.is_none() {
-            return failed(
-                "this Node has no restic password file, so it can't take snapshots".into(),
-            );
-        }
-        if let Some(hook) = &backup.hook
-            && let Err(error) = run_hook(hook).await
-        {
-            return failed(error);
-        }
-        let mut runs = Runs::new();
-        for destination in destinations {
-            let taken = match receiver_address(destination, tailnet, self.port) {
-                Ok(addr) => self.snapshot_to(addr, destination, name, backup, me).await,
-                Err(error) => Err(error),
-            };
-            let (error, missing) = match taken {
-                Ok(missing) => (None, missing),
-                Err(error) => (Some(error), None),
-            };
-            runs.insert(destination.clone(), ran(error, missing));
-        }
-        runs
     }
 
     /// Takes a snapshot in `me`'s repository at `destination`, served at
@@ -289,33 +287,56 @@ impl Runner {
         let found = repository_of(destination, me)?;
         let path = found.path.as_str();
         let repository = format!("rest:http://{addr}{path}/");
-        let known = self.state.lock().unwrap().found.contains(&found);
-        if known {
-            if !probe(addr, path).await? {
+        let is_known = || self.state.lock().unwrap().found.contains(&found);
+        // Only a repository not yet found may be made, by one Backup at a
+        // time, so whether it's been found is asked again on this one's turn.
+        let mut making = None;
+        if !is_known() {
+            let turn = self.making.clone().lock_owned().await;
+            if !is_known() {
+                making = Some(turn);
+            }
+        }
+        match (probe(addr, path).await?, making) {
+            (true, None) => {}
+            (false, None) => {
                 return Err(format!(
                     "the repository it took snapshots in at {destination} is gone; if it was on a disk, is the disk mounted? To start one afresh there, take {destination} out of this Node's Backups for a few minutes, then put it back"
                 ));
             }
-        } else {
-            let making = self.making.clone().lock_owned().await;
-            if !probe(addr, path).await? {
-                // Made in a task of its own, which a stopped run doesn't
-                // stop, since a repository half made can't be made again.
-                let init = self.restic_command(&repository, &["init"]);
-                let init = tokio::spawn(async move {
-                    let _making = making;
-                    restic_output(init).await
-                });
-                let init = init
+            (found_there, Some(making)) => {
+                let making = if found_there {
+                    making
+                } else {
+                    // Made in a task of its own, which a stopped run
+                    // doesn't stop, since a repository half made can't be
+                    // made again.
+                    let init = self.restic_command(&repository, &["init"]);
+                    let (making, init) = tokio::spawn(async move {
+                        let init = restic_output(init).await;
+                        (making, init)
+                    })
                     .await
-                    .map_err(|error| format!("can't make the repository: {error}"))??;
-                if !init.status.success() {
-                    return Err(format!("can't make the repository: {}", tail(&init)));
-                }
+                    .map_err(|error| format!("can't make the repository: {error}"))?;
+                    let init = init?;
+                    if !init.status.success() {
+                        let output = tail(&init);
+                        let hint = match output.contains("already contains keys") {
+                            true => format!(
+                                "; making it stopped partway before, so delete {path} on {} and it will be made afresh",
+                                destination.node
+                            ),
+                            false => String::new(),
+                        };
+                        return Err(format!("can't make the repository: {output}{hint}"));
+                    }
+                    making
+                };
+                let mut state = self.state.lock().unwrap();
+                state.found.insert(found);
+                self.save(&state);
+                drop(making);
             }
-            let mut state = self.state.lock().unwrap();
-            state.found.insert(found);
-            self.save(&state);
         }
         let tag = snapshot_tag(name);
         let mut args = vec!["backup", "--host", me.as_str(), "--tag", &tag];
@@ -371,17 +392,22 @@ fn repository_of(destination: &Destination, me: &NodeId) -> Result<Destination, 
     })
 }
 
-/// Runs `hook` in a process group of its own, which is killed if it takes
-/// longer than [`HOOK_TIMEOUT`] or the run is stopped, so that nothing it
-/// started, such as a database dump, outlives it.
+/// Runs `hook` in a process group of its own, which is killed when it
+/// exits, takes longer than [`HOOK_TIMEOUT`] or the run is stopped, so that
+/// nothing it started, such as a database dump, outlives it.
 async fn run_hook(hook: &str) -> Result<(), String> {
-    /// Kills the process group led by the hook unless disarmed.
+    /// The process group led by the hook, killed once.
     struct Group(Option<rustix::process::Pid>);
-    impl Drop for Group {
-        fn drop(&mut self) {
-            if let Some(group) = self.0 {
+    impl Group {
+        fn kill(&mut self) {
+            if let Some(group) = self.0.take() {
                 let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
             }
+        }
+    }
+    impl Drop for Group {
+        fn drop(&mut self) {
+            self.kill();
         }
     }
     let mut child = Command::new(hook)
@@ -401,8 +427,9 @@ async fn run_hook(hook: &str) -> Result<(), String> {
     let ran = async {
         let wait = async {
             let status = child.wait().await;
-            // Its leader is gone, so its group's ID could be another's.
-            group.0 = None;
+            // What it left running goes with it, so its output ends. While
+            // any of it runs, the group's ID can't be another's.
+            group.kill();
             status
         };
         let (status, stdout, stderr) = tokio::join!(wait, read_all(stdout), read_all(stderr));
@@ -547,6 +574,22 @@ mod tests {
         panic!("{} never appeared", socket.display());
     }
 
+    /// Writes a shell script at `path` from another process: a file this
+    /// one held open for writing would be inherited by any child forked
+    /// meanwhile on another thread, and couldn't be run ("Text file busy").
+    fn script(path: &Path, body: &str) {
+        let written = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s' "$1" >"$2" && chmod 755 "$2""#,
+            ])
+            .args(["sh", body])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(written.success());
+    }
+
     fn abs(path: &Path) -> AbsPath {
         AbsPath::new(path.to_str().unwrap()).unwrap()
     }
@@ -622,8 +665,8 @@ mod tests {
         assert_eq!(first[&laptop].failures, 1);
         let repository = repository_of(&nas, &alpha).unwrap();
         assert!(runner.state.lock().unwrap().found.contains(&repository));
-        // A destination added since is due at once; laptop waits, and
-        // waits no longer for the added one's run.
+        // A destination added since is due at once; laptop's retry isn't
+        // put off by the added one's run.
         let mut added = backup.clone();
         let new: Destination = "nas:/new".parse().unwrap();
         added.destinations.push(new.clone());
@@ -636,7 +679,7 @@ mod tests {
         runner.forget_others(&BTreeMap::from([(name.clone(), backup.clone())]), &alpha);
         assert_eq!(runner.last_runs()[&name], first);
         // Only laptop is tried again, and nas keeps its snapshot's run.
-        let retry = at.saturating_add(RETRY_AFTER);
+        let retry = first[&laptop].at.saturating_add(RETRY_AFTER);
         let due = runner.due(&name, &backup, retry).await.unwrap();
         assert_eq!(due, std::slice::from_ref(&laptop));
         let second = run(due).await;
@@ -813,15 +856,10 @@ mod tests {
     async fn a_stopped_hook_takes_what_it_started_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let (hook, pid) = (dir.path().join("hook"), dir.path().join("pid"));
-        fs::write(
+        script(
             &hook,
-            format!(
-                "#!/bin/sh\nsleep 1000 &\necho $! >{}\nwait\n",
-                pid.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            &format!("sleep 1000 &\necho $! >{}\nwait\n", pid.display()),
+        );
         let hook = hook.to_str().unwrap();
         let started = async {
             while !fs::read_to_string(&pid).is_ok_and(|pid| pid.ends_with('\n')) {
@@ -833,7 +871,12 @@ mod tests {
             () = started => {}
         }
         // The run was stopped, so the sleep it started is gone too.
-        let pid = fs::read_to_string(&pid).unwrap();
+        dies(&pid).await;
+    }
+
+    /// Waits for the process whose ID is in the file at `pid` to die.
+    async fn dies(pid: &Path) {
+        let pid = fs::read_to_string(pid).unwrap();
         let stat = format!("/proc/{}/stat", pid.trim());
         for _ in 0..100 {
             let state = fs::read_to_string(&stat).unwrap_or_default();
@@ -848,6 +891,20 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the hook's sleep outlived it");
+    }
+
+    #[tokio::test]
+    async fn a_hook_takes_what_it_left_running_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hook, pid) = (dir.path().join("hook"), dir.path().join("pid"));
+        script(
+            &hook,
+            &format!("sleep 1000 &\necho $! >{}\n", pid.display()),
+        );
+        // Done once it exits, though the sleep it left holds its output.
+        let ran = tokio::time::timeout(Duration::from_secs(10), run_hook(hook.to_str().unwrap()));
+        assert_eq!(ran.await, Ok(Ok(())));
+        dies(&pid).await;
     }
 
     #[test]

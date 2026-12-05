@@ -183,30 +183,31 @@ hook = "/run/current-system/sw/bin/dump-db"  # optional; runs before each
 schedule = "daily"                    # optional; a systemd calendar event
 ```
 
-A Node named as a destination, the Node itself included, serves a restic
-repository there for each Node that backs up to it, `/srv/backups/<node ID>`,
-append-only: the Node backing up can add snapshots but can't delete them. A
-destination's path may only have letters, digits, `/`, `-`, `_`, `.` and `~`.
-The directory must exist and be writable by heighliner's user on the receiving
-Node. It isn't made, and a repository that a Node has used isn't made again,
-since either may be on a disk that isn't mounted. So name a directory on the
-disk, not its mount point, and don't have it made at boot, as
+A Node named as a Destination, the Node itself included, is its Receiver: it
+serves a restic repository there for each Node that backs up to it,
+`/srv/backups/<node ID>`, append-only, so the Node backing up can add snapshots
+but can't delete them. A Destination's path may only have letters, digits, `/`,
+`-`, `_`, `.` and `~`. The directory must exist and be writable by heighliner's
+user on the Receiver. It isn't made, and a repository that a Node has used isn't
+made again, since either may be on a disk that isn't mounted. So name a
+directory on the disk, not its mount point, and don't have it made at boot, as
 `systemd.tmpfiles.rules` would. To start a repository afresh where one is gone,
-take its destination out of the Node's Backups for a few minutes, then put it
-back.
-The receiver marks each repository with a `.heighliner-repository` file, and
-snapshots leave out directories holding one, so no Node backs up the
+take its Destination out of the Node's Backups for a few minutes, then put it
+back. If making a repository stopped partway, restic refuses to make it again,
+saying it "already contains keys"; delete that repository's directory on the
+Receiver. The Receiver marks each repository with a `.heighliner-repository`
+file, and snapshots leave out directories holding one, so no Node backs up the
 repositories it keeps, even once no Backup sends to them.
 
-A Backup first runs as soon as it's declared, then at each destination whenever
+A Backup first runs as soon as it's declared, then at each Destination whenever
 its schedule has come due since it last ran there, so a Node that was off
-catches up when it starts. A destination added later is tried at once. A
-destination missed is tried again a minute later, then after twice as long each
-time, up to an hour.
-If the hook fails, or takes over an hour, no snapshot is taken; a hook that's
-stopped takes whatever it started with it. A run whose Backup is changed or
-removed is stopped. Each snapshot is tagged `heighliner-backup=<name>` and has
-the Node's ID as its host. The daemon logs each run.
+catches up when it starts. A Destination added later is tried at once. A
+Destination missed is tried again a minute later, then after twice as long each
+time, up to an hour. If the hook fails, or takes over an hour, no snapshot is
+taken. Whatever the hook started is stopped when it exits or is stopped. A run
+whose Backup is changed or removed is stopped. Each snapshot is tagged
+`heighliner-backup=<name>` and has the Node's ID as its host. The daemon logs
+each run.
 
 restic and the hook run as heighliner's user, in its service's sandbox, which
 can only reach the tailnet. Files that user can't read are left out of a

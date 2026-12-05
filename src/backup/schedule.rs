@@ -42,7 +42,8 @@ pub async fn next_after(schedule: &str, after: Timestamp) -> Result<Option<Times
 
 /// The next elapse in `systemd-analyze calendar`'s output. It gives it in
 /// UTC on its own line unless local time is UTC already, whatever the zone
-/// is called there, such as GMT.
+/// is called there, such as GMT. It gives whole seconds, dropping any
+/// fraction, so the event is taken to elapse at the end of its second.
 fn next_elapse(output: &str) -> Option<Timestamp> {
     let field = |name: &str| {
         output
@@ -63,7 +64,7 @@ fn next_elapse(output: &str) -> Option<Timestamp> {
     let [year, month, day]: [u64; 3] = date.try_into().ok()?;
     let [hour, minute, second]: [u64; 3] = time.try_into().ok()?;
     let secs = days_since_epoch(year, month, day)? * 86_400 + hour * 3600 + minute * 60 + second;
-    Some(Timestamp::from_millis(secs * 1000))
+    Some(Timestamp::from_millis(secs * 1000 + 999))
 }
 
 /// Howard Hinnant's days-from-civil algorithm, for dates from 1970 on.
@@ -123,6 +124,10 @@ Normalized form: Mon *-*-* 03:00:00
         let later = Timestamp::from_millis(1_700_000_000_600);
         let next = next_after("*:*:20.5", later).await.unwrap();
         assert_eq!(next.unwrap().to_string(), "2023-11-14T22:14:20Z");
+        // Nor is one due before it elapses within its second.
+        let earlier = Timestamp::from_millis(1_700_000_000_100);
+        let next = next_after("*:*:20.5", earlier).await.unwrap();
+        assert_eq!(next, Some(Timestamp::from_millis(1_700_000_000_999)));
         let past = next_after("2020-01-01 00:00:00 UTC", after).await;
         assert_eq!(past, Ok(None));
         assert!(next_after("nightly", after).await.is_err());

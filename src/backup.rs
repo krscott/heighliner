@@ -5,7 +5,7 @@
 //! named as a destination serves an append-only restic REST server for it
 //! ([`receiver`]), so a source can add snapshots but not delete them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -355,6 +355,14 @@ impl Backup {
         }
         if self.destinations.is_empty() {
             return Err("destinations: it needs at least one".into());
+        }
+        let mut named = BTreeSet::new();
+        if let Some(twice) = self
+            .destinations
+            .iter()
+            .find(|destination| !named.insert(*destination))
+        {
+            return Err(format!("destinations: {twice} is named twice"));
         }
         if let Some(exclude) = self
             .excludes

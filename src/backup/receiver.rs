@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -62,8 +61,17 @@ pub struct Receiver {
     /// Where the REST servers' sockets go.
     socket_dir: PathBuf,
     servers: Mutex<Servers>,
-    /// The directories whose check is hung.
-    hung: Arc<Mutex<BTreeSet<AbsPath>>>,
+    /// The directories being checked.
+    checks: Arc<Mutex<BTreeMap<AbsPath, Checks>>>,
+}
+
+/// The checks of a directory that haven't finished.
+#[derive(Default)]
+struct Checks {
+    running: usize,
+    /// Whether one has taken too long, so that no other is started until
+    /// they all finish.
+    hung: bool,
 }
 
 #[derive(Default)]
@@ -107,7 +115,7 @@ impl Receiver {
         Self {
             socket_dir,
             servers: Mutex::default(),
-            hung: Arc::default(),
+            checks: Arc::default(),
         }
     }
 
@@ -200,22 +208,28 @@ impl Receiver {
             server.map_err(|error| unavailable(format!("can't receive backups: {error}")))?;
         // Checked on each request, since a disk unmounted under a running
         // REST server would have it make the repository again below, and on
-        // a thread of its own, since a hung disk hangs it. While a check of
-        // the directory hangs, no other is started, so hung threads don't
-        // pile up.
+        // a thread of its own, since a hung disk hangs it. Once a check
+        // hangs, no other starts, so hung threads don't pile up.
         let hung = || unavailable(format!("{dir} isn't answering; is its disk hung?"));
-        if self.hung.lock().unwrap().contains(&dir) {
-            return Err(hung());
+        {
+            let mut checks = self.checks.lock().unwrap();
+            let checks = checks.entry(dir.clone()).or_default();
+            if checks.hung {
+                return Err(hung());
+            }
+            checks.running += 1;
         }
-        let done = Arc::new(AtomicBool::new(false));
         let check = {
-            let (dir, caller, done, hung) =
-                (dir.clone(), caller.clone(), done.clone(), self.hung.clone());
+            let (dir, caller, checks) = (dir.clone(), caller.clone(), self.checks.clone());
             tokio::task::spawn_blocking(move || {
                 let checked = check_dir(&dir, &caller);
-                let mut hung = hung.lock().unwrap();
-                done.store(true, Ordering::Relaxed);
-                hung.remove(&dir);
+                let mut checks = checks.lock().unwrap();
+                if let Some(running) = checks.get_mut(&dir) {
+                    running.running -= 1;
+                    if running.running == 0 {
+                        checks.remove(&dir);
+                    }
+                }
                 checked
             })
         };
@@ -224,9 +238,8 @@ impl Receiver {
             Ok(Ok(Err(error))) => Err(unavailable(error)),
             Ok(Err(error)) => Err(unavailable(error.to_string())),
             Err(_) => {
-                let mut marked = self.hung.lock().unwrap();
-                if !done.load(Ordering::Relaxed) {
-                    marked.insert(dir.clone());
+                if let Some(checks) = self.checks.lock().unwrap().get_mut(&dir) {
+                    checks.hung = true;
                 }
                 Err(hung())
             }
@@ -259,7 +272,7 @@ fn start(socket_dir: &Path, dir: &AbsPath, number: usize) -> Result<Server, Stri
 
 /// How long a receiving directory has to be found, before a request is
 /// refused.
-const DIR_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const DIR_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Fails unless `dir` is a directory, and marks `source`'s repository
 /// there, if it exists, so that this Node's snapshots leave it out. A

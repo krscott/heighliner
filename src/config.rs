@@ -15,8 +15,8 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hlc::{Clock, Hlc, Timestamp};
@@ -147,13 +147,8 @@ impl ItemEntry {
         *self.agreed(|replica| &replica.retention_days)
     }
 
-    /// Whether every Replica is paused.
-    pub fn paused(&self) -> bool {
-        self.replicas.values().all(|replica| replica.paused)
-    }
-
-    /// Its Direction, unless its Roles mix a source with another Replica
-    /// that sends.
+    /// Its Direction, unless its Roles fit neither: a source alongside
+    /// another Replica that sends, or no Replica that sends.
     pub fn direction(&self) -> Option<Direction> {
         let mut senders = self
             .replicas
@@ -165,6 +160,7 @@ impl ItemEntry {
                     source: source.clone(),
                 })
             }
+            (None, _) => None,
             _ if self
                 .replicas
                 .values()
@@ -217,9 +213,26 @@ impl Config {
             .collect()
     }
 
+    /// Whether `item` is paused: every Replica of it is, leaving out a
+    /// Departed Node's unless only those are left.
+    pub fn paused(&self, item: ItemId) -> bool {
+        let Some(entry) = self.items.get(&item) else {
+            return false;
+        };
+        let mut staying = entry
+            .replicas
+            .iter()
+            .filter(|(node, _)| !self.departed.contains(*node))
+            .peekable();
+        if staying.peek().is_none() {
+            return entry.replicas.values().all(|replica| replica.paused);
+        }
+        staying.all(|(_, replica)| replica.paused)
+    }
+
     /// A new Replica of `item` at `path` that gives the Item the settings
-    /// most of its Replicas give it: a mirror on a one-way Item or if
-    /// `mirror`, and otherwise a peer.
+    /// most of its Replicas give it, and is paused if the Item is: a mirror
+    /// on a one-way Item or if `mirror`, and otherwise a peer.
     pub fn new_replica(&self, item: ItemId, path: AbsPath, mirror: bool) -> Option<Replica> {
         let entry = self.items.get(&item)?;
         let role = match entry.direction() {
@@ -230,6 +243,7 @@ impl Config {
         let mut replica = Replica::new(path, entry.name(), role);
         replica.excludes = entry.excludes().to_vec();
         replica.retention_days = entry.retention_days();
+        replica.paused = self.paused(item);
         Some(replica)
     }
 
@@ -457,11 +471,10 @@ impl Config {
                     .into_iter()
                     .map(|setting| Problem::Disagreement { item, setting }),
             );
-            if entry.direction().is_none() {
-                self.problems.push(Problem::MixedRoles { item });
-            }
             if !entry.has_sender() {
                 self.problems.push(Problem::NoSender { item });
+            } else if entry.direction().is_none() {
+                self.problems.push(Problem::MixedRoles { item });
             }
         }
     }
@@ -491,7 +504,8 @@ impl Config {
 }
 
 /// A change to one Replica.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", content = "with", rename_all = "kebab-case")]
 pub enum Change {
     /// Adds it, which starts a new Item if the Item has no other Replica.
     Add(Replica),
@@ -642,6 +656,62 @@ impl ConfigDb {
     /// Drops versions and tombstones that expired more than `window` ago.
     pub fn prune(&mut self, now: Timestamp, window: Duration) {
         self.store.prune(now, window);
+    }
+
+    /// Makes this Node's Replica records match `declared`, its config
+    /// file's Replicas, which are the source of truth for them, whatever
+    /// Problems that brings. Returns whether anything changed.
+    pub fn declare(&mut self, now: Timestamp, declared: &BTreeMap<ItemId, Replica>) -> bool {
+        let config = self.config();
+        let me = self.node().clone();
+        // A Node that has left declares nothing, so that the others can
+        // remove its Replicas for good.
+        if config.departed.contains(&me) {
+            return false;
+        }
+        let suffix = format!("/{me}");
+        let undeclared: Vec<RecordKey> = self
+            .store
+            .records()
+            .filter(|(key, record)| {
+                key.kind == REPLICA_KIND && key.id.ends_with(&suffix) && is_live(Some(record))
+            })
+            .filter(|(key, _)| {
+                parse_replica_id(&key.id).is_ok_and(|(item, _)| !declared.contains_key(&item))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut changed = !undeclared.is_empty();
+        for key in undeclared {
+            self.delete(now, key);
+        }
+        for (item, replica) in declared {
+            let current = config
+                .items
+                .get(item)
+                .and_then(|entry| entry.replicas.get(&me));
+            if current != Some(replica) {
+                self.write(now, replica_key(*item, &me), replica);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// This Node's readable Replicas, as its config file would declare
+    /// them.
+    pub fn own_replicas(&self) -> BTreeMap<ItemId, Replica> {
+        let me = self.node();
+        self.config()
+            .items
+            .into_iter()
+            .filter_map(|(item, mut entry)| Some((item, entry.replicas.remove(me)?)))
+            .collect()
+    }
+
+    /// Whether `edits` could be made, without making them.
+    pub fn check(&self, now: Timestamp, edits: &[Edit]) -> Result<(), EditError> {
+        self.clone().apply(now, edits)
     }
 
     /// Makes `edits`, all or none. Pausing keeps the fields this version

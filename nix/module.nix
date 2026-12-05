@@ -185,8 +185,8 @@ in
         default = 7131;
         description = ''
           The port this Node serves the restic repositories it receives
-          other Nodes' Backups in on, on its Tailscale addresses. Every
-          Node of a Fleet must use the same one.
+          Backups in on, on its Tailscale addresses. Every Node of a Fleet
+          must use the same one.
         '';
       };
 

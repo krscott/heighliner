@@ -1,5 +1,5 @@
-//! Serving the restic repositories that other Nodes' Backups send their
-//! snapshots to.
+//! Serving the restic repositories that Backups send their snapshots to,
+//! this Node's own included.
 //!
 //! For each directory on this Node that a Backup names as a destination, a
 //! restic REST server runs on a Unix socket, append-only, so that a source
@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -108,38 +109,46 @@ impl Receiver {
 
     /// Runs a REST server for each directory in `served`, and stops the
     /// others. A server that stopped, or couldn't start, is started again.
+    /// Directories are looked at with the servers unlocked, so a hung disk
+    /// holds up no request for another.
     pub fn serve(&self, served: BTreeMap<AbsPath, BTreeSet<NodeId>>) {
-        let mut servers = self.servers.lock().unwrap();
-        let Servers {
-            served: running,
-            next,
-        } = &mut *servers;
-        running.retain(|dir, _| served.contains_key(dir));
-        for (dir, sources) in served {
-            let last_error = match running.get_mut(&dir) {
-                None => None,
-                Some(served) => match &mut served.server {
-                    Ok(server) => match server.process.try_wait() {
-                        Ok(None) => {
-                            served.sources = sources;
-                            continue;
-                        }
-                        Ok(Some(status)) => {
-                            tracing::warn!(dir = %dir, %status, "a backup receiver stopped; starting it again");
-                            None
-                        }
-                        Err(error) => {
-                            tracing::warn!(dir = %dir, %error, "can't tell whether a backup receiver runs; starting it again");
-                            None
-                        }
+        let mut starting = Vec::new();
+        {
+            let mut servers = self.servers.lock().unwrap();
+            let Servers {
+                served: running,
+                next,
+            } = &mut *servers;
+            running.retain(|dir, _| served.contains_key(dir));
+            for (dir, sources) in served {
+                let last_error = match running.get_mut(&dir) {
+                    None => None,
+                    Some(served) => match &mut served.server {
+                        Ok(server) => match server.process.try_wait() {
+                            Ok(None) => {
+                                served.sources = sources;
+                                continue;
+                            }
+                            Ok(Some(status)) => {
+                                tracing::warn!(dir = %dir, %status, "a backup receiver stopped; starting it again");
+                                None
+                            }
+                            Err(error) => {
+                                tracing::warn!(dir = %dir, %error, "can't tell whether a backup receiver runs; starting it again");
+                                None
+                            }
+                        },
+                        Err(error) => Some(error.clone()),
                     },
-                    Err(error) => Some(error.clone()),
-                },
-            };
-            // Stopped first, so its socket is gone before another's.
-            running.remove(&dir);
-            let server = self.start(&dir, *next);
-            *next += 1;
+                };
+                // Stopped first, so its socket is gone before another's.
+                running.remove(&dir);
+                starting.push((dir, sources, last_error, *next));
+                *next += 1;
+            }
+        }
+        for (dir, sources, last_error, number) in starting {
+            let server = self.start(&dir, number);
             match &server {
                 // Logged once, not on every try.
                 Err(error) if last_error.as_ref() != Some(error) => {
@@ -148,7 +157,8 @@ impl Receiver {
                 Err(_) => {}
                 Ok(_) => tracing::info!(dir = %dir, "receiving backups"),
             }
-            running.insert(dir, Served { sources, server });
+            let served = Served { sources, server };
+            self.servers.lock().unwrap().served.insert(dir, served);
         }
     }
 
@@ -176,46 +186,66 @@ impl Receiver {
 
     /// The socket of the REST server for `caller`'s repository that `path`
     /// is in, and `path` within that server.
-    fn route(
+    async fn route(
         &self,
         caller: &NodeId,
         path: &str,
     ) -> Result<(PathBuf, String), (StatusCode, String)> {
-        let servers = self.servers.lock().unwrap();
-        let found = servers
-            .served
-            .iter()
-            .rev()
-            .filter(|(_, served)| served.sources.contains(caller))
-            .find_map(|(dir, served)| {
-                let repository = repository(dir, caller);
-                let rest = path.strip_prefix(&repository)?;
-                (rest.is_empty() || rest.starts_with('/')).then_some((dir, served, rest))
-            });
-        let Some((dir, served, rest)) = found else {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "none of your Backups sends snapshots to this repository on this Node".into(),
-            ));
+        let (dir, rest, server) = {
+            let servers = self.servers.lock().unwrap();
+            let found = servers
+                .served
+                .iter()
+                .rev()
+                .filter(|(_, served)| served.sources.contains(caller))
+                .find_map(|(dir, served)| {
+                    let repository = repository(dir, caller);
+                    let rest = path.strip_prefix(&repository)?;
+                    (rest.is_empty() || rest.starts_with('/')).then_some((dir, served, rest))
+                });
+            let Some((dir, served, rest)) = found else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "none of your Backups sends snapshots to this repository on this Node".into(),
+                ));
+            };
+            let server = match &served.server {
+                Ok(server) => Ok(server.socket.clone()),
+                Err(error) => Err(error.clone()),
+            };
+            (dir.clone(), rest.to_owned(), server)
         };
-        if !in_repository(rest) {
+        if !in_repository(&rest) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "that isn't a path in a restic repository".into(),
             ));
         }
-        // Checked on each request too: a disk unmounted under a running
-        // REST server would have it make the repository again below.
-        check_dir(dir).map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
-        match &served.server {
-            Ok(server) => Ok((server.socket.clone(), format!("/{caller}{rest}"))),
-            Err(error) => Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("can't receive backups: {error}"),
-            )),
+        let unavailable = |error| (StatusCode::SERVICE_UNAVAILABLE, error);
+        let socket =
+            server.map_err(|error| unavailable(format!("can't receive backups: {error}")))?;
+        // Checked on each request too, since a disk unmounted under a
+        // running REST server would have it make the repository again
+        // below, and on a thread of its own, since a hung disk hangs it.
+        let checked = {
+            let dir = dir.clone();
+            tokio::time::timeout(
+                DIR_CHECK_TIMEOUT,
+                tokio::task::spawn_blocking(move || check_dir(&dir)),
+            )
+            .await
+        };
+        match checked {
+            Ok(Ok(Ok(()))) => Ok((socket, format!("/{caller}{rest}"))),
+            Ok(Ok(Err(error))) => Err(unavailable(error)),
+            Ok(Err(_)) | Err(_) => Err(unavailable(format!("{dir} isn't answering"))),
         }
     }
 }
+
+/// How long a receiving directory has to be found, before a request is
+/// refused.
+const DIR_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Fails unless `dir` is a directory. One missing isn't made: it may be on
 /// a disk that isn't mounted, and repositories written in its place would
@@ -267,7 +297,7 @@ async fn forward(State(receiver): State<Arc<Receiver>>, mut request: Request) ->
     else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    let (socket, path) = match receiver.route(&caller, request.uri().path()) {
+    let (socket, path) = match receiver.route(&caller, request.uri().path()).await {
         Ok(route) => route,
         Err(refused) => return refused.into_response(),
     };

@@ -188,16 +188,20 @@ repository there for each Node that backs up to it, `/srv/backups/<node ID>`,
 append-only: the Node backing up can add snapshots but can't delete them. A
 destination's path may only have letters, digits, `/`, `-`, `_`, `.` and `~`.
 The directory must exist and be writable by heighliner's user on the receiving
-Node. It isn't made, and a repository that a Backup has used isn't made again,
-since either may be on a disk that isn't mounted; name a directory on the disk,
-not its mount point. Snapshots leave out the repositories on the Node they're
-taken on.
+Node. It isn't made, and a repository that a Node has used isn't made again,
+since either may be on a disk that isn't mounted. So name a directory on the
+disk, not its mount point, and don't have it made at boot, as
+`systemd.tmpfiles.rules` would. To start a repository afresh where one is gone,
+take its destination out of the Node's Backups for a minute, then put it back.
+Snapshots leave out the repositories on the Node they're taken on.
 
 A Backup first runs as soon as it's declared, then whenever its schedule has
 come due since its last run, so a Node that was off catches up when it starts.
-The destinations a run missed are tried again a minute later, then after twice
-as long each time, up to an hour. If the hook fails, or takes over an hour, no
-snapshot is taken. Each snapshot is tagged `heighliner-backup=<name>` and has
+A destination added later is tried at once. The destinations a run missed are
+tried again a minute later, then after twice as long each time, up to an hour.
+If the hook fails, or takes over an hour, no snapshot is taken; a hook that's
+stopped takes whatever it started with it. A run whose Backup is changed or
+removed is stopped. Each snapshot is tagged `heighliner-backup=<name>` and has
 the Node's ID as its host. The daemon logs each run.
 
 restic and the hook run as heighliner's user, in its service's sandbox, which

@@ -5,8 +5,9 @@ use tokio::process::Command;
 
 use crate::hlc::Timestamp;
 
-/// When the calendar event `schedule` next elapses after `after`.
-pub async fn next_after(schedule: &str, after: Timestamp) -> Result<Timestamp, String> {
+/// When the calendar event `schedule` next elapses after `after`, if it
+/// ever does.
+pub async fn next_after(schedule: &str, after: Timestamp) -> Result<Option<Timestamp>, String> {
     let output = Command::new("systemd-analyze")
         .arg("calendar")
         .arg("--iterations=1")
@@ -23,8 +24,16 @@ pub async fn next_after(schedule: &str, after: Timestamp) -> Result<Timestamp, S
             error.trim()
         ));
     }
-    next_elapse(&String::from_utf8_lossy(&output.stdout))
-        .ok_or_else(|| format!("schedule {schedule:?} never elapses again"))
+    let output = String::from_utf8_lossy(&output.stdout);
+    if output
+        .lines()
+        .any(|line| line.trim() == "Next elapse: never")
+    {
+        return Ok(None);
+    }
+    next_elapse(&output).map(Some).ok_or_else(|| {
+        format!("can't read systemd-analyze's answer for schedule {schedule:?}: {output}")
+    })
 }
 
 /// The next elapse in `systemd-analyze calendar`'s output. It gives it in
@@ -103,9 +112,11 @@ Normalized form: Mon *-*-* 03:00:00
         // 2023-11-14T22:13:20Z.
         let after = Timestamp::from_millis(1_700_000_000_000);
         let next = next_after("*-*-* 00:00:00 UTC", after).await.unwrap();
-        assert_eq!(next.to_string(), "2023-11-15T00:00:00Z");
+        assert_eq!(next.unwrap().to_string(), "2023-11-15T00:00:00Z");
         let next = next_after("*:0/15", after).await.unwrap();
-        assert_eq!(next.to_string(), "2023-11-14T22:15:00Z");
+        assert_eq!(next.unwrap().to_string(), "2023-11-14T22:15:00Z");
+        let past = next_after("2020-01-01 00:00:00 UTC", after).await;
+        assert_eq!(past, Ok(None));
         assert!(next_after("nightly", after).await.is_err());
     }
 

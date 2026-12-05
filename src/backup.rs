@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use axum::Router;
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::config::ConfigDb;
 use crate::hlc::Timestamp;
@@ -34,11 +34,11 @@ pub const DEFAULT_PORT: u16 = 7131;
 const RUN_CHECK_EVERY: Duration = Duration::from_secs(60);
 
 /// How often the directories this Node receives Backups in are checked,
-/// for other Nodes' new Backups and for REST servers to start again.
+/// for new Backups that send there and for REST servers to start again.
 const RECEIVE_CHECK_EVERY: Duration = Duration::from_secs(15);
 
 /// This Node's part in Backups: taking its own Backups' snapshots, and
-/// receiving the other Nodes'.
+/// receiving those of the Backups that name it, its own included.
 pub struct Backups {
     /// The port receivers serve repositories on.
     pub port: u16,
@@ -66,12 +66,15 @@ impl Backups {
 
     /// Takes this Node's Backups' snapshots as they come due, until
     /// dropped. Each Backup runs on its own, so a slow one holds up no
-    /// other, and only once at a time. A departed Node takes none.
+    /// other, and only once at a time; a run whose Backup is changed or
+    /// removed is stopped. A departed Node takes none.
     pub async fn run<T: LocalApi>(self: Arc<Self>, api: &T, db: &Mutex<ConfigDb>) {
         let mut checks = tokio::time::interval(RUN_CHECK_EVERY);
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut runs = JoinSet::new();
-        let mut running: BTreeMap<tokio::task::Id, BackupName> = BTreeMap::new();
+        // Each running Backup, as it was when its run started.
+        let mut running: BTreeMap<tokio::task::Id, (BackupName, Backup, AbortHandle)> =
+            BTreeMap::new();
         // Each Backup's schedule's error, logged when it first appears.
         let mut invalid: BTreeMap<BackupName, String> = BTreeMap::new();
         loop {
@@ -90,15 +93,21 @@ impl Backups {
                 let db = db.lock().unwrap();
                 (db.node().clone(), db.config())
             };
-            if config.departed.contains(&me) {
-                continue;
+            let backups = match config.departed.contains(&me) {
+                true => BTreeMap::new(),
+                false => config.backups.get(&me).cloned().unwrap_or_default(),
+            };
+            for (name, backup, run) in running.values() {
+                if backups.get(name) != Some(backup) {
+                    tracing::info!(backup = %name, "stopping a backup's run, since the backup changed");
+                    run.abort();
+                }
             }
-            let backups = config.backups.get(&me).cloned().unwrap_or_default();
-            self.runner.forget_others(backups.keys());
+            self.runner.forget_others(&backups, &me);
             invalid.retain(|name, _| backups.contains_key(name));
             let mut tailnet = None;
             for (name, backup) in backups {
-                if running.values().any(|running| *running == name) {
+                if running.values().any(|(running, ..)| *running == name) {
                     continue;
                 }
                 let destinations = match self.runner.due(&name, &backup, Timestamp::now()).await {
@@ -125,30 +134,27 @@ impl Backups {
                     }
                 }
                 let tailnet = tailnet.clone().expect("asked above");
-                // A snapshot of this Node's paths leaves out the repositories
-                // it holds, its own and other Nodes'.
-                let excluded: Vec<AbsPath> = config
-                    .backups
-                    .values()
-                    .flat_map(BTreeMap::values)
-                    .flat_map(|backup| &backup.destinations)
-                    .filter(|destination| destination.node == tailnet.me().name)
-                    .map(|destination| destination.path.clone())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                let (this, me, run_name) = (self.clone(), me.clone(), name.clone());
-                let task = runs.spawn(async move {
+                let excluded = repositories_on(&config, &tailnet.me().name);
+                let (this, me, run_name, run_backup) =
+                    (self.clone(), me.clone(), name.clone(), backup.clone());
+                let run = runs.spawn(async move {
                     this.runner
-                        .run(&run_name, &backup, &destinations, &me, &tailnet, &excluded)
+                        .run(
+                            &run_name,
+                            &run_backup,
+                            &destinations,
+                            &me,
+                            &tailnet,
+                            &excluded,
+                        )
                         .await;
                 });
-                running.insert(task.id(), name);
+                running.insert(run.id(), (name, backup, run));
             }
         }
     }
 
-    /// Runs a REST server for each directory other Nodes' Backups send
+    /// Runs a REST server for each directory Backups send
     /// snapshots to on this Node, until dropped.
     pub async fn receive<T: LocalApi>(&self, api: &T, db: &Mutex<ConfigDb>) {
         let mut checks = tokio::time::interval(RECEIVE_CHECK_EVERY);
@@ -167,9 +173,30 @@ impl Backups {
                 let db = db.lock().unwrap();
                 receiver::served(&db.config(), db.node(), &me.name)
             };
-            self.receiver.serve(served);
+            // Off the runtime's threads, since a hung disk hangs a look at
+            // its directory.
+            let receiver = self.receiver.clone();
+            let _ = tokio::task::spawn_blocking(move || receiver.serve(served)).await;
         }
     }
+}
+
+/// The repositories on the Node named `name`, which its snapshots leave
+/// out: every Node's that sends there, departed Nodes' included, since
+/// their repositories stay.
+fn repositories_on(config: &crate::config::Config, name: &str) -> Vec<AbsPath> {
+    let repositories: BTreeSet<AbsPath> = config
+        .backups
+        .iter()
+        .flat_map(|(source, backups)| {
+            backups
+                .values()
+                .flat_map(|backup| &backup.destinations)
+                .filter(|destination| destination.node == name)
+                .filter_map(move |destination| AbsPath::new(destination.repository(source)).ok())
+        })
+        .collect();
+    repositories.into_iter().collect()
 }
 
 /// The tag on every snapshot a Backup takes, naming it, so that a

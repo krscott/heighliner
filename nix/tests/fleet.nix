@@ -48,6 +48,8 @@ pkgs.testers.runNixOSTest {
     alpha = {
       imports = [ node ];
       services.heighliner.remoteInput.enable = true;
+      # Where alpha keeps its own Backup's snapshots.
+      systemd.tmpfiles.rules = [ "d /srv/local 0700 alice users -" ];
     };
     beta = {
       imports = [ node ];
@@ -238,7 +240,8 @@ pkgs.testers.runNixOSTest {
         as_alice(
             alpha,
             "printf '%s\\n' '[backups.docs]' 'paths = [\"~/docs\"]'"
-            " 'destinations = [\"beta:/srv/backups\"]' >>/var/lib/heighliner/config.toml",
+            " 'destinations = [\"beta:/srv/backups\", \"alpha:/srv/local\"]'"
+            " >>/var/lib/heighliner/config.toml",
         )
         alpha_id = json.loads(alpha.succeed("tailscale status --json"))["Self"]["ID"]
         repository = f"/srv/backups/{alpha_id}"
@@ -251,6 +254,11 @@ pkgs.testers.runNixOSTest {
             timeout=300,
         )
         beta.succeed(f"{restic} -r {repository} dump latest /home/alice/docs/hello.txt | grep -qx hello")
+        # alpha's own destination goes through its own receiver.
+        alpha.wait_until_succeeds(
+            f"{restic} -r /srv/local/{alpha_id} snapshots --json | grep -qF '\"hostname\":\"{alpha_id}\"'",
+            timeout=60,
+        )
         snapshot = json.loads(beta.succeed(f"{restic} -r {repository} snapshots --json"))[0]["id"]
         # alpha can add to its repository but not delete from it.
         url = f"rest:http://{beta_ip}:7131{repository}/"

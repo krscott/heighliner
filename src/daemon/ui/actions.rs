@@ -127,7 +127,7 @@ async fn done<T: LocalApi + Clone>(
             let status = api.status().await;
             let main = html! {
                 h1 { "Couldn't " (what) }
-                p.callout { (message) }
+                p.callout.refusal { (message) }
                 p { a href=(back) { "Back" } }
             };
             outcome_page(&status, &format!("Couldn't {what}"), code, main)

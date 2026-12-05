@@ -123,6 +123,8 @@ fn mistakes_are_refused_saying_where() {
             "{error}"
         );
         assert!(error.contains(expected), "{expected}: {error}");
+        // Its lines end where its text does, for the CLI's indenting.
+        assert_eq!(error, error.trim_end());
     }
 }
 

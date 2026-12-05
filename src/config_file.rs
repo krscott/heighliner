@@ -164,8 +164,8 @@ impl ConfigFile {
             path: self.path.clone(),
             error,
         };
-        let contents: Contents =
-            toml_edit::de::from_str(text).map_err(|e| invalid(e.to_string()))?;
+        let contents: Contents = toml_edit::de::from_str(text)
+            .map_err(|e| invalid(e.to_string().trim_end().to_owned()))?;
         let mut declared = Declared::default();
         for (key, declaration) in contents.replicas {
             let item: ItemId = key
@@ -227,7 +227,7 @@ impl ConfigFile {
             text.parse()
                 .map_err(|e: toml_edit::TomlError| Error::Invalid {
                     path: self.path.clone(),
-                    error: e.to_string(),
+                    error: e.to_string().trim_end().to_owned(),
                 })?;
         for (item, change) in edits {
             let key = item.to_string();

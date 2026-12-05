@@ -174,9 +174,10 @@ p {
   padding-left: 1.25rem;
 }
 
-/* A Problem may span lines, such as a config file's parse error, and hold
-   long paths. */
-.problems li {
+/* A Problem or refusal may span lines, such as a config file's parse
+   error, and hold long paths. */
+.problems li,
+.refusal {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }

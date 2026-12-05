@@ -1,0 +1,338 @@
+use std::os::unix::fs::symlink;
+
+use super::*;
+
+const ITEM: ItemId = ItemId::from_u128(1);
+const OTHER: ItemId = ItemId::from_u128(2);
+
+fn file(path: &Path) -> ConfigFile {
+    ConfigFile::new(path.to_owned(), Some(AbsPath::new("/home/alice").unwrap()))
+}
+
+/// Edits the file as it is now.
+fn edit(config: &ConfigFile, edits: &[(ItemId, Change)]) -> Result<Declared, Error> {
+    let text = config.read()?.expect("the file exists");
+    config.edit(&text, edits)
+}
+
+fn peer(path: &str) -> Replica {
+    Replica::new(AbsPath::new(path).unwrap(), "docs", Role::Peer)
+}
+
+#[test]
+fn reads_what_it_declares() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        format!(
+            r#"
+[replicas.{ITEM}]
+name = "docs"
+path = "~/docs"
+role = "mirror"
+excludes = ["*.tmp"]
+paused = true
+retention_days = 7
+
+[replicas.{OTHER}]
+name = "photos"
+path = "/srv/photos"
+role = "source"
+adopt = true
+"#
+        ),
+    )
+    .unwrap();
+    let config = file(&path);
+    let declared = config.parse(&config.read().unwrap().unwrap()).unwrap();
+
+    let mut docs = Replica::new(
+        AbsPath::new("/home/alice/docs").unwrap(),
+        "docs",
+        Role::Mirror,
+    );
+    docs.excludes = vec![ExcludePattern::new("*.tmp").unwrap()];
+    docs.paused = true;
+    docs.retention_days = NonZeroU32::new(7);
+    let mut photos = Replica::new(AbsPath::new("/srv/photos").unwrap(), "photos", Role::Source);
+    photos.adopt = true;
+    assert_eq!(
+        declared.replicas,
+        BTreeMap::from([(ITEM, docs), (OTHER, photos)])
+    );
+}
+
+#[test]
+fn a_missing_file_reads_as_none_and_declares_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = file(&dir.path().join("config.toml"));
+    assert_eq!(config.read().unwrap(), None);
+    assert_eq!(config.parse("").unwrap(), Declared::default());
+}
+
+#[test]
+fn mistakes_are_refused_saying_where() {
+    let config = file(Path::new("/etc/heighliner.toml"));
+    for (text, expected) in [
+        (
+            format!(
+                "[replicas.{ITEM}]\nname = \"x\"\npath = \"/x\"\nrole = \"peer\"\npuased = true\n"
+            ),
+            "puased",
+        ),
+        (
+            format!("[replicas.{ITEM}]\nname = \"x\"\npath = \"/x\"\nrole = \"n-way\"\n"),
+            "n-way",
+        ),
+        (
+            format!("[replicas.{ITEM}]\nname = \"x\"\npath = \"x\"\nrole = \"peer\"\n"),
+            "isn't absolute",
+        ),
+        (
+            format!("[replicas.{ITEM}]\nname = \"x\"\npath = \"/a/../b\"\nrole = \"peer\"\n"),
+            "has a .. in it",
+        ),
+        (
+            format!("[replicas.{ITEM}]\nname = \" \"\npath = \"/x\"\nrole = \"peer\"\n"),
+            "name: it can't be blank",
+        ),
+        (
+            format!(
+                "[replicas.{ITEM}]\nname = \"x\"\npath = \"/x\"\nrole = \"peer\"\nexcludes = [\"(?d)x\"]\n"
+            ),
+            "(?d)",
+        ),
+        (
+            "[replicas.docs]\nname = \"x\"\npath = \"/x\"\nrole = \"peer\"\n".to_owned(),
+            "replicas.docs: the key must be an item ID",
+        ),
+        (
+            format!(
+                "[replicas.{}]\nname = \"x\"\npath = \"/x\"\nrole = \"peer\"\n",
+                ItemId::from_u128(0xabc).to_string().to_uppercase()
+            ),
+            "must be an item ID, a lowercase UUID",
+        ),
+        ("[backup]\n".to_owned(), "backup"),
+        ("replicas = 1".to_owned(), "replicas"),
+    ] {
+        let error = config.parse(&text).unwrap_err().to_string();
+        assert!(
+            error.starts_with("/etc/heighliner.toml is invalid: "),
+            "{error}"
+        );
+        assert!(error.contains(expected), "{expected}: {error}");
+        // Its lines end where its text does, for the CLI's indenting.
+        assert_eq!(error, error.trim_end());
+    }
+}
+
+#[test]
+fn edits_keep_comments_and_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let original = format!(
+        r#"# What this Node holds.
+
+[replicas.{OTHER}]
+# The camera roll.
+role = "source"
+name = "photos"
+path = "~/photos" # relative to home
+paused = false # until the disk is in
+"#
+    );
+    fs::write(&path, &original).unwrap();
+    let config = file(&path);
+
+    let declared = edit(
+        &config,
+        &[
+            (ITEM, Change::Add(peer("/srv/docs"))),
+            (OTHER, Change::Pause(true)),
+        ],
+    )
+    .unwrap();
+    assert!(declared.replicas[&OTHER].paused);
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            r#"# What this Node holds.
+
+[replicas.{OTHER}]
+# The camera roll.
+role = "source"
+name = "photos"
+path = "~/photos" # relative to home
+paused = true # until the disk is in
+
+[replicas.{ITEM}]
+name = "docs"
+path = "/srv/docs"
+role = "peer"
+"#
+        )
+    );
+
+    edit(
+        &config,
+        &[(OTHER, Change::Pause(false)), (ITEM, Change::Remove)],
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn an_edit_that_doesnt_fit_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = file(&path);
+    config.create(&Declared::default()).unwrap();
+    edit(&config, &[(ITEM, Change::Add(peer("/x")))]).unwrap();
+    let before = fs::read_to_string(&path).unwrap();
+
+    assert!(matches!(
+        edit(
+            &config,
+            &[
+                (OTHER, Change::Add(peer("/y"))),
+                (ITEM, Change::Add(peer("/x")))
+            ]
+        ),
+        Err(Error::Declared(ITEM))
+    ));
+    assert!(matches!(
+        edit(&config, &[(OTHER, Change::Pause(true))]),
+        Err(Error::Undeclared(OTHER))
+    ));
+    assert!(matches!(
+        edit(&config, &[(OTHER, Change::Remove)]),
+        Err(Error::Undeclared(OTHER))
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+}
+
+#[test]
+fn a_new_file_holds_every_setting_and_reads_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = file(&path);
+    let mut replica = Replica::new(AbsPath::new("/srv/x").unwrap(), "x", Role::Mirror);
+    replica.excludes = vec![
+        ExcludePattern::new("*.tmp").unwrap(),
+        ExcludePattern::new("cache").unwrap(),
+    ];
+    replica.paused = true;
+    replica.retention_days = NonZeroU32::new(90);
+    replica.adopt = true;
+    let declared = Declared {
+        replicas: BTreeMap::from([(ITEM, replica)]),
+    };
+    config.create(&declared).unwrap();
+    let text = config.read().unwrap().unwrap();
+    assert!(text.starts_with(HEADER), "{text}");
+    assert_eq!(config.parse(&text).unwrap(), declared);
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+}
+
+#[test]
+fn writes_go_through_symlinks_and_keep_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path().join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let target = checkout.join("node.toml");
+    fs::write(&target, "# mine\n").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    // A link to a link, the second relative.
+    let middle = dir.path().join("middle.toml");
+    symlink("checkout/node.toml", &middle).unwrap();
+    let link = dir.path().join("config.toml");
+    symlink(&middle, &link).unwrap();
+
+    edit(&file(&link), &[(ITEM, Change::Add(peer("/x")))]).unwrap();
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(fs::symlink_metadata(&middle).unwrap().is_symlink());
+    let text = fs::read_to_string(&target).unwrap();
+    assert!(text.starts_with("# mine\n"), "{text}");
+    assert!(text.contains(&ITEM.to_string()), "{text}");
+    let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
+    // Nothing is left beside it.
+    let mut names: Vec<_> = fs::read_dir(&checkout)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["node.toml"]);
+}
+
+#[test]
+fn a_dangling_symlink_is_written_where_it_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("node.toml");
+    let link = dir.path().join("config.toml");
+    symlink(&target, &link).unwrap();
+    file(&link).create(&Declared::default()).unwrap();
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(fs::read_to_string(&target).unwrap().starts_with(HEADER));
+}
+
+#[test]
+fn a_symlink_loop_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("config.toml");
+    symlink(&link, &link).unwrap();
+    let error = edit(&file(&link), &[(ITEM, Change::Add(peer("/x")))]).unwrap_err();
+    assert!(
+        matches!(error, Error::Read { .. } | Error::Write { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn settings_this_version_cant_write_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = file(&path);
+    config.create(&Declared::default()).unwrap();
+    let newer: Replica = serde_json::from_value(serde_json::json!({
+        "path": "/x", "name": "x", "role": "peer", "backup": "daily",
+    }))
+    .unwrap();
+    let error = edit(&config, &[(ITEM, Change::Add(newer))])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("upgrade heighliner there"), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), HEADER);
+}
+
+#[test]
+fn removing_the_first_replica_keeps_the_files_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = file(&path);
+    config.create(&Declared::default()).unwrap();
+    edit(&config, &[(ITEM, Change::Add(peer("/x")))]).unwrap();
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .starts_with(&format!("{HEADER}\n[replicas."))
+    );
+    edit(&config, &[(ITEM, Change::Remove)]).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), HEADER);
+
+    let original = format!(
+        "# My Nodes.\n\n# The first.\n[replicas.{ITEM}]\nname = \"a\"\npath = \"/a\"\nrole = \"peer\"\n\n[replicas.{OTHER}]\nname = \"b\"\npath = \"/b\"\nrole = \"peer\"\n"
+    );
+    fs::write(&path, &original).unwrap();
+    edit(&config, &[(ITEM, Change::Remove)]).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!(
+            "# My Nodes.\n\n[replicas.{OTHER}]\nname = \"b\"\npath = \"/b\"\nrole = \"peer\"\n"
+        )
+    );
+}

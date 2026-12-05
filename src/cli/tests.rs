@@ -41,6 +41,16 @@ fn node_paths_split() {
     );
 }
 
+/// The nas Node's daemon, on `port`, which laptop sends nas's edits to.
+async fn nas(port: u16) -> (Daemon<Fake>, impl Sized, tempfile::TempDir) {
+    let fake = Fake::new(device("nas", OWNER, "127.0.0.2"));
+    fake.add_device(device("laptop", OWNER, "127.0.0.1"));
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(fake, state.path(), port).await.unwrap();
+    let servers = daemon.listen().await.unwrap();
+    (daemon, servers, state)
+}
+
 fn track(path: &str) -> Track {
     Track {
         node: None,
@@ -68,6 +78,7 @@ async fn the_cli_edits_through_the_daemon() {
         .unwrap();
     let _servers = daemon.listen().await.unwrap();
     let client = Client::connect(&fake, port, None).await.unwrap();
+    let _nas = nas(port).await;
 
     let docs = tempfile::tempdir().unwrap();
     let docs = docs.path().join("docs");
@@ -180,6 +191,7 @@ async fn a_tilde_on_another_node_is_its_users_home() {
         .unwrap();
     let _servers = daemon.listen().await.unwrap();
     let client = Client::connect(&fake, port, None).await.unwrap();
+    let _nas = nas(port).await;
     let docs = tempfile::tempdir().unwrap();
     client
         .track(&track(docs.path().to_str().unwrap()))
@@ -327,7 +339,7 @@ fn status_names_flags_replication_and_nodes() {
         items: vec![ItemStatus {
             id: ItemId::from_u128(1),
             name: "docs".into(),
-            source: None,
+            direction: Some(crate::model::Direction::TwoWay),
             excludes: Vec::new(),
             paused: false,
             retention_days: None,
@@ -347,7 +359,7 @@ fn status_names_flags_replication_and_nodes() {
                 every_sender: false,
             }],
         }],
-        problems: Vec::new(),
+        problems: vec!["config file can't be used: line 2\n  | x\n  ^".into()],
     };
     let text = format_status(&status);
     let expected = format!(
@@ -358,6 +370,10 @@ Nodes:
   laptop: this Node
   nas: unreachable; last read at 1970-01-01T00:00:00Z
   old: speaks protocol {}, not {}; upgrade it
+Problems:
+  config file can't be used: line 2
+      | x
+      ^
 ",
         ItemId::from_u128(1),
         crate::protocol::MAJOR - 1,

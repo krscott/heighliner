@@ -7,9 +7,10 @@ touchpad and keyboard. See [GLOSSARY.md](GLOSSARY.md) for the vocabulary
 and [docs/adr](docs/adr) for the foundational decisions.
 
 Each Node runs a heighliner daemon and a Syncthing instance that heighliner
-configures completely. Nodes find each other over Tailscale, share the Fleet's
-configuration, and keep accepting edits while they can't reach each other.
-Syncthing only talks over the tailnet.
+configures completely. Each Node declares its Replicas in a config file of its
+own, and Nodes find each other over Tailscale and share what they declare.
+Replication keeps going while Nodes can't reach each other. Syncthing only
+talks over the tailnet.
 
 ## Install
 
@@ -128,6 +129,44 @@ oldest confirmation instead. Files that sync replaced or deleted are kept in
 each Replica's `.stversions`, and the other side of each Data Conflict in its
 `.heighliner`, for the Retention Window (30 days by default).
 
+## Config file
+
+Each Node's Replicas are declared in its config file, TOML at
+`services.heighliner.configFile` (`/var/lib/heighliner/config.toml` by
+default). It's the source of truth for that Node's Replicas: the daemon rereads
+it when it changes, and the CLI and web UI edit it, on any Node, by asking the
+Node that owns the Replica to edit its own file. Edits keep the file's comments
+and order.
+
+```toml
+[replicas.0f8fad5b-d9cb-469f-a165-70867728950e]  # the Item's ID
+name = "docs"
+path = "~/docs"          # absolute, or under the user's home
+role = "peer"            # source, peer or mirror
+excludes = ["*.tmp"]     # optional
+paused = true            # optional
+retention_days = 90      # optional; the Retention Window otherwise
+adopt = true             # optional; may start where files already are
+```
+
+An Item's name, excludes and retention come from its Replicas, and its
+direction from their roles: one-way with one `source` and the rest `mirror`,
+two-way with `peer`s and any `mirror`s. When the Nodes' files disagree,
+`status` and the web UI say so. A file the daemon can't read, or a missing one,
+keeps the Node's Replicas as they were and shows up in `status`; until it's
+fixed, edits to it are refused.
+
+The file may be a symlink, say into a checkout of your configuration. An edit
+writes a new file beside its target and renames it over the target, so the
+user heighliner runs as must be able to write both the file and its directory.
+If the file doesn't exist when the daemon starts, the daemon writes it after its
+first pull of the other Nodes' records, from its saved state and what the Nodes
+it reached know of its Replicas, so a Node whose state directory was lost gets
+its Replicas back; until then, its Replicas can't be edited. A change to the file
+takes effect once two reads, two seconds apart, find it the same, so a file
+caught halfway through being saved isn't used, and an edit from the CLI or web
+UI is refused while a change is still being read.
+
 ## Partition limits
 
 Heighliner tolerates partitions only as far as Tailscale does:
@@ -138,8 +177,10 @@ Heighliner tolerates partitions only as far as Tailscale does:
   (see [Tailscale setup](#tailscale-setup)), a DERP relay is.
 - There's no LAN fallback outside Tailscale.
 
-Configuration edits are accepted on any Node at any time and merge when Nodes
-reconnect; the latest edit of each Replica wins.
+Each Node's Replicas are edited in its own config file, so an edit made from
+another Node fails while that Node can't be reached; edit its file directly
+instead. A Node's edits reach the others when they reconnect. The Replicas of a
+Node that has left the Fleet, or the tailnet, can be removed from any Node.
 
 ## Development
 

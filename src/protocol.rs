@@ -1,8 +1,9 @@
 //! The Node protocol: the HTTP API daemons use to talk to each other.
 //!
 //! Daemons pull each other's records, and the states of each other's
-//! Replicas, and ask each other for their Peripherals and to act on them
-//! (ADR-0006). `GET /node/hello` says which major
+//! Replicas, ask each other for their Peripherals and to act on them
+//! (ADR-0006), and send edits of a Node's Replicas to that Node
+//! (ADR-0008). `GET /node/hello` says which major
 //! version of the protocol a Node speaks; every version keeps its
 //! `protocol` and `heighliner` fields. Every other route sits under
 //! `/node/v<major>/`, and Nodes whose majors differ don't exchange records.
@@ -30,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::Refused;
 use crate::bluetooth::{Address, Paired};
-use crate::config::ConfigDb;
+use crate::config::{Change, ConfigDb};
 use crate::hlc::Timestamp;
 use crate::http::{self, BoxError};
 use crate::model::{ItemId, NodeId, ReplicaState};
@@ -64,6 +65,16 @@ pub struct NodeState {
     /// The Nodes whose Replicas send to it that it was connected to.
     #[serde(default)]
     pub connected: BTreeSet<NodeId>,
+}
+
+/// POST [`ReplicaEdits`] to have the answering Node make them to the
+/// Replicas its config file declares (ADR-0008).
+pub const REPLICAS_PATH: &str = "/node/v1/replicas";
+
+/// Changes to some of the answering Node's Replicas, made all or none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaEdits {
+    pub edits: Vec<(ItemId, Change)>,
 }
 
 /// GET: the answering Node's Peripherals, as [`NodePeripherals`].
@@ -134,6 +145,9 @@ async fn records(State(db): State<Arc<Mutex<ConfigDb>>>) -> Json<Store> {
     Json(store)
 }
 
+/// How long a connection to another Node may take to be made.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Why a request to another Node failed.
 #[derive(Debug)]
 pub enum Error {
@@ -145,6 +159,7 @@ pub enum Error {
         addr: SocketAddr,
         source: BoxError,
     },
+    /// Connected, but no answer came in time.
     Timeout {
         addr: SocketAddr,
     },
@@ -227,10 +242,22 @@ async fn exchange<T: DeserializeOwned>(
     request: hyper::Request<Full<Bytes>>,
     timeout: Duration,
 ) -> Result<T, Error> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    // A connection that can't be made in time counts as not made, so that
+    // a timeout means the request may have arrived. An offline Node often
+    // doesn't refuse, so this is short.
+    let connect_by = deadline.min(tokio::time::Instant::now() + CONNECT_TIMEOUT);
+    let stream = match tokio::time::timeout_at(connect_by, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(source)) => return Err(Error::Connect { addr, source }),
+        Err(_) => {
+            return Err(Error::Connect {
+                addr,
+                source: io::ErrorKind::TimedOut.into(),
+            });
+        }
+    };
     let exchange = async {
-        let stream = TcpStream::connect(addr)
-            .await
-            .map_err(|source| Error::Connect { addr, source })?;
         let (status, body) = http::send(stream, &addr.to_string(), request)
             .await
             .map_err(|source| Error::Http { addr, source })?;
@@ -250,7 +277,7 @@ async fn exchange<T: DeserializeOwned>(
         }
         serde_json::from_slice(&body).map_err(|source| Error::Decode { addr, source })
     };
-    tokio::time::timeout(timeout, exchange)
+    tokio::time::timeout_at(deadline, exchange)
         .await
         .map_err(|_| Error::Timeout { addr })?
 }
@@ -302,6 +329,33 @@ pub async fn peripherals(addr: SocketAddr, timeout: Duration) -> Result<NodePeri
     get_json(addr, PERIPHERALS_PATH, timeout).await
 }
 
+/// Has the Node at `addr` make `edits` to its Replicas. A Node whose
+/// heighliner is older than config files answers [`Error::Status`] with
+/// 404.
+pub async fn edit_replicas(
+    addr: SocketAddr,
+    edits: &ReplicaEdits,
+    timeout: Duration,
+) -> Result<(), Error> {
+    post_json(addr, REPLICAS_PATH, edits, timeout).await
+}
+
+/// Sends `body` as JSON in a POST for `path` to the Node at `addr`, and
+/// decodes its JSON answer.
+async fn post_json<T: DeserializeOwned>(
+    addr: SocketAddr,
+    path: &str,
+    body: &impl Serialize,
+    timeout: Duration,
+) -> Result<T, Error> {
+    let body = serde_json::to_vec(body).expect("requests serialize");
+    let request = hyper::Request::post(path)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .expect("a valid request");
+    exchange(addr, request, timeout).await
+}
+
 /// Has the Node at `addr` carry out `command` on its Peripheral at
 /// `address`.
 pub async fn command(
@@ -310,12 +364,7 @@ pub async fn command(
     command: &Command,
     timeout: Duration,
 ) -> Result<(), Error> {
-    let body = serde_json::to_vec(command).expect("commands serialize");
-    let request = hyper::Request::post(peripheral_path(address))
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(body)))
-        .expect("a valid request");
-    exchange(addr, request, timeout).await
+    post_json(addr, &peripheral_path(address), command, timeout).await
 }
 
 impl Error {
@@ -334,6 +383,7 @@ mod tests {
     fn versioned_paths_use_the_major_version() {
         assert_eq!(RECORDS_PATH, format!("/node/v{MAJOR}/records"));
         assert_eq!(PERIPHERALS_PATH, format!("/node/v{MAJOR}/peripherals"));
+        assert_eq!(REPLICAS_PATH, format!("/node/v{MAJOR}/replicas"));
     }
 
     #[test]

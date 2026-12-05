@@ -24,7 +24,7 @@ use crate::api::{
 use crate::bluetooth;
 use crate::hlc::Timestamp;
 use crate::http::percent_encode;
-use crate::model::{ItemId, ReplicaState, Role};
+use crate::model::{Direction, ItemId, ReplicaState, Role};
 use crate::protocol;
 use crate::tailscale::LocalApi;
 
@@ -347,9 +347,10 @@ fn flags(item: &ItemStatus) -> Markup {
 }
 
 fn direction(status: &Status, item: &ItemStatus) -> String {
-    match &item.source {
-        Some(source) => format!("one-way from {}", node_name(status, source)),
-        None => "two-way".to_owned(),
+    match &item.direction {
+        Some(Direction::OneWay { source }) => format!("one-way from {}", node_name(status, source)),
+        Some(Direction::TwoWay) => "two-way".to_owned(),
+        None => item.no_direction().to_owned(),
     }
 }
 
@@ -555,7 +556,10 @@ fn replica_actions(item: &ItemStatus, replica: &ReplicaStatus, back: &str) -> Ma
     let node = replica.node.as_str();
     html! {
         div.actions {
-            (pause_button(&actions::replica_paused(item.id, node), replica.paused, back))
+            // A Departed Node's can only be removed.
+            @if !replica.departed {
+                (pause_button(&actions::replica_paused(item.id, node), replica.paused, back))
+            }
             (confirmed(
                 "Remove",
                 "It stops syncing. Its files stay where they are.",
@@ -593,7 +597,14 @@ async fn item<T: LocalApi + Clone>(State(api): State<Api<T>>, Path(id): Path<Str
         }
         p { (replication(now, &item.replication)) }
         div.actions {
-            (pause_button(&actions::item_paused(item.id), item.paused, &item_href(item.id)))
+            // Only Replicas on Nodes that haven't departed can be paused or
+            // resumed: Pause if any of them is running, Resume if any is
+            // paused.
+            @for paused in [false, true] {
+                @if item.replicas.iter().any(|replica| !replica.departed && replica.paused == paused) {
+                    (pause_button(&actions::item_paused(item.id), paused, &item_href(item.id)))
+                }
+            }
             (confirmed(
                 "Untrack",
                 "Every replica stops syncing. Their files stay where they are.",

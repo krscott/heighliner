@@ -525,6 +525,52 @@ fn unreadable_records_are_kept_but_not_used() {
 }
 
 #[test]
+fn a_node_declares_its_own_replicas_only() {
+    let mut a = db("a");
+    let mut b = db("b");
+    a.track(t(1), ITEM, &node("a"), peer("/a")).unwrap();
+    sync(&mut a, &mut b, t(1));
+    add(&mut b, t(2), ITEM, "b", "/b", false).unwrap();
+    // A record of a's that this version can't read.
+    let future = foreign_store(vec![(
+        replica_key(OTHER, &node("a")),
+        live(
+            SCHEMA + 1,
+            json!({"path": "/o", "name": "o", "role": "peer"}),
+        ),
+    )]);
+    a.merge(&future, t(2));
+    sync(&mut a, &mut b, t(2));
+
+    let mut declared = a.own_replicas();
+    assert_eq!(declared.keys().collect::<Vec<_>>(), [&ITEM]);
+    // Undeclared, the unreadable record is deleted.
+    assert!(a.declare(t(3), &declared));
+    assert_eq!(a.config().problems, []);
+    assert!(!a.declare(t(3), &declared));
+    declared.get_mut(&ITEM).unwrap().paused = true;
+    assert!(a.declare(t(3), &declared));
+    assert!(a.config().items[&ITEM].replicas[&node("a")].paused);
+    assert!(!a.declare(t(3), &declared));
+
+    // Undeclared, a's Replica goes; b's stays.
+    assert!(a.declare(t(4), &BTreeMap::new()));
+    let config = a.config();
+    assert_eq!(
+        config.items[&ITEM].replicas.keys().collect::<Vec<_>>(),
+        [&node("b")]
+    );
+    assert!(!a.declare(t(4), &BTreeMap::new()));
+
+    // A Node that has left declares nothing, so its Replicas stay removed.
+    let device = DeviceId::new("MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD");
+    a.publish(t(5), device.unwrap(), None).unwrap();
+    a.leave(t(6)).unwrap();
+    assert!(!a.declare(t(7), &declared));
+    assert!(!a.config().items[&ITEM].replicas.contains_key(&node("a")));
+}
+
+#[test]
 fn non_canonical_keys_are_unreadable() {
     let upper = ItemId::from_u128(0xabcdef).to_string().to_uppercase();
     let future = foreign_store(vec![(
@@ -800,7 +846,7 @@ fn check_valid(store: &Store) -> Result<Config, TestCaseError> {
         let (sources, peers) = (count(Role::Source), count(Role::Peer));
         let mixed = sources > 1 || (sources == 1 && peers > 0);
         prop_assert_eq!(has(Problem::MixedRoles { item: *id }), mixed);
-        prop_assert_eq!(entry.direction().is_none(), mixed);
+        prop_assert_eq!(entry.direction().is_none(), mixed || sources + peers == 0);
         prop_assert_eq!(has(Problem::NoSender { item: *id }), sources + peers == 0);
         let names: BTreeSet<&str> = entry.replicas.values().map(|r| r.name.as_str()).collect();
         let disagreement = Problem::Disagreement {

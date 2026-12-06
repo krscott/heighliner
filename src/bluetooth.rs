@@ -163,6 +163,24 @@ impl Bluetooth {
         }
     }
 
+    /// The aliases of the Peripherals connected to this Node, as last
+    /// seen, without waiting on its Bluetooth stack: `None` if unknown, or
+    /// if it has no adapter.
+    pub fn connected(&self) -> Option<Vec<String>> {
+        let paired = match self {
+            Self::Bluez(bluez) => bluez.seen(),
+            #[cfg(test)]
+            Self::Fake(fake) => fake.paired().ok().flatten(),
+        }?;
+        Some(
+            paired
+                .into_iter()
+                .filter(|paired| paired.connected)
+                .map(|paired| paired.alias)
+                .collect(),
+        )
+    }
+
     /// Connects `address`, which must be paired, powering the adapter on
     /// first and retrying while the Peripheral frees itself from another
     /// host.

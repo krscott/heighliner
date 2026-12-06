@@ -2,7 +2,9 @@
 // script tells it in a "connection" event, Fullscreen, and the Peripherals
 // menu, which connects a Peripheral paired with this Node to it; and the
 // Apps sidebar, whose alerts are counted each time it opens, or, where a
-// wide screen keeps it open, as the page loads or the screen widens.
+// wide screen keeps it open, as the page loads or the screen widens. On a
+// live page, the page's script fetches the page again, and the bar takes
+// its own part.
 "use strict";
 (() => {
   const connection = document.querySelector(".bar .connection");
@@ -13,6 +15,37 @@
     connection.title = text;
     connection.setAttribute("aria-label", text);
   });
+
+  // Has the Peripherals button name what `from`, a copy of it or the
+  // menu's note of it, names: the Peripherals connected to this Node.
+  const peripheralsButton = document.getElementById("peripherals-button");
+  function nameConnected(from) {
+    peripheralsButton.title = from.title;
+    peripheralsButton.toggleAttribute("data-unavailable", from.hasAttribute("data-unavailable"));
+    peripheralsButton.querySelector(".label").innerHTML = from.querySelector(".label").innerHTML;
+  }
+
+  // Takes the bar's Back, which keeps focus, its menu of Nodes, unless
+  // that is open, and its Peripherals connected from `page`, this page
+  // fetched again. A page's Back never turns into Apps, nor Apps into Back.
+  function swapBar(page) {
+    const up = document.getElementById("up");
+    const href = page.getElementById("up")?.getAttribute("href");
+    if (href && href !== up.getAttribute("href")) {
+      up.setAttribute("href", href);
+    }
+    const nodes = document.getElementById("nodes");
+    const next = page.getElementById("nodes");
+    if (next && next.innerHTML !== nodes.innerHTML && !nodes.matches(":popover-open")) {
+      nodes.innerHTML = next.innerHTML;
+    }
+    const connected = page.getElementById("peripherals-button");
+    if (connected) {
+      nameConnected(connected);
+    }
+  }
+
+  document.addEventListener("refetched", (event) => swapBar(event.detail));
 
   const fullscreen = document.querySelector(".fullscreen");
   if (document.fullscreenEnabled) {
@@ -81,7 +114,8 @@
 
   // The Peripherals menu, fetched afresh each time it opens. Connecting one
   // posts its form in the background, so the page stays as it is, then
-  // fetches the menu again, or on its next open if it's closed by then.
+  // fetches the menu again, open or not, which on a page without live
+  // updates names the Peripherals connected on the bar.
   const peripherals = document.querySelector("#peripherals");
   // Only the latest fetch fills the menu.
   let fetches = 0;
@@ -109,7 +143,9 @@
   }
 
   // Fills the menu with this Node's Peripherals, under what went wrong
-  // connecting one, if anything did. The menu covers the bar's notices.
+  // connecting one, if anything did, and has the bar name the ones
+  // connected as the menu just read them, on a page without live updates.
+  // The menu covers the bar's notices.
   async function list() {
     const fetched = ++fetches;
     let shown;
@@ -127,6 +163,11 @@
       peripherals.replaceChildren(paragraph("note", "Couldn't list this Node's Peripherals."));
     } else {
       peripherals.innerHTML = shown;
+      // A live page's own updates name them, which a slow menu, one that
+      // read them before waiting on the other Nodes, would undo.
+      if (document.body.dataset.kind !== "live") {
+        nameConnected(peripherals.querySelector("#connected-here"));
+      }
     }
     if (failed !== null) {
       peripherals.prepend(paragraph("callout failed", failed));
@@ -134,7 +175,7 @@
   }
 
   // Before the menu changes, so a close sees what was on show. A Connect
-  // under way leaves its menu as it is, and fetches it once done if open.
+  // under way leaves its menu as it is, and fetches it once done.
   peripherals.addEventListener("beforetoggle", (event) => {
     if (event.newState === "closed") {
       if (peripherals.querySelector(".failed")) {
@@ -170,10 +211,9 @@
       failed = "Couldn't reach this Node's daemon.";
     }
     connecting = false;
-    // A closed menu is fetched when it next opens.
-    if (peripherals.matches(":popover-open")) {
-      list();
-    }
+    // Even if closed by now, so the bar names what is connected on pages
+    // without live updates, such as KB/M's, which learn it no other way.
+    list();
   });
 
 })();

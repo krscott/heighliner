@@ -16,7 +16,7 @@ use axum::routing::get;
 use futures_util::Stream;
 use maud::{DOCTYPE, Markup, html};
 
-use self::bar::{App, Place};
+use self::bar::{App, Here, Place};
 use super::api::Api;
 use crate::api::{
     self, BackupStatus, DestinationStatus, ItemStatus, NodeStatus, Peripheral, Peripherals, Reach,
@@ -158,36 +158,50 @@ impl Kind {
     }
 }
 
+impl<T> Api<T> {
+    /// What the bar shows of this daemon besides its status.
+    fn here(&self) -> Here {
+        let connected = self
+            .bluetooth
+            .as_ref()
+            .and_then(bluetooth::Bluetooth::connected);
+        Here {
+            port: self.port,
+            connected: connected.map_or_else(bar::Connected::unknown, bar::Connected::new),
+        }
+    }
+}
+
 /// A page titled `title`, at `place`, which keeps itself current.
 fn page(
     status: &Status,
-    port: u16,
+    here: &Here,
     place: Place,
     title: &str,
     code: StatusCode,
     main: Markup,
 ) -> Response {
-    any_page(status, port, place, title, code, Kind::Live, main)
+    any_page(status, here, place, title, code, Kind::Live, main)
 }
 
 /// The page a form's post answers with, whose bar leads `back`.
 fn outcome_page(
     status: &Status,
-    port: u16,
+    here: &Here,
     back: &str,
     title: &str,
     code: StatusCode,
     main: Markup,
 ) -> Response {
     let place = Place::within(back, back, "Back");
-    any_page(status, port, place, title, code, Kind::Outcome, main)
+    any_page(status, here, place, title, code, Kind::Outcome, main)
 }
 
 /// A page of `kind` showing `content` under the bar, served by
 /// `status.node`.
 fn any_page(
     status: &Status,
-    port: u16,
+    here: &Here,
     place: Place,
     title: &str,
     code: StatusCode,
@@ -224,7 +238,7 @@ fn any_page(
                 }
             }
             body data-kind=(kind.name()) {
-                header { (bar::bar(status, port, place)) }
+                header { (bar::bar(status, here, place)) }
                 div.page {
                     (bar::sidebar(place.path))
                     main {
@@ -251,14 +265,14 @@ fn respond(code: StatusCode, markup: Markup) -> Response {
         .into_response()
 }
 
-fn not_found(status: &Status, port: u16, place: Place, what: &str) -> Response {
+fn not_found(status: &Status, here: &Here, place: Place, what: &str) -> Response {
     let main = html! {
         h1 { "Not found" }
         p { (what) }
     };
     page(
         status,
-        port,
+        here,
         place,
         "Not found",
         StatusCode::NOT_FOUND,
@@ -650,7 +664,7 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
         }
     };
     let place = Place::app(App::Home);
-    page(status, api.port, place, "Fleet", StatusCode::OK, main)
+    page(status, &api.here(), place, "Fleet", StatusCode::OK, main)
 }
 
 /// The Data app's page: its alerts, the Items and the Backups.
@@ -702,7 +716,7 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
         }
     };
     let place = Place::app(App::Data);
-    page(status, api.port, place, "Data", StatusCode::OK, main)
+    page(status, &api.here(), place, "Data", StatusCode::OK, main)
 }
 
 /// Pausing, resuming and removing `replica` of `item`, coming `back`.
@@ -738,7 +752,7 @@ async fn item<T: LocalApi + Clone>(
     let place = Place::in_app(uri.path());
     let Some(item) = find_item(status, &id) else {
         let what = "No item has that ID; it may have been untracked.";
-        return not_found(status, api.port, place, what);
+        return not_found(status, &api.here(), place, what);
     };
     let href = item_href(item.id);
     let now = Timestamp::now();
@@ -823,7 +837,7 @@ async fn item<T: LocalApi + Clone>(
             }
         }
     };
-    page(status, api.port, place, &item.name, StatusCode::OK, main)
+    page(status, &api.here(), place, &item.name, StatusCode::OK, main)
 }
 
 async fn replica<T: LocalApi + Clone>(
@@ -835,7 +849,7 @@ async fn replica<T: LocalApi + Clone>(
     let Some(item) = find_item(status, &id) else {
         let place = Place::in_app(uri.path());
         let what = "No item has that ID; it may have been untracked.";
-        return not_found(status, api.port, place, what);
+        return not_found(status, &api.here(), place, what);
     };
     let item_page = item_href(item.id);
     let place = Place::within(uri.path(), &item_page, &item.name);
@@ -845,7 +859,7 @@ async fn replica<T: LocalApi + Clone>(
         .find(|replica| replica.node.as_str() == node)
     else {
         let what = "That item has no replica there; it may have been removed.";
-        return not_found(status, api.port, place, what);
+        return not_found(status, &api.here(), place, what);
     };
     let conflicts = if replica.node == status.node {
         let mut listed = api.list_conflicts().await;
@@ -894,7 +908,7 @@ async fn replica<T: LocalApi + Clone>(
         }
     };
     let title = format!("{} on {name}", item.name);
-    page(status, api.port, place, &title, StatusCode::OK, main)
+    page(status, &api.here(), place, &title, StatusCode::OK, main)
 }
 
 /// This Node's Data Conflicts, to keep or swap, coming `back`.
@@ -954,7 +968,7 @@ async fn conflicts<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let place = Place::in_app(CONFLICTS);
     page(
         status,
-        api.port,
+        &api.here(),
         place,
         "Data conflicts",
         StatusCode::OK,
@@ -1073,7 +1087,7 @@ async fn peripherals<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response
     let place = Place::app(App::Peripherals);
     page(
         &status,
-        api.port,
+        &api.here(),
         place,
         "Peripherals",
         StatusCode::OK,

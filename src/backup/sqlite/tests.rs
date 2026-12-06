@@ -126,6 +126,8 @@ async fn only_databases_found_are_copied_each_once() {
     fs::create_dir(&real).unwrap();
     drop(database(&real.join("c.db"), 2));
     std::os::unix::fs::symlink(&real, app.join("linked")).unwrap();
+    // A link leading nowhere, as round in a loop, is passed over.
+    std::os::unix::fs::symlink(app.join("loop.db"), app.join("loop.db")).unwrap();
     // A leftover from a run that was stopped is cleared.
     let staged_dir = dir.path().join("staged");
     fs::create_dir_all(&staged_dir).unwrap();
@@ -157,6 +159,7 @@ async fn only_databases_found_are_copied_each_once() {
     );
     assert_eq!(rows_if_whole(&copy_of(&staged, &app.join("a.db"))), Some(1));
     assert!(!staged_dir.join("stale").exists());
+    assert!(staged.unsearched.is_empty(), "{:?}", staged.unsearched);
     let live = app.join("a.db");
     let live = live.to_str().unwrap();
     assert!(staged.is_live_file(live));

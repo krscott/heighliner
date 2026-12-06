@@ -27,8 +27,8 @@ const PAGES_PER_STEP: i32 = 4096;
 const SIDE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// A Backup's databases, copied into a directory of their own, each at its
-/// database's real path under it. The directory is removed, and a copy
-/// still being made stopped, when this is dropped.
+/// database's real path under it. The directory is removed when this is
+/// dropped.
 #[derive(Debug)]
 pub struct Staged {
     /// Where the copies are.
@@ -43,7 +43,6 @@ pub struct Staged {
     /// Where it couldn't look for databases, and why, which a snapshot may
     /// be missing.
     pub unsearched: Vec<String>,
-    stop: Arc<AtomicBool>,
 }
 
 impl Staged {
@@ -76,7 +75,6 @@ impl Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
         if let Err(error) = remove(&self.dir) {
             tracing::warn!(%error, path = %self.dir.display(), "can't remove a backup's database copies");
         }
@@ -89,64 +87,62 @@ impl Drop for Staged {
 /// never made where there is none. Where it can't look, it notes in
 /// [`Staged::unsearched`].
 pub async fn stage(patterns: &[AbsPath], dir: PathBuf) -> Result<Staged, String> {
-    let mut staged = Staged {
-        dir,
-        copies: Vec::new(),
-        live: BTreeSet::new(),
-        unsearched: Vec::new(),
-        stop: Arc::default(),
-    };
-    let dir = staged.dir.clone();
-    let made = remove(&dir).and_then(|()| fs::create_dir_all(&dir));
-    made.map_err(|error| format!("can't make {} for database copies: {error}", dir.display()))?;
-    let (patterns, stop) = (patterns.to_vec(), staged.stop.clone());
-    (staged.copies, staged.live, staged.unsearched) =
-        tokio::task::spawn_blocking(move || copy_all(&patterns, &dir, &stop))
-            .await
-            .map_err(|error| format!("can't copy its databases: {error}"))??;
-    Ok(staged)
-}
-
-/// What [`copy_all`] gives, for [`Staged`]'s `copies`, `live` and
-/// `unsearched`.
-type Copied = (Vec<PathBuf>, BTreeSet<PathBuf>, Vec<String>);
-
-/// The copies made into `dir` of the databases matching `patterns`, the
-/// paths where a snapshot may meet the databases, and where it couldn't
-/// look for them.
-fn copy_all(patterns: &[AbsPath], dir: &Path, stop: &AtomicBool) -> Result<Copied, String> {
-    let mut unsearched = Vec::new();
-    let (databases, live) = find(patterns, &mut unsearched)?;
-    let mut copies = Vec::new();
-    for database in &databases {
-        let relative = database.strip_prefix("/").expect("real paths are absolute");
-        let to = dir.join(relative);
-        if copy(database, &to, stop)? {
-            copies.push(to);
+    /// Stops the copying when dropped, as when its run is.
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
         }
     }
-    Ok((copies, live, unsearched))
+    let stop = Stop(Arc::default());
+    let (patterns, stopped) = (patterns.to_vec(), stop.0.clone());
+    // All on one thread, so the copies are removed, if they are, only once
+    // they're no longer being made.
+    tokio::task::spawn_blocking(move || {
+        let mut staged = Staged {
+            dir,
+            copies: Vec::new(),
+            live: BTreeSet::new(),
+            unsearched: Vec::new(),
+        };
+        let dir = &staged.dir;
+        let made = remove(dir).and_then(|()| fs::create_dir_all(dir));
+        made.map_err(|error| format!("can't make {} for database copies: {error}", dir.display()))?;
+        copy_all(&patterns, &mut staged, &stopped)?;
+        Ok(staged)
+    })
+    .await
+    .map_err(|error| format!("can't copy its databases: {error}"))?
+}
+
+/// Copies the databases matching `patterns` into `staged`.
+fn copy_all(patterns: &[AbsPath], staged: &mut Staged, stop: &AtomicBool) -> Result<(), String> {
+    for database in find(patterns, staged)? {
+        let relative = database.strip_prefix("/").expect("real paths are absolute");
+        let to = staged.dir.join(relative);
+        if copy(&database, &to, stop)? {
+            staged.copies.push(to);
+        }
+    }
+    Ok(())
 }
 
 /// The files matching `patterns`, each once, by its real path, leaving out
 /// SQLite's side files, which go with their database; and the paths where
-/// a snapshot may meet them, as [`Staged`] keeps them. Where it can't
-/// look, it notes in `unsearched`.
-fn find(
-    patterns: &[AbsPath],
-    unsearched: &mut Vec<String>,
-) -> Result<(Vec<PathBuf>, BTreeSet<PathBuf>), String> {
+/// a snapshot may meet them, kept in `staged`'s `live`. Where it can't
+/// look, it notes in `staged`'s `unsearched`.
+fn find(patterns: &[AbsPath], staged: &mut Staged) -> Result<Vec<PathBuf>, String> {
     let mut seen = BTreeSet::new();
     let mut found = Vec::new();
-    let mut live = BTreeSet::new();
+    let (live, unsearched) = (&mut staged.live, &mut staged.unsearched);
     for pattern in patterns {
         for path in matching(pattern, unsearched)? {
             let looked_up =
-                fs::canonicalize(&path).and_then(|real| Ok((real, fs::metadata(&path)?)));
-            let (real, metadata) = match looked_up {
+                fs::canonicalize(&path).and_then(|real| Ok((fs::metadata(&real)?, real)));
+            let (metadata, real) = match looked_up {
                 Ok(found) => found,
                 // Gone since it was listed, or a dangling link.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if absent(&error) => continue,
                 Err(error) => {
                     unsearched.push(format!("can't look at {}: {error}", path.display()));
                     continue;
@@ -169,7 +165,7 @@ fn find(
             live.insert(real);
         }
     }
-    Ok((found, live))
+    Ok(found)
 }
 
 /// The paths matching `pattern`, a name at a time, so that a directory
@@ -181,13 +177,6 @@ fn matching(pattern: &AbsPath, unsearched: &mut Vec<String>) -> Result<Vec<PathB
             "can't look for databases matching {pattern}: {}: {error}",
             path.display()
         ));
-    };
-    // A symlink loop leads nowhere either.
-    let absent = |error: &io::Error| {
-        matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-        ) || error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
     };
     let mut paths = vec![PathBuf::from("/")];
     for part in pattern.as_str().split('/').filter(|part| !part.is_empty()) {
@@ -234,6 +223,15 @@ fn matching(pattern: &AbsPath, unsearched: &mut Vec<String>) -> Result<Vec<PathB
         paths = next;
     }
     Ok(paths)
+}
+
+/// Whether `error` says there's nothing at a path: a symlink loop leads
+/// nowhere either.
+fn absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    ) || error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
 }
 
 /// Copies the database at `database` to `to`, as it was at one moment,

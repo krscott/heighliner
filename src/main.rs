@@ -1,5 +1,5 @@
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -42,9 +42,11 @@ enum Command {
         state_dir: PathBuf,
         /// The TOML file declaring this Node's Replicas and Backups, which
         /// the daemon writes edits to and follows when it changes;
-        /// config.toml in the state directory if not given. Written from
-        /// the Node's records after the first pull round if it doesn't
-        /// exist.
+        /// $XDG_CONFIG_HOME/heighliner/config.toml if not given, or
+        /// ~/.config/heighliner/config.toml without XDG_CONFIG_HOME, where
+        /// config.toml in the state directory is moved if it's there.
+        /// Written from the Node's records after the first pull round if
+        /// it doesn't exist.
         #[arg(long)]
         config_file: Option<PathBuf>,
         /// Seconds between pulls of the other Nodes' records.
@@ -255,25 +257,26 @@ fn main() -> ExitCode {
             remote_input,
             backup_port,
             backup_password_file,
-        } => run_daemon(daemon::Options {
-            config_file: config_file
-                .unwrap_or_else(|| state_dir.join(heighliner::config_file::DEFAULT_NAME)),
-            state_dir,
-            port,
-            tailscale_socket,
-            pull_every: Duration::from_secs(pull_every),
-            retention: Duration::from_secs(retention_days * 24 * 60 * 60),
-            syncthing: syncthing_socket.zip(syncthing_api_key_file).map(
-                |(socket, api_key_file)| daemon::SyncthingOptions {
-                    socket,
-                    api_key_file,
-                },
-            ),
-            remote_input,
-            backup_port,
-            backup_password_file,
-        })
-        .map_err(|error| error.to_string()),
+        } => daemon_config_file(config_file, &state_dir).and_then(|config_file| {
+            run_daemon(daemon::Options {
+                config_file,
+                state_dir,
+                port,
+                tailscale_socket,
+                pull_every: Duration::from_secs(pull_every),
+                retention: Duration::from_secs(retention_days * 24 * 60 * 60),
+                syncthing: syncthing_socket.zip(syncthing_api_key_file).map(
+                    |(socket, api_key_file)| daemon::SyncthingOptions {
+                        socket,
+                        api_key_file,
+                    },
+                ),
+                remote_input,
+                backup_port,
+                backup_password_file,
+            })
+            .map_err(|error| error.to_string())
+        }),
         command => runtime().block_on(run_command(command, port, tailscale_socket, on)),
     };
     match result {
@@ -492,6 +495,29 @@ fn open_browser(url: &str) -> bool {
         .arg(url)
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// The config file the daemon was given, or the default one, into which
+/// the file at the state directory's old default is moved.
+fn daemon_config_file(given: Option<PathBuf>, state_dir: &Path) -> Result<PathBuf, String> {
+    use heighliner::config_file;
+    if let Some(path) = given {
+        return Ok(path);
+    }
+    let path = config_file::default_path(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+    .ok_or("can't place the config file: neither XDG_CONFIG_HOME nor HOME is an absolute path; give --config-file")?;
+    let old = state_dir.join(config_file::DEFAULT_NAME);
+    config_file::move_old_default(&old, &path).map_err(|error| {
+        format!(
+            "can't move the config file from {} to {}: {error}",
+            old.display(),
+            path.display()
+        )
+    })?;
+    Ok(path)
 }
 
 fn run_daemon(options: daemon::Options) -> Result<(), daemon::Error> {

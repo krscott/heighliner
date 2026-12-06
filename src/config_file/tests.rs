@@ -492,3 +492,82 @@ fn keep_nothing() -> crate::backup::Keep {
         yearly: None,
     }
 }
+
+#[test]
+fn the_default_path_is_in_the_xdg_config_dir() {
+    let var = |value: &str| Some(OsString::from(value));
+    assert_eq!(
+        default_path(var("/xdg"), var("/home/alice")),
+        Some(PathBuf::from("/xdg/heighliner/config.toml"))
+    );
+    // A relative XDG_CONFIG_HOME is ignored, as the spec says.
+    for xdg in [None, var(""), var("xdg")] {
+        assert_eq!(
+            default_path(xdg, var("/home/alice")),
+            Some(PathBuf::from("/home/alice/.config/heighliner/config.toml"))
+        );
+    }
+    assert_eq!(default_path(None, None), None);
+    assert_eq!(default_path(var("xdg"), var("home")), None);
+}
+
+#[test]
+fn writing_makes_the_files_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config/heighliner/config.toml");
+    file(&path).create(&Declared::default()).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), HEADER);
+    let mode = fs::metadata(path.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
+fn the_old_default_is_moved_to_the_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("state/config.toml");
+    let new = dir.path().join("config/heighliner/config.toml");
+    // Nothing to move.
+    move_old_default(&old, &new).unwrap();
+    assert!(!new.exists());
+
+    fs::create_dir(dir.path().join("state")).unwrap();
+    fs::write(&old, "# mine\n").unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o600)).unwrap();
+    move_old_default(&old, &new).unwrap();
+    assert!(!old.exists());
+    assert_eq!(fs::read_to_string(&new).unwrap(), "# mine\n");
+    assert_eq!(
+        fs::metadata(&new).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn the_old_default_stays_if_the_new_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.toml");
+    let new = dir.path().join("new.toml");
+    fs::write(&old, "# old\n").unwrap();
+    // Even a dangling symlink, which the daemon writes through.
+    symlink(dir.path().join("checkout/new.toml"), &new).unwrap();
+    move_old_default(&old, &new).unwrap();
+    assert_eq!(fs::read_to_string(&old).unwrap(), "# old\n");
+    assert!(new.is_symlink());
+}
+
+#[test]
+fn an_old_default_symlink_moves_pointing_at_the_same_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("state/config.toml");
+    let new = dir.path().join("config/heighliner/config.toml");
+    fs::create_dir(dir.path().join("state")).unwrap();
+    fs::write(dir.path().join("mine.toml"), "# mine\n").unwrap();
+    symlink("../mine.toml", &old).unwrap();
+    move_old_default(&old, &new).unwrap();
+    assert!(!old.exists() && !old.is_symlink());
+    assert!(new.is_symlink());
+    assert_eq!(fs::read_to_string(&new).unwrap(), "# mine\n");
+}

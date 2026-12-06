@@ -1,9 +1,10 @@
 # Two Nodes on a tailnet that headscale runs: an item tracked on one is
-# replicated to the other in both directions, each Node's config file
-# declares its replicas and takes edits from the other, each Node's daemon
-# and web UI see the Fleet, a Backup declared on one keeps snapshots on the
-# other, which only adds to them and alone deletes them as the Backup's
-# retention says, and Remote Input sent from one reaches the other's kernel.
+# replicated to the other in both directions, each Node's config file,
+# moved from its earlier default on one, declares its replicas and takes
+# edits from the other, each Node's daemon and web UI see the Fleet, a
+# Backup declared on one keeps snapshots on the other, which only adds to
+# them and alone deletes them as the Backup's retention says, and Remote
+# Input sent from one reaches the other's kernel.
 { pkgs, module }:
 
 let
@@ -48,9 +49,15 @@ pkgs.testers.runNixOSTest {
     alpha = {
       imports = [ node ];
       services.heighliner.remoteInput.enable = true;
-      # Where alpha keeps its own Backup's snapshots. Made at boot, which
-      # suits only a directory with no disk of its own to mount.
-      systemd.tmpfiles.rules = [ "d /srv/local 0700 alice users -" ];
+      systemd.tmpfiles.rules = [
+        # Where alpha keeps its own Backup's snapshots. Made at boot, which
+        # suits only a directory with no disk of its own to mount.
+        "d /srv/local 0700 alice users -"
+        # A config file at the earlier default, which the daemon moves to
+        # the user's XDG config directory.
+        "d /var/lib/heighliner 0700 alice users -"
+        "f /var/lib/heighliner/config.toml 0600 alice users - # alpha's own\\n"
+      ];
     };
     beta = {
       imports = [ node ];
@@ -129,9 +136,13 @@ pkgs.testers.runNixOSTest {
     beta_ip = beta.succeed("tailscale ip -4").strip()
     for machine in [alpha, beta]:
         machine.wait_until_succeeds("journalctl -u heighliner.service | grep -q 'serving the Node protocol'")
+    # Moved before the daemon starts serving, keeping its comments, into a
+    # directory made for it.
+    alpha.succeed("test ! -e /var/lib/heighliner/config.toml")
+    alpha.succeed("grep -qx \"# alpha's own\" /home/alice/.config/heighliner/config.toml")
+    alpha.succeed("test \"$(stat -c '%U %a' /home/alice/.config/heighliner)\" = 'alice 700'")
     # Written after the first pull round, before which a Node started
     # without its config file refuses edits of its replicas.
-    alpha.wait_until_succeeds("test -e /var/lib/heighliner/config.toml", timeout=60)
     beta.wait_until_succeeds("test -e /home/alice/fleet/beta.toml", timeout=60)
 
     with subtest("Syncthing listens only on the tailnet"):
@@ -152,7 +163,7 @@ pkgs.testers.runNixOSTest {
         assert beta.succeed("stat -c %U /home/alice/docs/hello.txt").strip() == "alice"
 
     with subtest("Each Node's config file declares its replicas"):
-        alpha.succeed("grep -qF 'path = \"/home/alice/docs\"' /var/lib/heighliner/config.toml")
+        alpha.succeed("grep -qF 'path = \"/home/alice/docs\"' /home/alice/.config/heighliner/config.toml")
         beta.succeed("test -L /home/alice/heighliner.toml")
         beta.succeed("grep -qF 'path = \"/home/alice/docs\"' /home/alice/fleet/beta.toml")
 
@@ -244,7 +255,7 @@ pkgs.testers.runNixOSTest {
             alpha,
             "printf '%s\\n' '[backups.docs]' 'paths = [\"~/docs\"]'"
             " 'destinations = [\"beta:/srv/backups\", \"alpha:/srv/local\"]'"
-            " >>/var/lib/heighliner/config.toml",
+            " >>/home/alice/.config/heighliner/config.toml",
         )
         alpha_id = json.loads(alpha.succeed("tailscale status --json"))["Self"]["ID"]
         repository = f"/srv/backups/{alpha_id}"
@@ -289,7 +300,7 @@ pkgs.testers.runNixOSTest {
         )
         snapshots = f"{restic} -r {repository} snapshots --json | grep -o '\"id\":' | wc -l"
         assert int(beta.succeed(snapshots)) >= 2
-        as_alice(alpha, "echo 'keep = { last = 1 }' >>/var/lib/heighliner/config.toml")
+        as_alice(alpha, "echo 'keep = { last = 1 }' >>/home/alice/.config/heighliner/config.toml")
         beta.wait_until_succeeds(f"test $({snapshots}) = 1", timeout=180)
         # Every Node's status shows the Backup, with no problem.
         for machine in [alpha, beta]:

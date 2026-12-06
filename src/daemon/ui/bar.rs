@@ -1,8 +1,10 @@
-//! The bar atop every page: the Apps sidebar, or Back on a page within an
-//! app, the logo, the app's name, the Node switcher, the connection's
-//! state, the Peripherals menu and Fullscreen. `ui/bar.js` works its
-//! buttons and shows the state of the connection the page's own script
-//! keeps.
+//! The bar atop every page: Apps, which opens the Apps sidebar, or Back on
+//! a page within an app, the logo, the app's name, the Node switcher, the
+//! connection's state, the Peripherals menu and Fullscreen. `ui/bar.js`
+//! works its buttons and shows the state of the connection the page's own
+//! script keeps. A wide screen keeps the sidebar open beside the page in
+//! place of Apps, and shows breadcrumbs above the page's content in place
+//! of the bar's Back.
 
 use axum::Router;
 use axum::extract::State;
@@ -23,7 +25,9 @@ use crate::tailscale::LocalApi;
 pub(super) const PERIPHERAL_MENU: &str = "/ui/peripheral-menu";
 
 /// The Apps sidebar's contents with each app's alerts counted, fetched
-/// each time it opens, since reading the Data Conflicts can take seconds.
+/// each time it opens, or, where a wide screen keeps it open, as the page
+/// loads or the screen widens, since reading the Data Conflicts can take
+/// seconds.
 pub(super) const APP_MENU: &str = "/ui/app-menu";
 
 pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
@@ -54,7 +58,7 @@ pub(super) enum App {
 impl App {
     const ALL: [App; 5] = [App::Home, App::Data, App::Peripherals, App::Kbm, App::Tv];
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             App::Home => "Home",
             App::Data => "Data",
@@ -65,7 +69,7 @@ impl App {
     }
 
     /// The app's own page.
-    fn href(self) -> &'static str {
+    pub(super) fn href(self) -> &'static str {
         match self {
             App::Home => "/",
             App::Data => ITEMS,
@@ -73,6 +77,11 @@ impl App {
             App::Kbm => input::PAGE,
             App::Tv => tv::PAGE,
         }
+    }
+
+    /// The app whose own page is at `path`, if one's is.
+    pub(super) fn at(path: &str) -> Option<App> {
+        App::ALL.into_iter().find(|app| app.href() == path)
     }
 
     /// The app the page at `path` is in.
@@ -95,29 +104,26 @@ impl App {
     }
 }
 
-/// Where a page is: its path, and, unless it is an app's own page, the
-/// page its Back button leads to.
-#[derive(Clone, Copy, Debug)]
+/// Where a page is: its path, and the pages above it, from its app's own
+/// page down, which its breadcrumbs lead to. An app's own page has none
+/// above it; any other's Back leads to the last.
+#[derive(Clone, Debug)]
 pub(super) struct Place<'a> {
     pub path: &'a str,
-    pub back: Option<&'a str>,
+    pub trail: Vec<Crumb>,
 }
 
-impl<'a> Place<'a> {
-    /// An app's own page.
-    pub fn app(app: App) -> Place<'static> {
-        Place {
-            path: app.href(),
-            back: None,
-        }
-    }
+/// A page a breadcrumb leads to, and what it calls it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Crumb {
+    pub href: String,
+    pub label: String,
+}
 
-    /// A page within an app, at `path`, under `back`.
-    pub fn within(path: &'a str, back: &'a str) -> Place<'a> {
-        Place {
-            path,
-            back: Some(back),
-        }
+impl Place<'_> {
+    /// The page Back leads to, unless this is an app's own page.
+    fn back(&self) -> Option<&Crumb> {
+        self.trail.last()
     }
 }
 
@@ -261,15 +267,15 @@ pub(super) fn icon(paths: &[&str]) -> Markup {
 
 /// The bar of the page at `place`, served by `status.node`, and its menus.
 /// On a wide screen, each of its buttons' icons is labelled.
-pub(super) fn bar(status: &Status, here: &Here, place: Place) -> Markup {
+pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
     let app = App::of(place.path);
     html! {
         div.bar {
-            @match place.back {
+            @match place.back() {
                 None => button #up .icon-button type="button" popovertarget="apps" title="Apps" {
                     (icon(APPS)) span.label { "Apps" }
                 },
-                Some(back) => a #up .icon-button href=(back) title="Back" {
+                Some(back) => a #up .icon-button href=(back.href) title="Back" {
                     (icon(BACK)) span.label { "Back" }
                 },
             }
@@ -304,16 +310,33 @@ pub(super) fn bar(status: &Status, here: &Here, place: Place) -> Markup {
             // Notices from the page's script.
             p.note.bar-note role="status" {}
         }
-        @if place.back.is_none() {
-            div #apps .menu popover data-src=(APP_MENU) {
-                // Without the script, which counts the alerts.
-                (app_menu(Some(app), &[]))
-            }
-        }
         div #nodes .menu popover { (node_menu(status, here.port, place.path)) }
         div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {
             // Without the script, which fills it.
             p.note { a href=(PERIPHERALS) { "Peripherals" } }
+        }
+    }
+}
+
+/// The breadcrumbs above the content of a page within an app, which a
+/// wide screen shows in place of the bar's Back.
+pub(super) fn crumbs(place: &Place) -> Markup {
+    html! {
+        @if !place.trail.is_empty() {
+            nav.crumbs aria-label="Breadcrumbs" {
+                ol { @for crumb in &place.trail { li { a href=(crumb.href) { (crumb.label) } } } }
+            }
+        }
+    }
+}
+
+/// The Apps sidebar of the page at `path`, which Apps opens, or which a
+/// wide screen keeps open beside the page.
+pub(super) fn sidebar(path: &str) -> Markup {
+    html! {
+        div #apps .menu popover data-src=(APP_MENU) {
+            // Without the script, which counts the alerts.
+            (app_menu(Some(App::of(path)), &[]))
         }
     }
 }

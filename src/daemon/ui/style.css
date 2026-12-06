@@ -655,6 +655,11 @@ form.stack button {
   min-height: 2.75rem;
 }
 
+/* An icon sits in the middle of its button, as its text would. */
+.tv-remote [data-press] .icon {
+  margin: 0 auto;
+}
+
 /* The arrows around OK, as on a remote. */
 .dpad {
   display: grid;

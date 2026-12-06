@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::actions::same_origin;
-use super::bar::{App, Place};
+use super::bar::{App, Place, icon};
 use super::input::{PING_EVERY, RECHECK_EVERY, SILENCE};
 use super::{Kind, any_page, node_name, node_url, page};
 use crate::api::Status;
@@ -117,10 +117,21 @@ async fn list<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     )
 }
 
-/// A button that presses `button` on the TV.
-fn press(button: &str, label: &str, title: &str) -> Markup {
+/// A button that presses `button` on the TV, labelled `label`.
+fn press(button: &str, label: Markup, title: &str) -> Markup {
     html! { button type="button" data-press=(button) title=(title) aria-label=(title) { (label) } }
 }
+
+/// The paths of the buttons' icons, on a 24-unit square, drawn by
+/// [`icon`] the same in every font.
+const UP: &[&str] = &["M12 19V5", "M5 12l7-7 7 7"];
+const DOWN: &[&str] = &["M12 5v14", "M19 12l-7 7-7-7"];
+const LEFT: &[&str] = &["M19 12H5", "M12 19l-7-7 7-7"];
+const RIGHT: &[&str] = &["M5 12h14", "M12 5l7 7-7 7"];
+const REWIND: &[&str] = &["M11 19l-9-7 9-7z", "M22 19l-9-7 9-7z"];
+const PLAY: &[&str] = &["M6 3l14 9-14 9z"];
+const PAUSE: &[&str] = &["M6 4h4v16H6z", "M14 4h4v16h-4z"];
+const FAST_FORWARD: &[&str] = &["M13 19l9-7-9-7z", "M2 19l9-7-9-7z"];
 
 /// The remote: the TV's state, power, the arrows around OK, the other
 /// buttons, its inputs, and a field to type into the TV's.
@@ -134,27 +145,27 @@ fn controls(name: &TvName) -> Markup {
                 button type="button" data-power="off" { "Off" }
             }
             div.dpad {
-                (press("up", "↑", "Up"))
-                (press("left", "←", "Left"))
-                (press("ok", "OK", "OK"))
-                (press("right", "→", "Right"))
-                (press("down", "↓", "Down"))
+                (press("up", icon(UP), "Up"))
+                (press("left", icon(LEFT), "Left"))
+                (press("ok", html! { "OK" }, "OK"))
+                (press("right", icon(RIGHT), "Right"))
+                (press("down", icon(DOWN), "Down"))
             }
             div.keys {
-                (press("back", "Back", "Back"))
-                (press("home", "Home", "Home"))
-                (press("menu", "Settings", "Settings"))
+                (press("back", html! { "Back" }, "Back"))
+                (press("home", html! { "Home" }, "Home"))
+                (press("menu", html! { "Settings" }, "Settings"))
             }
             div.keys {
-                (press("volume-down", "Vol −", "Volume down"))
-                (press("mute", "Mute", "Mute"))
-                (press("volume-up", "Vol +", "Volume up"))
+                (press("volume-down", html! { "Vol −" }, "Volume down"))
+                (press("mute", html! { "Mute" }, "Mute"))
+                (press("volume-up", html! { "Vol +" }, "Volume up"))
             }
             div.keys {
-                (press("rewind", "⏪", "Rewind"))
-                (press("play", "▶", "Play"))
-                (press("pause", "⏸", "Pause"))
-                (press("fast-forward", "⏩", "Fast-forward"))
+                (press("rewind", icon(REWIND), "Rewind"))
+                (press("play", icon(PLAY), "Play"))
+                (press("pause", icon(PAUSE), "Pause"))
+                (press("fast-forward", icon(FAST_FORWARD), "Fast-forward"))
             }
             div.keys.inputs aria-label="Inputs" {}
             input.typing type="text" enterkeyhint="send" placeholder="Type into the TV's text field"

@@ -342,6 +342,23 @@ form.stack button {
   padding: 0.15rem 0.6rem;
 }
 
+/* The logo leads Home, on screens wide enough to spare the room. */
+.bar .logo {
+  display: none;
+}
+
+.bar .logo img {
+  display: block;
+  width: 1.5rem;
+  height: 1.5rem;
+}
+
+@media (min-width: 40rem) {
+  .bar .logo {
+    display: block;
+  }
+}
+
 /* The app's name and the Node's give way together on a narrow screen. */
 .bar .app {
   min-width: 0;

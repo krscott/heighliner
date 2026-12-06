@@ -11,7 +11,7 @@ use axum::routing::get;
 use maud::{Markup, html};
 
 use super::actions;
-use super::{CONFLICTS, ITEMS, PERIPHERALS, input, node_name, other_nodes, respond};
+use super::{CONFLICTS, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes, respond};
 use crate::api::{self, Peripherals, Status};
 use crate::daemon::api::Api;
 use crate::model::NodeId;
@@ -209,6 +209,8 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
                 },
                 Some(back) => a #up .icon-button href=(back) title="Back" { (icon(BACK)) },
             }
+            // Shown where the bar has room for it.
+            a.logo href="/" title="Home" { img src=(LOGO) alt="Home"; }
             span.app { (app.name()) }
             button.host type="button" popovertarget="nodes" title="Switch Node" {
                 span { (node_name(status, &status.node)) }

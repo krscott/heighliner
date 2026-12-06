@@ -205,6 +205,26 @@ async fn the_conflicts_page_says_when_there_are_none() {
 }
 
 #[tokio::test]
+async fn pages_show_the_logo_the_daemon_serves() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = daemon(dir.path()).await;
+    let (_, _, home) = get_page(&daemon, "/").await;
+    assert!(
+        home.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/ui/logo.svg\">"),
+        "{home}"
+    );
+    assert!(
+        home.contains("<a class=\"logo\" href=\"/\" title=\"Home\"><img src=\"/ui/logo.svg\""),
+        "{home}"
+    );
+
+    let request = Request::get(LOGO).body(Body::empty()).unwrap();
+    let response = router(daemon.api()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/svg+xml");
+}
+
+#[tokio::test]
 async fn pages_hear_of_changes() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;

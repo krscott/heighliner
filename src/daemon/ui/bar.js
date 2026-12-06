@@ -14,6 +14,15 @@
     connection.setAttribute("aria-label", text);
   });
 
+  // Has the Peripherals button name what `from`, a copy of it or the
+  // menu's note of it, names: the Peripherals connected to this Node.
+  const peripheralsButton = document.getElementById("peripherals-button");
+  function nameConnected(from) {
+    peripheralsButton.title = from.title;
+    peripheralsButton.setAttribute("aria-label", from.title);
+    peripheralsButton.querySelector(".label").innerHTML = from.querySelector(".label").innerHTML;
+  }
+
   // Takes the bar's Back, which keeps focus, its menu of Nodes, unless
   // that is open, and its Peripherals connected from `page`, this page
   // fetched again. A page's Back never turns into Apps, nor Apps into Back.
@@ -28,12 +37,9 @@
     if (next && next.innerHTML !== nodes.innerHTML && !nodes.matches(":popover-open")) {
       nodes.innerHTML = next.innerHTML;
     }
-    const button = document.getElementById("peripherals-button");
     const connected = page.getElementById("peripherals-button");
     if (connected) {
-      button.title = connected.title;
-      button.setAttribute("aria-label", connected.getAttribute("aria-label"));
-      button.querySelector(".label").innerHTML = connected.querySelector(".label").innerHTML;
+      nameConnected(connected);
     }
   }
 
@@ -120,7 +126,9 @@
   }
 
   // Fills the menu with this Node's Peripherals, under what went wrong
-  // connecting one, if anything did. The menu covers the bar's notices.
+  // connecting one, if anything did, and has the bar name the ones
+  // connected as the menu just read them. The menu covers the bar's
+  // notices.
   async function list() {
     const fetched = ++fetches;
     let shown;
@@ -138,6 +146,10 @@
       peripherals.replaceChildren(paragraph("note", "Couldn't list this Node's Peripherals."));
     } else {
       peripherals.innerHTML = shown;
+      const connected = peripherals.querySelector("#connected-here");
+      if (connected) {
+        nameConnected(connected);
+      }
     }
     if (failed !== null) {
       peripherals.prepend(paragraph("callout failed", failed));
@@ -145,7 +157,7 @@
   }
 
   // Before the menu changes, so a close sees what was on show. A Connect
-  // under way leaves its menu as it is, and fetches it once done if open.
+  // under way leaves its menu as it is, and fetches it once done.
   peripherals.addEventListener("beforetoggle", (event) => {
     if (event.newState === "closed") {
       if (peripherals.querySelector(".failed")) {
@@ -172,10 +184,8 @@
     failed = null;
     peripherals.querySelector(".failed")?.remove();
     connecting = true;
-    let answered = false;
     try {
       const response = await fetch(action, { method: "POST", body, redirect: "manual" });
-      answered = true;
       if (response.type !== "opaqueredirect") {
         failed = trouble(await response.text()) || `The daemon answered ${response.status}.`;
       }
@@ -183,24 +193,9 @@
       failed = "Couldn't reach this Node's daemon.";
     }
     connecting = false;
-    // A closed menu is fetched when it next opens.
-    if (peripherals.matches(":popover-open")) {
-      list();
-    }
-    // The bar names the Peripherals connected now, even after a Connect
-    // with problems, which may have connected it. A live page takes them
-    // when it next updates; fetching a form's outcome again would ask for
-    // its action.
-    if (answered && document.body.dataset.kind === "controls") {
-      try {
-        const response = await fetch(location.href);
-        if (response.ok) {
-          swapBar(new DOMParser().parseFromString(await response.text(), "text/html"));
-        }
-      } catch {
-        // The bar shows them on the page's next load.
-      }
-    }
+    // Even if closed by now, so the bar names what is connected, which
+    // pages without live updates, such as KB/M's, learn no other way.
+    list();
   });
 
 })();

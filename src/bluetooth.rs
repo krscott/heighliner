@@ -163,21 +163,19 @@ impl Bluetooth {
         }
     }
 
-    /// The aliases of the Peripherals connected to this Node, sorted, as
-    /// last seen, without waiting on its Bluetooth stack: none if unknown.
+    /// The aliases of the Peripherals connected to this Node, as last
+    /// seen, without waiting on its Bluetooth stack: none if unknown.
     pub fn connected(&self) -> Vec<String> {
         let paired = match self {
             Self::Bluez(bluez) => bluez.seen(),
             #[cfg(test)]
             Self::Fake(fake) => fake.paired().ok().flatten().unwrap_or_default(),
         };
-        let mut connected: Vec<String> = paired
+        paired
             .into_iter()
             .filter(|paired| paired.connected)
             .map(|paired| paired.alias)
-            .collect();
-        connected.sort_by_cached_key(|alias| alias.to_lowercase());
-        connected
+            .collect()
     }
 
     /// Connects `address`, which must be paired, powering the adapter on
@@ -233,18 +231,6 @@ impl Bluetooth {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_peripherals_connected_are_named_alphabetically() {
-        use fake::{Fake, paired};
-        let bluetooth = Fake::with([
-            paired("98:47:44:A6:21:19", "Q20 Work", true),
-            paired("98:47:44:A6:21:1A", "keyboard", true),
-            paired("98:47:44:A6:21:1B", "Mouse", false),
-        ])
-        .bluetooth();
-        assert_eq!(bluetooth.connected(), ["keyboard", "Q20 Work"]);
-    }
 
     #[test]
     fn addresses_are_six_hex_pairs_kept_uppercase() {

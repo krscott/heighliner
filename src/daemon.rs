@@ -1277,7 +1277,7 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 Ok(()) => tracing::warn!(
                     "lost the system bus, so Peripherals can't be managed until heighliner restarts"
                 ),
-                Err(error) => tracing::warn!(%error, "can't follow BlueZ's changes; pages show them on their next refresh, but the bar doesn't name the Peripherals connected"),
+                Err(error) => tracing::warn!(%error, "can't follow BlueZ's changes; pages show them on their next refresh, and the bar names those connected only once its menu opens"),
             }
         });
     }

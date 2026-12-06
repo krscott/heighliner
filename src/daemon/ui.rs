@@ -153,7 +153,7 @@ impl<T> Api<T> {
         let connected = self.bluetooth.as_ref().map(bluetooth::Bluetooth::connected);
         Here {
             port: self.port,
-            connected: connected.unwrap_or_default(),
+            connected: bar::Connected::new(connected.unwrap_or_default()),
         }
     }
 }

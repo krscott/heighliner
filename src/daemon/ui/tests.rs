@@ -108,7 +108,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     let item = format!("/items/{ITEM}");
     let here = bar::Here {
         port: 7130,
-        connected: Vec::new(),
+        connected: bar::Connected::new([]),
     };
     let bar = bar::bar(&status, &here, Place::within(&item, ITEMS)).into_string();
     assert!(
@@ -144,7 +144,7 @@ fn the_bar_names_the_peripherals_connected() {
     let bar = |connected: &[&str]| {
         let here = bar::Here {
             port: 7130,
-            connected: connected.iter().map(|alias| (*alias).to_owned()).collect(),
+            connected: bar::Connected::new(connected.iter().map(|alias| (*alias).to_owned())),
         };
         bar::bar(&status, &here, Place::within(ITEMS, "/")).into_string()
     };
@@ -167,14 +167,14 @@ fn the_bar_names_the_peripherals_connected() {
         "{one}"
     );
 
-    // The first connected, and how many more are.
-    let three = bar(&["Keyboard", "Mouse", "Pad"]);
+    // The first alphabetically, whatever its case, and how many more are.
+    let three = bar(&["Pad", "Mouse", "keyboard"]);
     assert!(
-        three.contains("<span class=\"first\">Keyboard</span> <span class=\"more\">+2</span>"),
+        three.contains("<span class=\"first\">keyboard</span> <span class=\"more\">+2</span>"),
         "{three}"
     );
     assert!(
-        three.contains("title=\"Peripherals: Keyboard, Mouse, Pad connected\""),
+        three.contains("title=\"Peripherals: keyboard, Mouse, Pad connected\""),
         "{three}"
     );
 }
@@ -755,7 +755,15 @@ async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
     let (_, _, menu) = get_page(&daemon, bar::PERIPHERAL_MENU).await;
     assert!(menu.contains("connected"), "{menu}");
     assert!(!menu.contains("Connect<"), "{menu}");
-    // The bar names it, which bar.js takes from the page once connected.
+    // The menu, fetched again once connected, has the bar name it, as
+    // do the pages.
+    assert!(
+        menu.contains(
+            "<span id=\"connected-here\" hidden title=\"Peripherals: Q20 Work connected\">\
+             <span class=\"label\"><span class=\"first\">Q20 Work</span></span></span>"
+        ),
+        "{menu}"
+    );
     let (_, _, controls) = get_page(&daemon, input::PAGE).await;
     assert!(
         controls.contains("<span class=\"first\">Q20 Work</span>"),

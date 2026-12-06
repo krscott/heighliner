@@ -119,17 +119,26 @@ impl<'a> Place<'a> {
 pub(super) struct Here {
     /// The port its UI is served on, as every Node's is.
     pub port: u16,
-    /// The aliases of the Peripherals connected to this Node, sorted.
-    pub connected: Vec<String>,
+    pub connected: Connected,
 }
 
-impl Here {
-    /// The Peripherals button's label: the first Peripheral connected,
-    /// which gives way on a crowded bar, and how many more are.
-    fn peripherals_label(&self) -> Markup {
+/// The aliases of the Peripherals connected to this Node, as the bar
+/// names them.
+pub(super) struct Connected(Vec<String>);
+
+impl Connected {
+    pub fn new(aliases: impl IntoIterator<Item = String>) -> Self {
+        let mut aliases: Vec<String> = aliases.into_iter().collect();
+        aliases.sort_by_cached_key(|alias| alias.to_lowercase());
+        Self(aliases)
+    }
+
+    /// The Peripherals button's label: the first alphabetically, which
+    /// gives way on a crowded bar, and how many more are connected.
+    fn label(&self) -> Markup {
         html! {
             span.label {
-                @match self.connected.as_slice() {
+                @match self.0.as_slice() {
                     [] => "Peripherals",
                     [first, more @ ..] => {
                         span.first { (first) }
@@ -140,12 +149,12 @@ impl Here {
         }
     }
 
-    /// The Peripherals button's title, naming every Peripheral connected.
-    fn peripherals_title(&self) -> String {
-        if self.connected.is_empty() {
+    /// The Peripherals button's title, naming every one connected.
+    fn title(&self) -> String {
+        if self.0.is_empty() {
             "Peripherals".to_owned()
         } else {
-            format!("Peripherals: {} connected", self.connected.join(", "))
+            format!("Peripherals: {} connected", self.0.join(", "))
         }
     }
 }
@@ -260,9 +269,9 @@ pub(super) fn bar(status: &Status, here: &Here, place: Place) -> Markup {
                 span.lost { (icon(CROSS)) span.label { "Lost" } }
             }
             button #peripherals-button .icon-button.peripherals type="button"
-                popovertarget="peripherals" title=(here.peripherals_title())
-                aria-label=(here.peripherals_title()) {
-                (icon(BLUETOOTH)) (here.peripherals_label())
+                popovertarget="peripherals" title=(here.connected.title())
+                aria-label=(here.connected.title()) {
+                (icon(BLUETOOTH)) (here.connected.label())
             }
             // Shown where the browser can make the page fullscreen.
             button.icon-button.fullscreen type="button" hidden title="Fullscreen"
@@ -338,7 +347,9 @@ fn node_menu(status: &Status, port: u16, path: &str) -> Markup {
 }
 
 /// The Peripherals paired with this Node, `me`, each with a button to
-/// connect it here unless it is, which disconnects it from the others.
+/// connect it here unless it is, which disconnects it from the others,
+/// and, hidden, the bar's Peripherals button's label and title as just
+/// read, which bar.js takes.
 fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
     let here: Vec<_> = view
         .peripherals
@@ -353,7 +364,13 @@ fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
         .iter()
         .find(|node| node.node == *me)
         .and_then(|node| node.bluetooth.problem());
+    let connected = Connected::new(
+        here.iter()
+            .filter(|(_, on)| on.connected)
+            .map(|(_, on)| on.alias.clone()),
+    );
     html! {
+        span #connected-here hidden title=(connected.title()) { (connected.label()) }
         @if let Some(problem) = problem {
             p.note { "This Node " (problem) "." }
         } @else if here.is_empty() {

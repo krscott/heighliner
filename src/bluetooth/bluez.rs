@@ -8,10 +8,10 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio::sync::Notify;
 use tokio::time::Instant;
-use zbus::fdo::ObjectManagerProxy;
+use zbus::fdo::{ManagedObjects, ObjectManagerProxy};
 use zbus::message::Type;
 use zbus::names::OwnedInterfaceName;
-use zbus::proxy::CacheProperties;
+use zbus::proxy::{CacheProperties, MethodFlags};
 use zbus::{Connection, MatchRule, MessageStream, ObjectPath, OwnedObjectPath, OwnedVariant};
 
 use super::{Address, Error, Paired};
@@ -286,20 +286,23 @@ impl Bluez {
             }
         };
         let check = async {
-            let mut last = self.paired().await.ok();
-            self.see(last.clone().flatten());
+            // Read without starting BlueZ, so that one stopped stays so,
+            // and a read that fails counts as knowing of none.
+            let read = || async {
+                self.paired_with(MethodFlags::NO_AUTO_START)
+                    .await
+                    .unwrap_or(None)
+            };
+            let mut last = read().await;
+            self.see(last.clone());
             loop {
                 signalled.notified().await;
                 tokio::time::sleep(SETTLE).await;
-                // A failed read says nothing about what changed.
-                let Ok(now) = self.paired().await else {
-                    continue;
-                };
-                // Kept even if unchanged, over what connect marked since.
-                // Kept before the pages are told, which read it.
-                self.see(now.clone());
-                if last.as_ref() != Some(&now) {
-                    last = Some(now);
+                let now = read().await;
+                if now != last {
+                    // Kept before the pages are told, which read it.
+                    self.see(now.clone());
+                    last = now;
                     changed();
                 }
             }
@@ -318,15 +321,6 @@ impl Bluez {
         *self.seen.lock().unwrap() = paired.unwrap_or_default();
     }
 
-    /// Has [`Bluez::seen`] show `address` as connected now, rather than
-    /// once [`Bluez::watch`] reads it again, whose read then stands.
-    fn mark_connected(&self, address: &Address) {
-        let mut seen = self.seen.lock().unwrap();
-        if let Some(paired) = seen.iter_mut().find(|paired| paired.address == *address) {
-            paired.connected = true;
-        }
-    }
-
     /// The paired Peripherals as [`Bluez::watch`] last read them, without
     /// asking BlueZ: none while it isn't watching.
     pub fn seen(&self) -> Vec<Paired> {
@@ -334,6 +328,11 @@ impl Bluez {
     }
 
     async fn objects(&self) -> Result<Objects, Error> {
+        self.objects_with(MethodFlags::empty()).await
+    }
+
+    /// What BlueZ manages, asking it with `flags`.
+    async fn objects_with(&self, flags: MethodFlags) -> Result<Objects, Error> {
         let manager = ObjectManagerProxy::builder(&self.connection)
             .destination(SERVICE)
             .path("/")
@@ -341,7 +340,12 @@ impl Bluez {
             .build()
             .await
             .map_err(Error::Bus)?;
-        let managed = manager.get_managed_objects().await.map_err(fdo_error)?;
+        let managed: ManagedObjects = manager
+            .inner()
+            .call_with_flags("GetManagedObjects", flags, &())
+            .await
+            .map_err(|error| fdo_error(error.into()))?
+            .expect("a reply, which only NO_REPLY_EXPECTED goes without");
         let mut adapters = Vec::new();
         let mut devices = Vec::new();
         let interface = |name: &str| OwnedInterfaceName::try_from(name).expect("a valid name");
@@ -387,7 +391,12 @@ impl Bluez {
     }
 
     pub async fn paired(&self) -> Result<Option<Vec<Paired>>, Error> {
-        let objects = match self.objects().await {
+        self.paired_with(MethodFlags::empty()).await
+    }
+
+    /// [`Bluez::paired`], asking BlueZ with `flags`.
+    async fn paired_with(&self, flags: MethodFlags) -> Result<Option<Vec<Paired>>, Error> {
+        let objects = match self.objects_with(flags).await {
             Ok(objects) => objects,
             Err(Error::NoAdapter) => return Ok(None),
             Err(error) => return Err(error),
@@ -441,12 +450,6 @@ impl Bluez {
     }
 
     pub async fn connect(&self, address: &Address) -> Result<(), Error> {
-        self.connect_retrying(address).await?;
-        self.mark_connected(address);
-        Ok(())
-    }
-
-    async fn connect_retrying(&self, address: &Address) -> Result<(), Error> {
         let path = self.powered(address).await?;
         let device = self.device_proxy(&path).await?;
         let deadline = Instant::now() + CONNECT_RETRIES;

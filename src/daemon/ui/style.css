@@ -664,16 +664,40 @@ form.stack button {
 }
 
 /* Always two lines tall, whatever it says or if nothing, so that the
-   buttons stay put; longer text is cut short, and its title has it all. */
-.tv-state {
-  margin: 0;
+   buttons stay put. */
+.tv-status {
   flex: none;
   height: 3em;
+  position: relative;
+}
+
+/* Longer text is cut short, and tapped, opens over the buttons. */
+.tv-state {
+  position: absolute;
+  inset: 0 0 auto;
+  margin: 0;
+  max-height: 3em;
   overflow: hidden;
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   line-clamp: 2;
+}
+
+.tv-state.cut {
+  cursor: pointer;
+}
+
+.tv-state.open {
+  z-index: 1;
+  max-height: none;
+  display: block;
+  margin: 0 -0.5rem;
+  padding: 0 0.5rem 0.5rem;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  box-shadow: 0 0.25rem 1rem rgb(0 0 0 / 0.2);
 }
 
 .tv-remote[data-tv="off"] .tv-state,

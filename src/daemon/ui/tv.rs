@@ -139,7 +139,9 @@ fn controls(name: &TvName) -> Markup {
     html! {
         section.tv-remote data-socket={ "/ui/tv/" (name) } data-max-text=(MAX_TEXT) {
             noscript { p.callout { "The TV Remote needs JavaScript." } }
-            p.tv-state role="status" { "Connecting to the TV…" }
+            div.tv-status {
+                p.tv-state role="status" { "Connecting to the TV…" }
+            }
             div.keys {
                 button type="button" data-power="on" aria-pressed="false" { "On" }
                 button type="button" data-power="off" aria-pressed="false" { "Off" }

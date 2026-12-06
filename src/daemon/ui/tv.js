@@ -68,7 +68,27 @@
         break;
     }
     said.title = said.textContent;
+    fit();
   }
+
+  // A status cut short opens in full when tapped, and closes when tapped
+  // again or anything else is; it closes too when it changes.
+  function fit() {
+    said.classList.remove("open");
+    said.classList.toggle("cut", said.scrollHeight > said.clientHeight);
+  }
+
+  said.addEventListener("click", () => {
+    if (said.classList.contains("cut")) {
+      said.classList.toggle("open");
+    }
+  });
+  document.addEventListener("click", (event) => {
+    if (!said.contains(event.target)) {
+      said.classList.remove("open");
+    }
+  });
+  window.addEventListener("resize", fit);
 
   function fillInputs(list) {
     inputs.replaceChildren(

@@ -106,7 +106,11 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         problems: Vec::new(),
     };
     let item = format!("/items/{ITEM}");
-    let bar = bar::bar(&status, 7130, Place::within(&item, ITEMS)).into_string();
+    let here = bar::Here {
+        port: 7130,
+        connected: bar::Connected::new([]),
+    };
+    let bar = bar::bar(&status, &here, Place::within(&item, ITEMS)).into_string();
     assert!(
         bar.contains(&format!("href=\"http://100.64.0.2:7130/items/{ITEM}\"")),
         "{bar}"
@@ -115,7 +119,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     assert!(bar.contains("href=\"/items\" title=\"Back\""), "{bar}");
     assert!(!bar.contains("id=\"apps\""), "{bar}");
 
-    let bar = bar::bar(&status, 7130, Place::app(App::Home)).into_string();
+    let bar = bar::bar(&status, &here, Place::app(App::Home)).into_string();
     assert!(bar.contains("href=\"http://100.64.0.2:7130/\""), "{bar}");
     assert!(bar.contains("popovertarget=\"apps\""), "{bar}");
     assert!(
@@ -126,6 +130,127 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         bar.contains(&format!("data-src=\"{}\"", bar::APP_MENU)),
         "{bar}"
     );
+}
+
+#[test]
+fn the_bar_names_the_peripherals_connected() {
+    let status = Status {
+        node: crate::model::NodeId::new("n-laptop").unwrap(),
+        nodes: Vec::new(),
+        items: Vec::new(),
+        backups: Vec::new(),
+        problems: Vec::new(),
+    };
+    let render = |connected| {
+        let here = bar::Here {
+            port: 7130,
+            connected,
+        };
+        bar::bar(&status, &here, Place::within(ITEMS, "/")).into_string()
+    };
+    let bar = |connected: &[&str]| {
+        render(bar::Connected::new(
+            connected.iter().map(|alias| (*alias).to_owned()),
+        ))
+    };
+
+    // Each icon has a label, which only a wide screen shows.
+    let unknown = render(bar::Connected::unknown());
+    assert!(
+        unknown.contains("<span class=\"label\">Back</span>"),
+        "{unknown}"
+    );
+    // Unknown, as when this Node has no adapter: muted, still opening the
+    // menu, which says why.
+    assert!(
+        unknown.contains("data-unavailable popovertarget=\"peripherals\""),
+        "{unknown}"
+    );
+    assert!(
+        unknown.contains("title=\"Peripherals: unavailable on this Node\"><svg"),
+        "{unknown}"
+    );
+    assert!(
+        unknown.contains("<span class=\"label\">(unavailable)</span>"),
+        "{unknown}"
+    );
+
+    let none = bar(&[]);
+    assert!(
+        none.contains("title=\"Peripherals: none connected\"><svg"),
+        "{none}"
+    );
+    assert!(
+        none.contains("<span class=\"label\">(none)</span>"),
+        "{none}"
+    );
+
+    let one = bar(&["Keyboard"]);
+    assert!(
+        one.contains("<span class=\"label\"><span class=\"first\">Keyboard</span></span>"),
+        "{one}"
+    );
+
+    // The first alphabetically, whatever its case, and how many more are.
+    let three = bar(&["Pad", "Mouse", "keyboard"]);
+    assert!(
+        three.contains("<span class=\"first\">keyboard</span> <span class=\"more\">+2</span>"),
+        "{three}"
+    );
+    assert!(
+        three.contains("title=\"Peripherals: keyboard, Mouse, Pad connected\""),
+        "{three}"
+    );
+}
+
+#[test]
+fn the_peripheral_menu_names_those_connected_here_only_as_read() {
+    use crate::api::{BluetoothNode, BluetoothState, PairedOn, Peripheral, Peripherals};
+    let me = crate::model::NodeId::new("n-laptop").unwrap();
+    let view = |bluetooth, peripherals| Peripherals {
+        nodes: vec![BluetoothNode {
+            node: me.clone(),
+            name: Some("laptop".to_owned()),
+            bluetooth,
+        }],
+        peripherals,
+    };
+    let keyboard = Peripheral {
+        address: "98:47:44:A6:21:19".parse().unwrap(),
+        alias: "Q20 Work".to_owned(),
+        paired: vec![PairedOn {
+            node: me.clone(),
+            alias: "Q20 Work".to_owned(),
+            connected: true,
+        }],
+    };
+    let menu = bar::peripheral_menu_contents(&view(BluetoothState::Ready, vec![keyboard]), &me)
+        .into_string();
+    assert!(
+        menu.contains("title=\"Peripherals: Q20 Work connected\""),
+        "{menu}"
+    );
+
+    let menu =
+        bar::peripheral_menu_contents(&view(BluetoothState::Ready, Vec::new()), &me).into_string();
+    assert!(
+        menu.contains("<span id=\"connected-here\" hidden title=\"Peripherals: none connected\">"),
+        "{menu}"
+    );
+
+    // Unknown, unlike when nothing is connected.
+    let failed = BluetoothState::Failed {
+        error: "BlueZ didn't answer in time".to_owned(),
+    };
+    let menu = bar::peripheral_menu_contents(&view(failed, Vec::new()), &me).into_string();
+    assert!(
+        menu.contains(
+            "<span id=\"connected-here\" hidden data-unavailable \
+             title=\"Peripherals: unavailable on this Node\">"
+        ),
+        "{menu}"
+    );
+    assert!(menu.contains("didn't answer in time"), "{menu}");
 }
 
 #[tokio::test]
@@ -726,6 +851,20 @@ async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
     let (_, _, menu) = get_page(&daemon, bar::PERIPHERAL_MENU).await;
     assert!(menu.contains("connected"), "{menu}");
     assert!(!menu.contains("Connect<"), "{menu}");
+    // The menu, fetched again once connected, has the bar name it, as
+    // do the pages.
+    assert!(
+        menu.contains(
+            "<span id=\"connected-here\" hidden title=\"Peripherals: Q20 Work connected\">\
+             <span class=\"label\"><span class=\"first\">Q20 Work</span></span></span>"
+        ),
+        "{menu}"
+    );
+    let (_, _, controls) = get_page(&daemon, input::PAGE).await;
+    assert!(
+        controls.contains("<span class=\"first\">Q20 Work</span>"),
+        "{controls}"
+    );
 }
 
 #[tokio::test]

@@ -373,6 +373,10 @@ form.stack button {
   margin-left: auto;
 }
 
+.bar .peripherals[data-unavailable] {
+  color: var(--muted);
+}
+
 .icon {
   display: block;
   width: 1.25rem;
@@ -419,12 +423,14 @@ form.stack button {
 
 .connection > span {
   display: none;
+  align-items: center;
+  gap: 0.25rem;
 }
 
 .connection[data-state="connecting"] .connecting,
 .connection[data-state="connected"] .connected,
 .connection[data-state="lost"] .lost {
-  display: block;
+  display: flex;
 }
 
 .connection .icon {
@@ -447,6 +453,53 @@ form.stack button {
 .fullscreen[aria-pressed="true"] .enter,
 .fullscreen[aria-pressed="false"] .exit {
   display: none;
+}
+
+/* The icons' labels, on a screen wide enough for them. */
+.bar .label {
+  display: none;
+}
+
+@media (min-width: 48rem) {
+  .bar .label {
+    display: inline;
+    white-space: nowrap;
+  }
+
+  .bar .icon-button {
+    gap: 0.35rem;
+    padding: 0 0.5rem;
+  }
+
+  /* Only the Peripherals connected give way: shrinking the others at
+     all, even by a fraction of a pixel, would cut their names short. A
+     long Node name is cut at a width that leaves them room at 48rem. */
+  .bar > * {
+    flex-shrink: 0;
+  }
+
+  .bar > .peripherals {
+    flex-shrink: 1;
+  }
+
+  .bar > .host {
+    max-width: 11rem;
+  }
+
+  .bar .peripherals .label {
+    display: flex;
+    min-width: 0;
+  }
+
+  .bar .peripherals .first {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .bar .peripherals .more {
+    flex: none;
+    margin-left: 0.25rem;
+  }
 }
 
 /* The bar's menus hang from its ends, just under it: its padding,

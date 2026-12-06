@@ -1,7 +1,8 @@
 //! The bar atop every page: the Apps sidebar, or Back on a page within an
 //! app, the logo, the app's name, the Node switcher, the connection's
-//! state, the Peripherals menu and Fullscreen. `ui/bar.js` works its buttons and
-//! shows the state of the connection the page's own script keeps.
+//! state, the Peripherals menu and Fullscreen. `ui/bar.js` works its
+//! buttons and shows the state of the connection the page's own script
+//! keeps.
 
 use axum::Router;
 use axum::extract::State;
@@ -115,6 +116,61 @@ impl<'a> Place<'a> {
     }
 }
 
+/// What the bar needs of the daemon serving it besides its status.
+pub(super) struct Here {
+    /// The port its UI is served on, as every Node's is.
+    pub port: u16,
+    pub connected: Connected,
+}
+
+/// The aliases of the Peripherals connected to this Node, as the bar
+/// names them: `None` if unknown, such as when it has no adapter.
+pub(super) struct Connected(Option<Vec<String>>);
+
+impl Connected {
+    pub fn new(aliases: impl IntoIterator<Item = String>) -> Self {
+        let mut aliases: Vec<String> = aliases.into_iter().collect();
+        aliases.sort_by_cached_key(|alias| (alias.to_lowercase(), alias.clone()));
+        Self(Some(aliases))
+    }
+
+    pub fn unknown() -> Self {
+        Self(None)
+    }
+
+    /// Whether this Node's Bluetooth is unavailable, which the button
+    /// shows muted, though its menu still says why.
+    fn unavailable(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The Peripherals button's label: the first alphabetically, which
+    /// gives way on a crowded bar, and how many more are connected.
+    fn label(&self) -> Markup {
+        html! {
+            span.label {
+                @match self.0.as_deref() {
+                    None => "(unavailable)",
+                    Some([]) => "(none)",
+                    Some([first, more @ ..]) => {
+                        span.first { (first) }
+                        @if !more.is_empty() { " " span.more { "+" (more.len()) } }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The Peripherals button's title, naming every one connected.
+    fn title(&self) -> String {
+        match self.0.as_deref() {
+            None => "Peripherals: unavailable on this Node".to_owned(),
+            Some([]) => "Peripherals: none connected".to_owned(),
+            Some(aliases) => format!("Peripherals: {} connected", aliases.join(", ")),
+        }
+    }
+}
+
 /// Something that wants the user's attention, shown on Home, and counted
 /// against its app, if it has one, in the Apps sidebar.
 pub(super) struct Alert {
@@ -199,15 +255,18 @@ fn icon(paths: &[&str]) -> Markup {
 }
 
 /// The bar of the page at `place`, served by `status.node`, and its menus.
-pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
+/// On a wide screen, each of its buttons' icons is labelled.
+pub(super) fn bar(status: &Status, here: &Here, place: Place) -> Markup {
     let app = App::of(place.path);
     html! {
         div.bar {
             @match place.back {
                 None => button #up .icon-button type="button" popovertarget="apps" title="Apps" {
-                    (icon(APPS))
+                    (icon(APPS)) span.label { "Apps" }
                 },
-                Some(back) => a #up .icon-button href=(back) title="Back" { (icon(BACK)) },
+                Some(back) => a #up .icon-button href=(back) title="Back" {
+                    (icon(BACK)) span.label { "Back" }
+                },
             }
             // Shown where the bar has room for it.
             a.logo.icon-button href=(App::Home.href()) title=(App::Home.name()) {
@@ -221,17 +280,21 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
             // Shown once the page's script starts keeping its connection.
             span.connection hidden role="img" data-state="connecting" title="Connecting"
                 aria-label="Connecting" {
-                span.connecting { (icon(RING)) }
-                span.connected { (icon(DOT)) }
-                span.lost { (icon(CROSS)) }
+                span.connecting { (icon(RING)) span.label { "Connecting" } }
+                span.connected { (icon(DOT)) span.label { "Connected" } }
+                span.lost { (icon(CROSS)) span.label { "Lost" } }
             }
-            button.icon-button.peripherals type="button" popovertarget="peripherals"
-                title="Peripherals" { (icon(BLUETOOTH)) }
+            button #peripherals-button .icon-button.peripherals type="button"
+                data-unavailable[here.connected.unavailable()]
+                popovertarget="peripherals" title=(here.connected.title()) {
+                (icon(BLUETOOTH)) (here.connected.label())
+            }
             // Shown where the browser can make the page fullscreen.
             button.icon-button.fullscreen type="button" hidden title="Fullscreen"
                 aria-pressed="false" {
                 span.enter { (icon(ENTER_FULLSCREEN)) }
                 span.exit { (icon(EXIT_FULLSCREEN)) }
+                span.label { "Fullscreen" }
             }
             // Notices from the page's script.
             p.note.bar-note role="status" {}
@@ -242,7 +305,7 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
                 (app_menu(Some(app), &[]))
             }
         }
-        div #nodes .menu popover { (node_menu(status, port, place.path)) }
+        div #nodes .menu popover { (node_menu(status, here.port, place.path)) }
         div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {
             // Without the script, which fills it.
             p.note { a href=(PERIPHERALS) { "Peripherals" } }
@@ -300,8 +363,10 @@ fn node_menu(status: &Status, port: u16, path: &str) -> Markup {
 }
 
 /// The Peripherals paired with this Node, `me`, each with a button to
-/// connect it here unless it is, which disconnects it from the others.
-fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
+/// connect it here unless it is, which disconnects it from the others,
+/// and, hidden, the bar's Peripherals button's label and title as just
+/// read, which bar.js takes.
+pub(super) fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
     let here: Vec<_> = view
         .peripherals
         .iter()
@@ -315,7 +380,18 @@ fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
         .iter()
         .find(|node| node.node == *me)
         .and_then(|node| node.bluetooth.problem());
+    let connected = if problem.is_some() {
+        Connected::unknown()
+    } else {
+        Connected::new(
+            here.iter()
+                .filter(|(_, on)| on.connected)
+                .map(|(_, on)| on.alias.clone()),
+        )
+    };
     html! {
+        span #connected-here hidden data-unavailable[connected.unavailable()]
+            title=(connected.title()) { (connected.label()) }
         @if let Some(problem) = problem {
             p.note { "This Node " (problem) "." }
         } @else if here.is_empty() {

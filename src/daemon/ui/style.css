@@ -12,7 +12,6 @@
   --bad: #b3261e;
   --idle: #5d636e;
   --page-width: 60rem;
-  --sidebar-width: 18rem;
   /* The bar's padding, 2.75rem buttons and border. */
   --bar-height: calc(3.75rem + 1px);
 }
@@ -476,7 +475,7 @@ form.stack button {
 /* The Apps sidebar, down the screen's left side. */
 #apps {
   inset: 0 auto 0 0;
-  width: min(var(--sidebar-width), 85vw);
+  width: min(18rem, 85vw);
   height: 100dvh;
   max-height: none;
   border-width: 0 1px 0 0;
@@ -687,7 +686,6 @@ form.stack button {
   .page main {
     flex: 1;
     min-width: 0;
-    margin: 0;
   }
 
   .bar [popovertarget="apps"] {

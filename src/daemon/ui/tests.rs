@@ -180,6 +180,12 @@ async fn item_and_replica_pages_show_their_details() {
     assert_eq!(code, StatusCode::OK);
     assert!(body.contains("<code>/srv/docs</code>"), "{body}");
     assert!(body.contains("two-way"));
+    // A page within an app has the Apps sidebar, marking the app, for a wide
+    // screen to keep open beside it.
+    assert!(
+        body.contains("<a href=\"/items\" aria-current=\"page\">Data</a>"),
+        "{body}"
+    );
 
     let path = format!("/items/{ITEM}/replicas/n-laptop");
     let (code, _, body) = get_page(&daemon, &path).await;
@@ -695,7 +701,7 @@ async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
         .with_remote_input(RemoteInput::Ready(Arc::new(VirtualInput::recorded())));
 
     // The controls have the page to themselves, with nothing else on it but
-    // the bar.
+    // the bar and, on a wide screen, the Apps sidebar.
     let (code, headers, controls) = get_page(&daemon, input::PAGE).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_SECURITY_POLICY], POLICY);

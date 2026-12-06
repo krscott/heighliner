@@ -1,8 +1,8 @@
 // The bar atop every page: the connection's state, which the page's own
-// script tells it in a "connection" event, Fullscreen, the Apps sidebar,
-// whose alerts are counted each time it opens, or, where a wide screen keeps
-// it open, as the page loads or the screen widens, and the Peripherals
-// menu, which connects a Peripheral paired with this Node to it.
+// script tells it in a "connection" event, Fullscreen, and the Peripherals
+// menu, which connects a Peripheral paired with this Node to it; and the
+// Apps sidebar, whose alerts are counted each time it opens, or, where a
+// wide screen keeps it open, as the page loads or the screen widens.
 "use strict";
 (() => {
   const connection = document.querySelector(".bar .connection");
@@ -31,8 +31,8 @@
 
   // The Apps sidebar, which shows its apps without their alerts until a
   // fetch counts them: each time it opens, or, kept open beside the page on
-  // a wide screen, as the page loads or the screen widens. Each link takes its count in place,
-  // so one being tapped or focused stays as it is.
+  // a wide screen, as the page loads or the screen widens. Each link takes
+  // its count in place, so one being tapped or focused stays as it is.
   const apps = document.querySelector("#apps");
   let appFetches = 0;
   async function countAlerts() {

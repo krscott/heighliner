@@ -269,9 +269,14 @@ in
     systemd.services.heighliner = {
       description = "heighliner";
       wantedBy = [ "multi-user.target" ];
-      # The default config file is in the user's home, which may be a mount.
-      unitConfig.RequiresMountsFor = lib.mkIf (cfg.configFile == null) [
-        "${config.users.users.${cfg.user}.home}/.config/heighliner"
+      # The config file may be on a mount, as a home may be.
+      unitConfig.RequiresMountsFor = [
+        (
+          if cfg.configFile == null then
+            "${config.users.users.${cfg.user}.home}/.config/heighliner/config.toml"
+          else
+            cfg.configFile
+        )
       ];
       wants = [
         "heighliner-syncthing.service"

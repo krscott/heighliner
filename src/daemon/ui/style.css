@@ -704,23 +704,29 @@ form.stack button {
   }
 }
 
-/* Back above a page's content, naming where it leads, which a wide screen
-   shows in place of the bar's. */
-.back {
+/* The breadcrumbs above a page's content, to the pages above it, which a
+   wide screen shows in place of the bar's Back. */
+.crumbs {
   display: none;
   margin: 1rem 0 0;
 }
 
-.back a {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  text-decoration: none;
+.crumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  list-style: none;
+  margin: 0;
+  padding: 0;
 }
 
-.back .icon {
-  width: 1rem;
-  height: 1rem;
+.crumbs li + li::before {
+  content: "›";
+  margin: 0 0.5rem;
+  color: var(--muted);
+}
+
+.crumbs a {
+  text-decoration: none;
 }
 
 /* The sidebar and the page's content. On a narrow screen, the sidebar
@@ -767,11 +773,11 @@ form.stack button {
     display: none;
   }
 
-  .back {
+  .crumbs {
     display: block;
   }
 
-  .back + h1 {
+  .crumbs + h1 {
     margin-top: 0.25rem;
   }
 }

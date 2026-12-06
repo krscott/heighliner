@@ -69,7 +69,7 @@
       if (next && main) {
         shown = true;
         if (next.innerHTML !== main.innerHTML && !inUse(main)) {
-          // A focused link, such as a wide screen's Back, keeps focus: the
+          // A focused link, such as a breadcrumb, keeps focus: the
           // link in the same place among those to the same page, without
           // scrolling to it.
           const focused = main.contains(document.activeElement) ? document.activeElement : null;

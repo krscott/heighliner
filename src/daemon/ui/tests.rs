@@ -29,6 +29,16 @@ fn track(daemon: &Daemon<Fake>, name: &str) {
         .unwrap();
 }
 
+/// The breadcrumbs of a page under `trail`'s pages, each its path and
+/// name.
+fn crumbs(trail: &[(&str, &str)]) -> String {
+    let crumbs: String = trail
+        .iter()
+        .map(|(href, label)| format!("<li><a href=\"{href}\">{label}</a></li>"))
+        .collect();
+    format!("<nav class=\"crumbs\" aria-label=\"Breadcrumbs\"><ol>{crumbs}</ol></nav>")
+}
+
 /// The status, headers and body of the page at `path`.
 async fn get_page(daemon: &Daemon<Fake>, path: &str) -> (StatusCode, header::HeaderMap, String) {
     let request = Request::get(path).body(Body::empty()).unwrap();
@@ -110,7 +120,14 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         port: 7130,
         connected: bar::Connected::new([]),
     };
-    let bar = bar::bar(&status, &here, Place::in_app(&item)).into_string();
+    let place = Place {
+        path: &item,
+        trail: vec![bar::Crumb {
+            href: ITEMS.to_owned(),
+            label: "Data".to_owned(),
+        }],
+    };
+    let bar = bar::bar(&status, &here, &place).into_string();
     assert!(
         bar.contains(&format!("href=\"http://100.64.0.2:7130/items/{ITEM}\"")),
         "{bar}"
@@ -119,7 +136,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     assert!(bar.contains("href=\"/items\" title=\"Back\""), "{bar}");
     assert!(!bar.contains("popovertarget=\"apps\""), "{bar}");
 
-    let bar = bar::bar(&status, &here, Place::app(App::Home)).into_string();
+    let bar = bar::bar(&status, &here, &Place::app(App::Home)).into_string();
     assert!(bar.contains("href=\"http://100.64.0.2:7130/\""), "{bar}");
     assert!(bar.contains("popovertarget=\"apps\""), "{bar}");
 }
@@ -158,7 +175,14 @@ fn the_bar_names_the_peripherals_connected() {
             port: 7130,
             connected,
         };
-        bar::bar(&status, &here, Place::within(ITEMS, "/", "Home")).into_string()
+        let place = Place {
+            path: ITEMS,
+            trail: vec![bar::Crumb {
+                href: "/".to_owned(),
+                label: "Home".to_owned(),
+            }],
+        };
+        bar::bar(&status, &here, &place).into_string()
     };
     let bar = |connected: &[&str]| {
         render(bar::Connected::new(
@@ -311,58 +335,55 @@ async fn item_and_replica_pages_show_their_details() {
         body.contains("<a href=\"/items\" aria-current=\"page\">Data</a>"),
         "{body}"
     );
-    // A wide screen's Back, above the content, names where it leads.
-    assert!(
-        body.contains("<p class=\"back\"><a href=\"/items\" title=\"Back\">"),
-        "{body}"
-    );
-    assert!(body.contains("</svg>Data</a></p>"), "{body}");
+    // A wide screen's breadcrumbs, above the content, lead to the pages
+    // above it.
+    assert!(body.contains(&crumbs(&[(ITEMS, "Data")])), "{body}");
 
     let path = format!("/items/{ITEM}/replicas/n-laptop");
     let (code, _, body) = get_page(&daemon, &path).await;
     assert_eq!(code, StatusCode::OK);
     assert!(body.contains("docs on laptop"), "{body}");
+    let item = format!("/items/{ITEM}");
     assert!(
-        body.contains(&format!(
-            "<p class=\"back\"><a href=\"/items/{ITEM}\" title=\"Back\">"
-        )),
+        body.contains(&crumbs(&[(ITEMS, "Data"), (&item, "docs")])),
         "{body}"
     );
-    assert!(body.contains("</svg>docs</a></p>"), "{body}");
     assert!(body.contains("Last confirmed current</dt><dd>never"));
 
-    // Gone, or never there: Back, in the bar and above the content, leads to
-    // what is still there, which it names.
-    for (path, back, label) in [
-        ("/items/nonsense".to_owned(), ITEMS.to_owned(), "Data"),
+    // Gone, or never there: Back in the bar, and the breadcrumbs, lead to
+    // what is still there.
+    let data = [(ITEMS, "Data")];
+    let docs = [(ITEMS, "Data"), (item.as_str(), "docs")];
+    for (path, trail) in [
+        ("/items/nonsense".to_owned(), &data[..]),
+        (format!("/items/{}", ItemId::from_u128(2)), &data[..]),
         (
-            format!("/items/{}", ItemId::from_u128(2)),
-            ITEMS.to_owned(),
-            "Data",
+            format!("/items/{}/replicas/n-laptop", ItemId::from_u128(2)),
+            &data[..],
         ),
-        (
-            format!("/items/{ITEM}/replicas/n-elsewhere"),
-            format!("/items/{ITEM}"),
-            "docs",
-        ),
+        (format!("/items/{ITEM}/replicas/n-elsewhere"), &docs[..]),
     ] {
         let (code, _, body) = get_page(&daemon, &path).await;
         assert_eq!(code, StatusCode::NOT_FOUND, "{path}");
+        let (back, _) = trail[trail.len() - 1];
         assert!(
             body.contains(&format!("id=\"up\" href=\"{back}\" title=\"Back\"")),
             "{path}: {body}"
         );
-        assert!(
-            body.contains(&format!(
-                "<p class=\"back\"><a href=\"{back}\" title=\"Back\">"
-            )),
-            "{path}: {body}"
-        );
-        assert!(
-            body.contains(&format!("</svg>{label}</a></p>")),
-            "{path}: {body}"
-        );
+        assert!(body.contains(&crumbs(trail)), "{path}: {body}");
     }
+
+    // A form's result page is under the form's page, which it names as
+    // that page's heading does.
+    let status = daemon.api().status().await;
+    let replica = format!("/items/{ITEM}/replicas/n-laptop");
+    let crumb = super::crumb(&status, &replica).unwrap();
+    assert_eq!(crumb.label, "docs on laptop");
+    assert_eq!(
+        super::crumb(&status, CONFLICTS).unwrap().label,
+        "Data conflicts"
+    );
+    assert_eq!(super::crumb(&status, "/nonsense"), None);
 }
 
 #[tokio::test]
@@ -630,9 +651,8 @@ async fn a_refused_action_says_why() {
         body.contains("isn&#39;t absolute") || body.contains("isn't absolute"),
         "{body}"
     );
-    // Back leads to the form's page.
-    assert!(body.contains("<p class=\"back\"><a href=\""), "{body}");
-    assert!(body.contains("</svg>Back</a></p>"), "{body}");
+    // The breadcrumbs lead to the form's page.
+    assert!(body.contains(&crumbs(&[(ITEMS, "Data")])), "{body}");
 
     let (code, _, body) = post_form(&daemon, actions::TRACK, "node=n-laptop", OURS).await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");

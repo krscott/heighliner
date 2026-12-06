@@ -3,8 +3,8 @@
 //! connection's state, the Peripherals menu and Fullscreen. `ui/bar.js`
 //! works its buttons and shows the state of the connection the page's own
 //! script keeps. A wide screen keeps the sidebar open beside the page in
-//! place of Apps, and shows Back above the page's content in place of the
-//! bar's.
+//! place of Apps, and shows breadcrumbs above the page's content in place
+//! of the bar's Back.
 
 use axum::Router;
 use axum::extract::State;
@@ -57,7 +57,7 @@ pub(super) enum App {
 impl App {
     const ALL: [App; 4] = [App::Home, App::Data, App::Peripherals, App::Kbm];
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             App::Home => "Home",
             App::Data => "Data",
@@ -74,6 +74,11 @@ impl App {
             App::Peripherals => PERIPHERALS,
             App::Kbm => input::PAGE,
         }
+    }
+
+    /// The app whose own page is at `path`, if one's is.
+    pub(super) fn at(path: &str) -> Option<App> {
+        App::ALL.into_iter().find(|app| app.href() == path)
     }
 
     /// The app the page at `path` is in.
@@ -94,20 +99,20 @@ impl App {
     }
 }
 
-/// Where a page is: its path, and, unless it is an app's own page, the
-/// page Back leads to.
-#[derive(Clone, Copy, Debug)]
+/// Where a page is: its path, and the pages above it, from its app's own
+/// page down, which its breadcrumbs lead to. An app's own page has none
+/// above it; any other's Back leads to the last.
+#[derive(Clone, Debug)]
 pub(super) struct Place<'a> {
     pub path: &'a str,
-    pub back: Option<Back<'a>>,
+    pub trail: Vec<Crumb>,
 }
 
-/// The page Back leads to, and what a wide screen's Back, above the page's
-/// content, calls it.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Back<'a> {
-    pub href: &'a str,
-    pub label: &'a str,
+/// A page a breadcrumb leads to, and what it calls it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Crumb {
+    pub href: String,
+    pub label: String,
 }
 
 impl<'a> Place<'a> {
@@ -115,22 +120,13 @@ impl<'a> Place<'a> {
     pub fn app(app: App) -> Place<'static> {
         Place {
             path: app.href(),
-            back: None,
+            trail: Vec::new(),
         }
     }
 
-    /// A page within an app, at `path`, under the app's own page.
-    pub fn in_app(path: &'a str) -> Place<'a> {
-        let app = App::of(path);
-        Place::within(path, app.href(), app.name())
-    }
-
-    /// A page within an app, at `path`, under `back`, which `label` names.
-    pub fn within(path: &'a str, back: &'a str, label: &'a str) -> Place<'a> {
-        Place {
-            path,
-            back: Some(Back { href: back, label }),
-        }
+    /// The page Back leads to, unless this is an app's own page.
+    fn back(&self) -> Option<&Crumb> {
+        self.trail.last()
     }
 }
 
@@ -274,11 +270,11 @@ fn icon(paths: &[&str]) -> Markup {
 
 /// The bar of the page at `place`, served by `status.node`, and its menus.
 /// On a wide screen, each of its buttons' icons is labelled.
-pub(super) fn bar(status: &Status, here: &Here, place: Place) -> Markup {
+pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
     let app = App::of(place.path);
     html! {
         div.bar {
-            @match place.back {
+            @match place.back() {
                 None => button #up .icon-button type="button" popovertarget="apps" title="Apps" {
                     (icon(APPS)) span.label { "Apps" }
                 },
@@ -325,12 +321,14 @@ pub(super) fn bar(status: &Status, here: &Here, place: Place) -> Markup {
     }
 }
 
-/// Back, above the content of a page within an app, in place of the bar's
-/// on a wide screen, naming where it leads.
-pub(super) fn back(place: Place) -> Markup {
+/// The breadcrumbs above the content of a page within an app, which a
+/// wide screen shows in place of the bar's Back.
+pub(super) fn crumbs(place: &Place) -> Markup {
     html! {
-        @if let Some(back) = place.back {
-            p.back { a href=(back.href) title="Back" { (icon(BACK)) (back.label) } }
+        @if !place.trail.is_empty() {
+            nav.crumbs aria-label="Breadcrumbs" {
+                ol { @for crumb in &place.trail { li { a href=(crumb.href) { (crumb.label) } } } }
+            }
         }
     }
 }

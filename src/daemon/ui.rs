@@ -172,6 +172,63 @@ impl<T> Api<T> {
     }
 }
 
+/// Where the page at `path` is: under the pages above it.
+fn place<'a>(status: &Status, path: &'a str) -> Place<'a> {
+    let trail = above(path)
+        .iter()
+        .filter_map(|above| crumb(status, above))
+        .collect();
+    Place { path, trail }
+}
+
+/// The paths of the pages above the page at `path`, from its app's own
+/// page down: an Item's and Data conflicts' are Data's; a Replica's are
+/// Data's and its Item's; an app's own page has none.
+fn above(path: &str) -> Vec<String> {
+    if path == CONFLICTS {
+        return vec![ITEMS.to_owned()];
+    }
+    let Some(rest) = path
+        .strip_prefix(ITEMS)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return Vec::new();
+    };
+    match rest.split_once('/') {
+        None => vec![ITEMS.to_owned()],
+        Some((item, _)) => vec![ITEMS.to_owned(), format!("{ITEMS}/{item}")],
+    }
+}
+
+/// A breadcrumb to the page at `path`, named as its heading names it, if
+/// it is there.
+fn crumb(status: &Status, path: &str) -> Option<bar::Crumb> {
+    let label = if let Some(app) = App::at(path) {
+        app.name().to_owned()
+    } else if path == CONFLICTS {
+        "Data conflicts".to_owned()
+    } else {
+        status.items.iter().find_map(|item| {
+            if item_href(item.id) == path {
+                return Some(item.name.clone());
+            }
+            let replica = item
+                .replicas
+                .iter()
+                .find(|replica| replica_href(item.id, replica) == path)?;
+            Some(format!(
+                "{} on {}",
+                item.name,
+                node_name(status, &replica.node)
+            ))
+        })?
+    };
+    Some(bar::Crumb {
+        href: path.to_owned(),
+        label,
+    })
+}
+
 /// A page titled `title`, at `place`, which keeps itself current.
 fn page(
     status: &Status,
@@ -184,7 +241,8 @@ fn page(
     any_page(status, here, place, title, code, Kind::Live, main)
 }
 
-/// The page a form's post answers with, whose bar leads `back`.
+/// The page a form's post answers with, under the form's page, `back`, and
+/// the pages above that.
 fn outcome_page(
     status: &Status,
     here: &Here,
@@ -193,7 +251,8 @@ fn outcome_page(
     code: StatusCode,
     main: Markup,
 ) -> Response {
-    let place = Place::within(back, back, "Back");
+    let mut place = place(status, back);
+    place.trail.extend(crumb(status, back));
     any_page(status, here, place, title, code, Kind::Outcome, main)
 }
 
@@ -238,11 +297,11 @@ fn any_page(
                 }
             }
             body data-kind=(kind.name()) {
-                header { (bar::bar(status, here, place)) }
+                header { (bar::bar(status, here, &place)) }
                 div.page {
                     (bar::sidebar(place.path))
                     main {
-                        (bar::back(place))
+                        (bar::crumbs(&place))
                         (content)
                     }
                 }
@@ -749,7 +808,7 @@ async fn item<T: LocalApi + Clone>(
     uri: Uri,
 ) -> Response {
     let status = &api.status().await;
-    let place = Place::in_app(uri.path());
+    let place = place(status, uri.path());
     let Some(item) = find_item(status, &id) else {
         let what = "No item has that ID; it may have been untracked.";
         return not_found(status, &api.here(), place, what);
@@ -847,12 +906,11 @@ async fn replica<T: LocalApi + Clone>(
 ) -> Response {
     let status = &api.status().await;
     let Some(item) = find_item(status, &id) else {
-        let place = Place::in_app(uri.path());
+        let place = place(status, uri.path());
         let what = "No item has that ID; it may have been untracked.";
         return not_found(status, &api.here(), place, what);
     };
-    let item_page = item_href(item.id);
-    let place = Place::within(uri.path(), &item_page, &item.name);
+    let place = place(status, uri.path());
     let Some(replica) = item
         .replicas
         .iter()
@@ -873,7 +931,7 @@ async fn replica<T: LocalApi + Clone>(
     let node = status.nodes.iter().find(|known| known.node == replica.node);
     let name = node_name(status, &replica.node);
     let main = html! {
-        h1 { a href=(item_page) { (item.name) } " on " (name) }
+        h1 { a href=(item_href(item.id)) { (item.name) } " on " (name) }
         p { (state(now, status, replica)) }
         (replica_actions(item, replica, &href))
         dl {
@@ -965,7 +1023,7 @@ async fn conflicts<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
         }
         (conflict_list(now, &listed, CONFLICTS))
     };
-    let place = Place::in_app(CONFLICTS);
+    let place = place(status, CONFLICTS);
     page(
         status,
         &api.here(),

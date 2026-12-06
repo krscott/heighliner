@@ -206,6 +206,10 @@
   });
 
   typing.addEventListener("keydown", (event) => {
+    // Keys that pick from an input method's candidates are its own.
+    if (event.isComposing) {
+      return;
+    }
     if (event.key === "Enter") {
       // The TV's field is done with, so this one starts afresh.
       event.preventDefault();

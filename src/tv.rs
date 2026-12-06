@@ -258,7 +258,7 @@ pub enum Error {
     /// It refused or failed a request.
     Failed(webos::Error),
     /// Turning it on needs its MAC address, which isn't known yet, and it
-    /// couldn't be reached to learn it, for the reason given.
+    /// couldn't be learned from it, for the reason given.
     NoMac(String),
     /// The Wake-on-LAN packet couldn't be sent.
     Wake(String),
@@ -275,7 +275,7 @@ impl fmt::Display for Error {
             Self::Failed(error) => error.fmt(f),
             Self::NoMac(why) => write!(
                 f,
-                "can't turn the TV on: its MAC address isn't known yet, and heighliner learns it by reaching the TV, which failed: {why}"
+                "can't turn the TV on: its MAC address isn't known yet, and heighliner couldn't learn it from the TV: {why}"
             ),
             Self::Wake(why) => write!(f, "can't send the Wake-on-LAN packet: {why}"),
             Self::DidNotWake(why) => write!(
@@ -454,7 +454,7 @@ impl Tvs {
     async fn ready(&self, name: &TvName, tv: &Tv) -> Result<(Hold, Arc<Client>), Error> {
         let session = self.session(name, tv);
         let hold = Hold::new(&session);
-        let client = session.client().await?;
+        let client = session.client().await.map_err(Error::Unreachable)?;
         Ok((hold, client))
     }
 
@@ -522,8 +522,7 @@ impl Tvs {
             macs = self.pairings.get(name).macs;
             match reached {
                 Ok(_) => return Ok(()),
-                Err(Error::Unreachable(why)) if macs.is_empty() => return Err(Error::NoMac(why)),
-                Err(error) if macs.is_empty() => return Err(error),
+                Err(why) if macs.is_empty() => return Err(Error::NoMac(why)),
                 Err(_) => {}
             }
         }
@@ -661,8 +660,9 @@ impl Session {
     }
 
     /// The connection, once ready, connecting if needed: if the last try
-    /// failed, it tries again rather than give its old reason.
-    async fn client(self: &Arc<Self>) -> Result<Arc<Client>, Error> {
+    /// failed, it tries again rather than give its old reason. Fails
+    /// saying why the TV is off.
+    async fn client(self: &Arc<Self>) -> Result<Arc<Client>, String> {
         self.start();
         self.retry();
         let mut states = self.state.subscribe();
@@ -672,7 +672,7 @@ impl Session {
             .expect("the session holds its sender");
         match &*settled {
             Link::On { client, .. } => Ok(client.clone()),
-            Link::Off { why } => Err(Error::Unreachable(why.clone())),
+            Link::Off { why } => Err(why.clone()),
             _ => unreachable!("waited for one of these"),
         }
     }

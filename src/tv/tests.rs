@@ -282,9 +282,11 @@ async fn turning_on_one_in_standby_learns_its_mac_and_wakes_it() {
         assert!(!tvs.pairings.get(&f.name).macs.is_empty());
         f.tv.screen().standby = false;
     };
-    let (turned_on, ()) = tokio::time::timeout(WAIT, async { tokio::join!(turning_on, waking) })
-        .await
-        .unwrap();
+    // Long enough for a retry to find it in standby, then on.
+    let (turned_on, ()) =
+        tokio::time::timeout(WAKE_TIMEOUT, async { tokio::join!(turning_on, waking) })
+            .await
+            .unwrap();
     // Where nothing can be broadcast, as in a build sandbox, it can't wake.
     assert!(
         matches!(turned_on, Ok(()) | Err(Error::Wake(_))),

@@ -182,26 +182,26 @@ fn place<'a>(status: &Status, path: &'a str) -> Place<'a> {
 }
 
 /// The paths of the pages above the page at `path`, from its app's own
-/// page down: an Item's and Data conflicts' are Data's; a Replica's are
-/// Data's and its Item's; an app's own page has none.
+/// page down: an app's own page has none, any other page in it has the
+/// app's, and a Replica's also has its Item's.
 fn above(path: &str) -> Vec<String> {
-    if path == CONFLICTS {
-        return vec![ITEMS.to_owned()];
+    let app = App::of(path).href();
+    if path == app {
+        return Vec::new();
     }
-    let Some(rest) = path
+    let item = path
         .strip_prefix(ITEMS)
         .and_then(|rest| rest.strip_prefix('/'))
-    else {
-        return Vec::new();
-    };
-    match rest.split_once('/') {
-        None => vec![ITEMS.to_owned()],
-        Some((item, _)) => vec![ITEMS.to_owned(), format!("{ITEMS}/{item}")],
-    }
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(item, _)| item.parse().ok());
+    [app.to_owned()]
+        .into_iter()
+        .chain(item.map(item_href))
+        .collect()
 }
 
-/// A breadcrumb to the page at `path`, named as its heading names it, if
-/// it is there.
+/// A breadcrumb to the page at `path`, if it is there, named as the
+/// sidebar names an app, or as the page's heading names it.
 fn crumb(status: &Status, path: &str) -> Option<bar::Crumb> {
     let label = if let Some(app) = App::at(path) {
         app.name().to_owned()
@@ -722,7 +722,7 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
             }
         }
     };
-    let place = Place::app(App::Home);
+    let place = place(status, "/");
     page(status, &api.here(), place, "Fleet", StatusCode::OK, main)
 }
 
@@ -774,7 +774,7 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
             }
         }
     };
-    let place = Place::app(App::Data);
+    let place = place(status, ITEMS);
     page(status, &api.here(), place, "Data", StatusCode::OK, main)
 }
 
@@ -905,12 +905,11 @@ async fn replica<T: LocalApi + Clone>(
     uri: Uri,
 ) -> Response {
     let status = &api.status().await;
+    let place = place(status, uri.path());
     let Some(item) = find_item(status, &id) else {
-        let place = place(status, uri.path());
         let what = "No item has that ID; it may have been untracked.";
         return not_found(status, &api.here(), place, what);
     };
-    let place = place(status, uri.path());
     let Some(replica) = item
         .replicas
         .iter()
@@ -1142,7 +1141,7 @@ async fn peripherals<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response
             }
         }
     };
-    let place = Place::app(App::Peripherals);
+    let place = place(&status, PERIPHERALS);
     page(
         &status,
         &api.here(),

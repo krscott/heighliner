@@ -67,7 +67,7 @@ impl App {
     }
 
     /// The app's own page.
-    fn href(self) -> &'static str {
+    pub(super) fn href(self) -> &'static str {
         match self {
             App::Home => "/",
             App::Data => ITEMS,
@@ -115,15 +115,7 @@ pub(super) struct Crumb {
     pub label: String,
 }
 
-impl<'a> Place<'a> {
-    /// An app's own page.
-    pub fn app(app: App) -> Place<'static> {
-        Place {
-            path: app.href(),
-            trail: Vec::new(),
-        }
-    }
-
+impl Place<'_> {
     /// The page Back leads to, unless this is an app's own page.
     fn back(&self) -> Option<&Crumb> {
         self.trail.last()

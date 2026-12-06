@@ -18,7 +18,6 @@ use maud::{Markup, html};
 use tokio::time::Instant;
 
 use super::actions::same_origin;
-use super::bar::{App, Place};
 use super::{Kind, any_page, node_name, other_nodes};
 use crate::api::Status;
 use crate::auth::Recheck;
@@ -163,7 +162,7 @@ fn other_pages(status: &Status, port: u16) -> Markup {
 
 async fn page<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let status = &api.status().await;
-    let place = Place::app(App::Kbm);
+    let place = super::place(status, PAGE);
     let why = match &api.remote_input {
         RemoteInput::Ready(_) => {
             return any_page(

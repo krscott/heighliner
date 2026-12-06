@@ -136,7 +136,11 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     assert!(bar.contains("href=\"/items\" title=\"Back\""), "{bar}");
     assert!(!bar.contains("popovertarget=\"apps\""), "{bar}");
 
-    let bar = bar::bar(&status, &here, &Place::app(App::Home)).into_string();
+    let home = Place {
+        path: "/",
+        trail: Vec::new(),
+    };
+    let bar = bar::bar(&status, &here, &home).into_string();
     assert!(bar.contains("href=\"http://100.64.0.2:7130/\""), "{bar}");
     assert!(bar.contains("popovertarget=\"apps\""), "{bar}");
 }
@@ -384,6 +388,24 @@ async fn item_and_replica_pages_show_their_details() {
         "Data conflicts"
     );
     assert_eq!(super::crumb(&status, "/nonsense"), None);
+
+    // However the page's address spells its Item's ID.
+    let upper = format!(
+        "/items/{}/replicas/n-laptop",
+        ITEM.to_string().to_uppercase()
+    );
+    let (_, _, body) = get_page(&daemon, &upper).await;
+    assert!(body.contains(&crumbs(&docs)), "{body}");
+
+    // A form's result page is under the form's page: here, docs's.
+    let form = format!("paused=maybe&back={item}");
+    let (code, _, body) = post_form(&daemon, &actions::item_paused(ITEM), &form, OURS).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains(&crumbs(&docs)), "{body}");
+    assert!(
+        body.contains(&format!("id=\"up\" href=\"{item}\" title=\"Back\"")),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -394,6 +416,7 @@ async fn the_conflicts_page_says_when_there_are_none() {
     assert_eq!(code, StatusCode::OK);
     assert!(body.contains("Data conflicts on laptop"), "{body}");
     assert!(body.contains("None."));
+    assert!(body.contains(&crumbs(&[(ITEMS, "Data")])), "{body}");
 }
 
 #[tokio::test]

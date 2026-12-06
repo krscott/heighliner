@@ -721,6 +721,7 @@ form.stack button {
 
 .crumbs li + li::before {
   content: "›";
+  content: "›" / "";
   margin: 0 0.5rem;
   color: var(--muted);
 }
@@ -737,8 +738,8 @@ form.stack button {
 
 /* A wide screen keeps the Apps sidebar open beside the page's content,
    both between the bar's ends, and in view under the bar as the page
-   scrolls, and shows Back above the content, so the bar starts with the
-   logo on every page. bar.js counts the sidebar's alerts from the same
+   scrolls, and shows breadcrumbs above the content in place of the bar's
+   Back, so the bar starts with the logo on every page. bar.js counts the sidebar's alerts from the same
    width. */
 @media (min-width: 64rem) {
   .page {

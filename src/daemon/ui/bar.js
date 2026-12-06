@@ -136,7 +136,7 @@
   function trouble(text) {
     const page = new DOMParser().parseFromString(text, "text/html");
     const heading = page.querySelector("main h1")?.textContent.trim();
-    const details = [...page.querySelectorAll("main .callout, main li")]
+    const details = [...page.querySelectorAll("main > .callout, main > ul > li")]
       .map((element) => element.textContent.trim())
       .join(" ");
     return [heading, details].filter(Boolean).join(": ") || page.body.textContent.trim();

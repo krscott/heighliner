@@ -106,7 +106,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         problems: Vec::new(),
     };
     let item = format!("/items/{ITEM}");
-    let bar = bar::bar(&status, 7130, Place::within(&item, ITEMS)).into_string();
+    let bar = bar::bar(&status, 7130, Place::in_app(&item, App::Data)).into_string();
     assert!(
         bar.contains(&format!("href=\"http://100.64.0.2:7130/items/{ITEM}\"")),
         "{bar}"
@@ -186,11 +186,22 @@ async fn item_and_replica_pages_show_their_details() {
         body.contains("<a href=\"/items\" aria-current=\"page\">Data</a>"),
         "{body}"
     );
+    // A wide screen's Back, above the content, names where it leads.
+    assert!(
+        body.contains("<p class=\"back\"><a href=\"/items\">"),
+        "{body}"
+    );
+    assert!(body.contains("</svg>Data</a></p>"), "{body}");
 
     let path = format!("/items/{ITEM}/replicas/n-laptop");
     let (code, _, body) = get_page(&daemon, &path).await;
     assert_eq!(code, StatusCode::OK);
     assert!(body.contains("docs on laptop"), "{body}");
+    assert!(
+        body.contains(&format!("<p class=\"back\"><a href=\"/items/{ITEM}\">")),
+        "{body}"
+    );
+    assert!(body.contains("</svg>docs</a></p>"), "{body}");
     assert!(body.contains("Last confirmed current</dt><dd>never"));
 
     // Gone, or never there: Back leads to what is still there.

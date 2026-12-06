@@ -2,7 +2,8 @@
 //! a page within an app, the logo, the app's name, the Node switcher, the
 //! connection's state, the Peripherals menu and Fullscreen. `ui/bar.js`
 //! works its buttons and shows the state of the connection the page's own
-//! script keeps.
+//! script keeps. A wide screen keeps the sidebar open beside the page, and
+//! shows Back above the page's content, in place of Apps and the bar's Back.
 
 use axum::Router;
 use axum::extract::State;
@@ -93,11 +94,19 @@ impl App {
 }
 
 /// Where a page is: its path, and, unless it is an app's own page, the
-/// page its Back button leads to.
+/// page Back leads to.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Place<'a> {
     pub path: &'a str,
-    pub back: Option<&'a str>,
+    pub back: Option<Back<'a>>,
+}
+
+/// The page Back leads to, and what a wide screen's Back, above the page's
+/// content, calls it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Back<'a> {
+    pub href: &'a str,
+    pub label: &'a str,
 }
 
 impl<'a> Place<'a> {
@@ -109,11 +118,16 @@ impl<'a> Place<'a> {
         }
     }
 
-    /// A page within an app, at `path`, under `back`.
-    pub fn within(path: &'a str, back: &'a str) -> Place<'a> {
+    /// A page within `app`, at `path`, under the app's own page.
+    pub fn in_app(path: &'a str, app: App) -> Place<'a> {
+        Place::within(path, app.href(), app.name())
+    }
+
+    /// A page within an app, at `path`, under `back`, which `label` names.
+    pub fn within(path: &'a str, back: &'a str, label: &'a str) -> Place<'a> {
         Place {
             path,
-            back: Some(back),
+            back: Some(Back { href: back, label }),
         }
     }
 }
@@ -210,7 +224,7 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
                 None => button #up .icon-button type="button" popovertarget="apps" title="Apps" {
                     (icon(APPS))
                 },
-                Some(back) => a #up .icon-button href=(back) title="Back" { (icon(BACK)) },
+                Some(back) => a #up .icon-button href=(back.href) title="Back" { (icon(BACK)) },
             }
             // Shown where the bar has room for it.
             a.logo.icon-button href=(App::Home.href()) title=(App::Home.name()) {
@@ -243,6 +257,16 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
         div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {
             // Without the script, which fills it.
             p.note { a href=(PERIPHERALS) { "Peripherals" } }
+        }
+    }
+}
+
+/// Back, above the content of a page within an app, in place of the bar's
+/// on a wide screen, naming where it leads.
+pub(super) fn back(place: Place) -> Markup {
+    html! {
+        @if let Some(back) = place.back {
+            p.back { a href=(back.href) { (icon(BACK)) (back.label) } }
         }
     }
 }

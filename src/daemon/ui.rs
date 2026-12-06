@@ -179,7 +179,7 @@ fn outcome_page(
     code: StatusCode,
     main: Markup,
 ) -> Response {
-    let place = Place::within(back, back);
+    let place = Place::within(back, back, "Back");
     any_page(status, port, place, title, code, Kind::Outcome, main)
 }
 
@@ -227,7 +227,10 @@ fn any_page(
                 header { (bar::bar(status, port, place)) }
                 div.page {
                     (bar::sidebar(place.path))
-                    main { (content) }
+                    main {
+                        (bar::back(place))
+                        (content)
+                    }
                 }
             }
         }
@@ -732,7 +735,7 @@ async fn item<T: LocalApi + Clone>(
     uri: Uri,
 ) -> Response {
     let status = &api.status().await;
-    let place = Place::within(uri.path(), ITEMS);
+    let place = Place::in_app(uri.path(), App::Data);
     let Some(item) = find_item(status, &id) else {
         let what = "No item has that ID; it may have been untracked.";
         return not_found(status, api.port, place, what);
@@ -830,12 +833,12 @@ async fn replica<T: LocalApi + Clone>(
 ) -> Response {
     let status = &api.status().await;
     let Some(item) = find_item(status, &id) else {
-        let place = Place::within(uri.path(), ITEMS);
+        let place = Place::in_app(uri.path(), App::Data);
         let what = "No item has that ID; it may have been untracked.";
         return not_found(status, api.port, place, what);
     };
     let item_page = item_href(item.id);
-    let place = Place::within(uri.path(), &item_page);
+    let place = Place::within(uri.path(), &item_page, &item.name);
     let Some(replica) = item
         .replicas
         .iter()
@@ -948,7 +951,7 @@ async fn conflicts<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
         }
         (conflict_list(now, &listed, CONFLICTS))
     };
-    let place = Place::within(CONFLICTS, ITEMS);
+    let place = Place::in_app(CONFLICTS, App::Data);
     page(
         status,
         api.port,

@@ -651,6 +651,25 @@ form.stack button {
   }
 }
 
+/* Back above a page's content, naming where it leads, which a wide screen
+   shows in place of the bar's. */
+.back {
+  display: none;
+  margin: 1rem 0 0;
+}
+
+.back a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  text-decoration: none;
+}
+
+.back .icon {
+  width: 1rem;
+  height: 1rem;
+}
+
 /* The sidebar and the page's content. On a narrow screen, the sidebar
    opens over the page, so this holds only the content. */
 .page {
@@ -659,7 +678,9 @@ form.stack button {
 
 /* A wide screen keeps the Apps sidebar open beside the page's content,
    both between the bar's ends, and in view under the bar as the page
-   scrolls. bar.js counts the sidebar's alerts from the same width. */
+   scrolls, and shows Back above the content, so the bar starts with the
+   logo on every page. bar.js counts the sidebar's alerts from the same
+   width. */
 @media (min-width: 64rem) {
   .page {
     display: flex;
@@ -689,7 +710,15 @@ form.stack button {
     min-width: 0;
   }
 
-  .bar [popovertarget="apps"] {
+  .bar #up {
     display: none;
+  }
+
+  .back {
+    display: block;
+  }
+
+  .back + h1 {
+    margin-top: 0.25rem;
   }
 }

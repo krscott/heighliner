@@ -479,13 +479,13 @@ impl Runner {
             Some(staged) => self.copies_left_out(&repository, &output, staged).await,
             None => None,
         };
-        let unsearched = staged.into_iter().flat_map(|staged| &staged.unsearched);
-        let missing: Vec<&str> = unsearched
+        let unread = staged.into_iter().flat_map(|staged| &staged.unread);
+        let missing: Vec<&str> = unread
             .map(String::as_str)
             .chain(left_out.as_deref())
             .chain(missing.as_deref())
             .collect();
-        Ok((!missing.is_empty()).then(|| missing.join("; ")))
+        Ok((!missing.is_empty()).then(|| shorten(&missing.join("; "))))
     }
 
     /// What of `staged`'s copies the snapshot in `repository` that
@@ -792,6 +792,7 @@ fn as_text(line: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     use tokio::net::TcpListener;
@@ -1051,9 +1052,13 @@ mod tests {
         );
 
         // Excludes leaving out a copy take a snapshot that says it's
-        // missing the database.
+        // missing the database, as does a directory it can't look in.
         let mut excluding = backup.clone();
         excluding.excludes = vec!["**/*.db".into()];
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        excluding.sqlite.push(abs(&locked.join("*.db")));
         let taken = runner
             .run(
                 &name,
@@ -1063,10 +1068,16 @@ mod tests {
                 &tailnet,
             )
             .await;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(taken[&nas].error, None);
         let missing = taken[&nas].missing.as_deref().unwrap();
         assert!(
             missing.contains("excludes leave out") && missing.contains(app_db),
+            "{missing}"
+        );
+        let locked = locked.to_str().unwrap();
+        assert!(
+            missing.contains(&format!("can't look for databases matching {locked}/*.db")),
             "{missing}"
         );
 

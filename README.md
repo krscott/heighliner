@@ -276,8 +276,9 @@ its last `keep` trimmed them, until you forget them on the Receiver (see
 A Receiver needs the password file to do this too.
 
 Status lists as Problems a snapshot that failed twice in a row, with the hook's
-output if the hook failed; a snapshot missing files, as ones it couldn't read or
-database copies its excludes left out; a schedule systemd can't read; retention
+output if the hook failed; a snapshot missing files, as ones it couldn't read,
+databases it couldn't read or look for, or database copies its excludes left
+out; a schedule systemd can't read; retention
 that failed on a Receiver; a Backup with no Destination on another Node; and a
 Backup with no recent snapshot on another Node, that is, one whose next snapshot
 is over a day overdue at each of its Destinations on other Nodes, or, where it
@@ -301,11 +302,12 @@ where `paths` names them, so these need no `excludes`. They're left out at the
 database's real path and wherever a pattern found it, except where that is a
 symlink, which the snapshot keeps as a link. A pattern matching nothing, or a
 database gone by the time it is copied, is passed over; a database is opened
-read-only, so one is never made where there is none. A directory a pattern has
-to look in that heighliner's user can't is listed as missing from the snapshots,
-which are still taken, as with files restic can't read. For a database in WAL mode, heighliner's user needs to be able to
-write its directory, where SQLite makes its `-wal` and `-shm` when the app
-hasn't. A database is copied once, however many patterns or symlinks lead to it,
+read-only, so one is never made where there is none. A database heighliner's
+user can't read, or a directory a pattern has to look in that it can't, is
+listed as missing from the snapshots, which are still taken, as with files
+restic can't read; give patterns that reach only directories it can look in.
+For a database in WAL mode, heighliner's user needs to be able to write its
+directory, where SQLite makes its `-wal` and `-shm` when the app hasn't. A database is copied once, however many patterns or symlinks lead to it,
 and SQLite's side files aren't copied. If a copy fails, as for a file that isn't
 a database, no snapshot is taken. A Backup's `excludes` apply to the copies too,
 so don't exclude the databases' names, such as with `*.db*`; a snapshot whose

@@ -159,7 +159,7 @@ async fn only_databases_found_are_copied_each_once() {
     );
     assert_eq!(rows_if_whole(&copy_of(&staged, &app.join("a.db"))), Some(1));
     assert!(!staged_dir.join("stale").exists());
-    assert!(staged.unsearched.is_empty(), "{:?}", staged.unsearched);
+    assert!(staged.unread.is_empty(), "{:?}", staged.unread);
     let live = app.join("a.db");
     let live = live.to_str().unwrap();
     assert!(staged.is_live_file(live));
@@ -184,7 +184,7 @@ async fn only_databases_found_are_copied_each_once() {
     let mut unsearched = Vec::new();
     for pattern in [locked.join("d.db"), dir.path().join("*/d.db")] {
         let staged = stage(&[abs(&pattern)], staged_dir.clone()).await.unwrap();
-        unsearched.push((staged.copies.clone(), staged.unsearched.clone()));
+        unsearched.push((staged.copies.clone(), staged.unread.clone()));
     }
     fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let [(none, first), (found, second)] = &unsearched[..] else {
@@ -201,6 +201,21 @@ async fn only_databases_found_are_copied_each_once() {
             "{unsearched:?}"
         );
     }
+    // Nor a database it can't read, which it says.
+    fs::set_permissions(
+        app.join("d.db"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    let staged = stage(&[abs(&app.join("d.db"))], staged_dir.clone())
+        .await
+        .unwrap();
+    assert!(staged.copies.is_empty(), "{:?}", staged.copies);
+    assert!(
+        staged.unread.len() == 1 && staged.unread[0].contains("can't read the database"),
+        "{:?}",
+        staged.unread
+    );
     // A `]` alone is a name, looked up as one.
     fs::write(app.join("a]b.db"), "not a database").unwrap();
     let staged = stage(&[abs(&app.join("a]b.db"))], staged_dir.clone()).await;

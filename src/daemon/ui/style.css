@@ -404,7 +404,13 @@ form.stack button {
   color: var(--idle);
 }
 
-.connection > span {
+.connection {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.connection > span:not(.label) {
   display: none;
 }
 
@@ -434,6 +440,48 @@ form.stack button {
 .fullscreen[aria-pressed="true"] .enter,
 .fullscreen[aria-pressed="false"] .exit {
   display: none;
+}
+
+/* The icons' labels, on a screen wide enough for them. */
+.bar .label {
+  display: none;
+}
+
+@media (min-width: 48rem) {
+  .bar .label {
+    display: inline;
+    white-space: nowrap;
+  }
+
+  .bar .icon-button {
+    gap: 0.35rem;
+    padding: 0 0.5rem;
+  }
+
+  /* Only the Peripherals connected give way: shrinking the others at
+     all, even by a fraction of a pixel, would cut their names short. */
+  .bar > * {
+    flex-shrink: 0;
+  }
+
+  .bar > .peripherals {
+    flex-shrink: 1;
+  }
+
+  .bar .peripherals .label {
+    display: flex;
+    min-width: 0;
+  }
+
+  .bar .peripherals .first {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .bar .peripherals .more {
+    flex: none;
+    margin-left: 0.25rem;
+  }
 }
 
 /* The bar's menus hang from its ends, just under it: its padding,

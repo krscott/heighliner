@@ -106,7 +106,11 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         problems: Vec::new(),
     };
     let item = format!("/items/{ITEM}");
-    let bar = bar::bar(&status, 7130, Place::within(&item, ITEMS)).into_string();
+    let mut here = bar::Here {
+        port: 7130,
+        connected: Vec::new(),
+    };
+    let bar = bar::bar(&status, &here, Place::within(&item, ITEMS)).into_string();
     assert!(
         bar.contains(&format!("href=\"http://100.64.0.2:7130/items/{ITEM}\"")),
         "{bar}"
@@ -115,7 +119,33 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     assert!(bar.contains("href=\"/items\" title=\"Back\""), "{bar}");
     assert!(!bar.contains("id=\"apps\""), "{bar}");
 
-    let bar = bar::bar(&status, 7130, Place::app(App::Home)).into_string();
+    // Each icon has a label, which only a wide screen shows.
+    assert!(bar.contains("<span class=\"label\">Back</span>"), "{bar}");
+    assert!(bar.contains("title=\"Peripherals\"><svg"), "{bar}");
+    assert!(
+        bar.contains("<span class=\"label\">Peripherals</span>"),
+        "{bar}"
+    );
+
+    here.connected = vec!["Keyboard".to_owned()];
+    let bar = bar::bar(&status, &here, Place::app(App::Home)).into_string();
+    assert!(
+        bar.contains("<span class=\"label\"><span class=\"first\">Keyboard</span></span>"),
+        "{bar}"
+    );
+
+    // The first connected, and how many more are.
+    here.connected = vec!["Keyboard".to_owned(), "Mouse".to_owned(), "Pad".to_owned()];
+    let bar = bar::bar(&status, &here, Place::app(App::Home)).into_string();
+    assert!(
+        bar.contains("<span class=\"first\">Keyboard</span> <span class=\"more\">+2</span>"),
+        "{bar}"
+    );
+    assert!(
+        bar.contains("title=\"Peripherals: Keyboard, Mouse, Pad connected\""),
+        "{bar}"
+    );
+    let bar = bar::bar(&status, &here, Place::app(App::Home)).into_string();
     assert!(bar.contains("href=\"http://100.64.0.2:7130/\""), "{bar}");
     assert!(bar.contains("popovertarget=\"apps\""), "{bar}");
     assert!(
@@ -704,6 +734,12 @@ async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
     let (_, _, menu) = get_page(&daemon, bar::PERIPHERAL_MENU).await;
     assert!(menu.contains("connected"), "{menu}");
     assert!(!menu.contains("Connect<"), "{menu}");
+    // The bar names it, which bar.js takes from the page once connected.
+    let (_, _, controls) = get_page(&daemon, input::PAGE).await;
+    assert!(
+        controls.contains("<span class=\"first\">Q20 Work</span>"),
+        "{controls}"
+    );
 }
 
 #[tokio::test]

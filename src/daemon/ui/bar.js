@@ -1,17 +1,45 @@
 // The bar atop every page: the connection's state, which the page's own
 // script tells it in a "connection" event, Fullscreen, the Apps sidebar,
 // whose alerts are counted each time it opens, and the Peripherals menu,
-// which connects a Peripheral paired with this Node to it.
+// which connects a Peripheral paired with this Node to it. On a live page,
+// the page's script fetches it again, and the bar takes its own part.
 "use strict";
 (() => {
   const connection = document.querySelector(".bar .connection");
+  // The state's label, which the title, `text`, says more of.
+  const labels = { connecting: "Connecting", connected: "Connected", lost: "Lost" };
   document.addEventListener("connection", (event) => {
     const { state, text } = event.detail;
     connection.hidden = false;
     connection.dataset.state = state;
     connection.title = text;
     connection.setAttribute("aria-label", text);
+    connection.querySelector(".label").textContent = labels[state];
   });
+
+  // Takes the bar's Back, which keeps focus, its menu of Nodes, unless
+  // that is open, and its Peripherals connected from `page`, this page
+  // fetched again. A page's Back never turns into Apps, nor Apps into Back.
+  function swapBar(page) {
+    const up = document.getElementById("up");
+    const href = page.getElementById("up")?.getAttribute("href");
+    if (href && href !== up.getAttribute("href")) {
+      up.setAttribute("href", href);
+    }
+    const nodes = document.getElementById("nodes");
+    const next = page.getElementById("nodes");
+    if (next && next.innerHTML !== nodes.innerHTML && !nodes.matches(":popover-open")) {
+      nodes.innerHTML = next.innerHTML;
+    }
+    const button = document.getElementById("peripherals-button");
+    const connected = page.getElementById("peripherals-button");
+    if (connected) {
+      button.title = connected.title;
+      button.querySelector(".label").innerHTML = connected.querySelector(".label").innerHTML;
+    }
+  }
+
+  document.addEventListener("refetched", (event) => swapBar(event.detail));
 
   const fullscreen = document.querySelector(".fullscreen");
   if (document.fullscreenEnabled) {
@@ -158,6 +186,19 @@
     // A closed menu is fetched when it next opens.
     if (peripherals.matches(":popover-open")) {
       list();
+    }
+    // The bar names the Peripherals connected now. A live page takes them
+    // when it next updates; fetching a form's outcome again would ask for
+    // its action.
+    if (failed === null && document.body.dataset.kind === "controls") {
+      try {
+        const response = await fetch(location.href);
+        if (response.ok) {
+          swapBar(new DOMParser().parseFromString(await response.text(), "text/html"));
+        }
+      } catch {
+        // The bar shows them on the page's next load.
+      }
     }
   });
 

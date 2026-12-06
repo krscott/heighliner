@@ -152,6 +152,9 @@ pub struct Bluez {
     connection: Connection,
     /// Held while pairing, which scans and serves the agent.
     pairing: Arc<tokio::sync::Mutex<()>>,
+    /// The paired Peripherals as [`Bluez::watch`] last read them: none
+    /// while it isn't watching.
+    seen: Arc<std::sync::Mutex<Vec<Paired>>>,
 }
 
 /// An adapter, as BlueZ last listed it.
@@ -247,6 +250,7 @@ impl Bluez {
         Ok(Self {
             connection,
             pairing: Arc::default(),
+            seen: Arc::default(),
         })
     }
 
@@ -273,6 +277,7 @@ impl Bluez {
         };
         let check = async {
             let mut last = self.paired().await.ok();
+            self.see(last.clone().flatten());
             loop {
                 signalled.notified().await;
                 tokio::time::sleep(SETTLE).await;
@@ -280,15 +285,39 @@ impl Bluez {
                 if let Ok(now) = self.paired().await
                     && last.as_ref() != Some(&now)
                 {
+                    self.see(now.clone());
                     last = Some(now);
                     changed();
                 }
             }
         };
-        tokio::select! {
+        let watched = tokio::select! {
             () = read => Ok(()),
             never = check => never,
+        };
+        self.see(None);
+        watched
+    }
+
+    /// Keeps `paired` for [`Bluez::seen`]: `None` if unknown, or if this
+    /// Node has no adapter.
+    fn see(&self, paired: Option<Vec<Paired>>) {
+        *self.seen.lock().unwrap() = paired.unwrap_or_default();
+    }
+
+    /// Has [`Bluez::seen`] show `address` as `connected` now, rather than
+    /// once [`Bluez::watch`] reads it again.
+    fn mark(&self, address: &Address, connected: bool) {
+        let mut seen = self.seen.lock().unwrap();
+        if let Some(paired) = seen.iter_mut().find(|paired| paired.address == *address) {
+            paired.connected = connected;
         }
+    }
+
+    /// The paired Peripherals as [`Bluez::watch`] last read them, without
+    /// asking BlueZ: none while it isn't watching.
+    pub fn seen(&self) -> Vec<Paired> {
+        self.seen.lock().unwrap().clone()
     }
 
     async fn objects(&self) -> Result<Objects, Error> {
@@ -399,6 +428,12 @@ impl Bluez {
     }
 
     pub async fn connect(&self, address: &Address) -> Result<(), Error> {
+        self.connect_once(address).await?;
+        self.mark(address, true);
+        Ok(())
+    }
+
+    async fn connect_once(&self, address: &Address) -> Result<(), Error> {
         let path = self.powered(address).await?;
         let device = self.device_proxy(&path).await?;
         let deadline = Instant::now() + CONNECT_RETRIES;
@@ -427,14 +462,15 @@ impl Bluez {
     pub async fn disconnect(&self, address: &Address) -> Result<(), Error> {
         let objects = self.objects().await?;
         let device = objects.paired(address).ok_or(Error::NotPaired)?;
-        if !device.peripheral.connected {
-            return Ok(());
+        if device.peripheral.connected {
+            let proxy = self.device_proxy(&device.path).await?;
+            match proxy.disconnect().await.map_err(bluez_error) {
+                Err(error) if !is_bluez(&error, "NotConnected") => return Err(error),
+                _ => {}
+            }
         }
-        let proxy = self.device_proxy(&device.path).await?;
-        match proxy.disconnect().await.map_err(bluez_error) {
-            Err(error) if !is_bluez(&error, "NotConnected") => Err(error),
-            _ => Ok(()),
-        }
+        self.mark(address, false);
+        Ok(())
     }
 
     pub async fn forget(&self, address: &Address) -> Result<(), Error> {

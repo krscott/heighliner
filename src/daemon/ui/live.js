@@ -1,6 +1,6 @@
 // Keeps a page current: whenever the daemon says something changed, the
-// page is fetched again and its main content, the bar's Back and its menu
-// of Nodes swapped in, and the bar shows whether the daemon can be heard.
+// page is fetched again and its main content swapped in, the bar told to
+// take its part, and the bar shows whether the daemon can be heard.
 // Without this script, pages refresh on a timer instead.
 "use strict";
 (() => {
@@ -25,21 +25,6 @@
 
   function lost() {
     show("lost", "Lost touch with this Node's daemon; this is what it last showed");
-  }
-
-  // The bar's Back, which keeps focus, and its menu of Nodes, unless that
-  // is open. A page's Back never turns into Apps, nor Apps into Back.
-  function swapBar(page) {
-    const up = document.getElementById("up");
-    const href = page.getElementById("up")?.getAttribute("href");
-    if (href && href !== up.getAttribute("href")) {
-      up.setAttribute("href", href);
-    }
-    const nodes = document.getElementById("nodes");
-    const next = page.getElementById("nodes");
-    if (next && next.innerHTML !== nodes.innerHTML && !nodes.matches(":popover-open")) {
-      nodes.innerHTML = next.innerHTML;
-    }
   }
 
   // Whether the user is selecting in the page, typing in it, or has a form
@@ -88,7 +73,8 @@
           document.title = page.title;
           shownValues = values(next);
         }
-        swapBar(page);
+        // The bar takes its own part.
+        document.dispatchEvent(new CustomEvent("refetched", { detail: page }));
       }
     } catch {
       // Shown as lost below; the next change, or reconnecting, tries again.

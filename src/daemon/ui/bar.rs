@@ -115,6 +115,41 @@ impl<'a> Place<'a> {
     }
 }
 
+/// What the bar shows of the daemon serving it besides its status.
+pub(super) struct Here {
+    /// The port its UI is served on, as every Node's is.
+    pub port: u16,
+    /// The aliases of the Peripherals connected to this Node, sorted.
+    pub connected: Vec<String>,
+}
+
+impl Here {
+    /// The Peripherals button's label: the first Peripheral connected,
+    /// which gives way on a crowded bar, and how many more are.
+    fn peripherals_label(&self) -> Markup {
+        html! {
+            span.label {
+                @match self.connected.as_slice() {
+                    [] => "Peripherals",
+                    [first, more @ ..] => {
+                        span.first { (first) }
+                        @if !more.is_empty() { " " span.more { "+" (more.len()) } }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The Peripherals button's title, naming every Peripheral connected.
+    fn peripherals_title(&self) -> String {
+        if self.connected.is_empty() {
+            "Peripherals".to_owned()
+        } else {
+            format!("Peripherals: {} connected", self.connected.join(", "))
+        }
+    }
+}
+
 /// Something that wants the user's attention, shown on Home, and counted
 /// against its app, if it has one, in the Apps sidebar.
 pub(super) struct Alert {
@@ -199,15 +234,18 @@ fn icon(paths: &[&str]) -> Markup {
 }
 
 /// The bar of the page at `place`, served by `status.node`, and its menus.
-pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
+/// On a wide screen, each of its icons is labelled.
+pub(super) fn bar(status: &Status, here: &Here, place: Place) -> Markup {
     let app = App::of(place.path);
     html! {
         div.bar {
             @match place.back {
                 None => button #up .icon-button type="button" popovertarget="apps" title="Apps" {
-                    (icon(APPS))
+                    (icon(APPS)) span.label { "Apps" }
                 },
-                Some(back) => a #up .icon-button href=(back) title="Back" { (icon(BACK)) },
+                Some(back) => a #up .icon-button href=(back) title="Back" {
+                    (icon(BACK)) span.label { "Back" }
+                },
             }
             span.app { (app.name()) }
             button.host type="button" popovertarget="nodes" title="Switch Node" {
@@ -220,14 +258,18 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
                 span.connecting { (icon(RING)) }
                 span.connected { (icon(DOT)) }
                 span.lost { (icon(CROSS)) }
+                span.label aria-hidden="true" { "Connecting" }
             }
-            button.icon-button.peripherals type="button" popovertarget="peripherals"
-                title="Peripherals" { (icon(BLUETOOTH)) }
+            button #peripherals-button .icon-button.peripherals type="button"
+                popovertarget="peripherals" title=(here.peripherals_title()) {
+                (icon(BLUETOOTH)) (here.peripherals_label())
+            }
             // Shown where the browser can make the page fullscreen.
             button.icon-button.fullscreen type="button" hidden title="Fullscreen"
                 aria-pressed="false" {
                 span.enter { (icon(ENTER_FULLSCREEN)) }
                 span.exit { (icon(EXIT_FULLSCREEN)) }
+                span.label { "Fullscreen" }
             }
             // Notices from the page's script.
             p.note.bar-note role="status" {}
@@ -238,7 +280,7 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
                 (app_menu(Some(app), &[]))
             }
         }
-        div #nodes .menu popover { (node_menu(status, port, place.path)) }
+        div #nodes .menu popover { (node_menu(status, here.port, place.path)) }
         div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {
             // Without the script, which fills it.
             p.note { a href=(PERIPHERALS) { "Peripherals" } }

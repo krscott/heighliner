@@ -649,11 +649,13 @@ form.stack button {
 }
 
 /* A TV's remote: its state, then rows of buttons around the arrows, then
-   its inputs and the field to type into the TV's. */
+   its inputs and the field to type into the TV's, in the middle of a screen
+   taller than its square buttons need. */
 .tv-remote {
   flex: 1;
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 0.5rem;
   width: 100%;
   max-width: 26rem;

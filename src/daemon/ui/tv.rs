@@ -227,10 +227,15 @@ async fn serve<T: LocalApi + Clone>(
     let (queue, mut queued) = mpsc::channel::<Action>(QUEUE);
     let (refuse, mut refusals) = mpsc::unbounded_channel::<String>();
     let worker = {
-        let (tvs, name, tv) = (api.tvs.clone(), name.clone(), tv.clone());
+        let (api, name, tv) = (api.clone(), name.clone(), tv.clone());
         tokio::spawn(async move {
             while let Some(action) = queued.recv().await {
-                if let Err(refused) = tvs.act(&name, &tv, action).await {
+                // One queued before the declaration changed is dropped,
+                // and the socket closes at its next check.
+                if api.own_tvs().get(&name) != Some(&tv) {
+                    break;
+                }
+                if let Err(refused) = api.tvs.act(&name, &tv, action).await {
                     let _ = refuse.send(refused.to_string());
                 }
             }

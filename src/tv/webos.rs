@@ -42,7 +42,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the TV may take to answer a request, or to answer a pairing
 /// request before it shows its prompt.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long someone has to walk to the TV and accept its pairing prompt.
 pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -307,8 +307,6 @@ pub struct Client {
     pending: Pending,
     next_id: AtomicU64,
     ended: Ended,
-    /// When the TV last sent anything, a pong included.
-    heard: Arc<Mutex<Instant>>,
     /// Set once the TV is asked to turn off, so that its closing the
     /// connection is put down to that.
     turning_off: Arc<AtomicBool>,
@@ -378,13 +376,11 @@ pub async fn connect(
     let (sink, stream) = ws.split();
     let pending = Pending::default();
     let ended = Ended::new(watch::Sender::new(None));
-    let heard = Arc::new(Mutex::new(Instant::now()));
     let turning_off = Arc::new(AtomicBool::new(false));
     let reader = tokio::spawn(read(
         stream,
         pending.clone(),
         ended.clone(),
-        heard.clone(),
         turning_off.clone(),
     ));
     Ok(Paired {
@@ -395,7 +391,6 @@ pub async fn connect(
             pending,
             next_id: AtomicU64::new(0),
             ended,
-            heard,
             turning_off,
             _reader: Task(reader),
             pointer: tokio::sync::Mutex::new(None),
@@ -426,11 +421,9 @@ async fn read(
     mut stream: SplitStream<Ws>,
     pending: Pending,
     ended: Ended,
-    heard: Arc<Mutex<Instant>>,
     turning_off: Arc<AtomicBool>,
 ) {
     while let Some(Ok(message)) = stream.next().await {
-        *heard.lock().unwrap() = Instant::now();
         let Message::Text(text) = message else {
             continue;
         };
@@ -482,33 +475,25 @@ impl Client {
         why.clone().expect("waited for it")
     }
 
-    /// Ends the connection for `why`.
+    /// Ends the connection for `why`, failing the requests waiting on it.
     pub fn close(&self, why: &str) {
         end(&self.ended, why);
-    }
-
-    /// Pings the TV, so that [`Client::silent_for`] tells whether it still
-    /// answers.
-    pub async fn ping(&self) {
-        let sent = self
-            .sink
-            .lock()
-            .await
-            .send(Message::Ping(Default::default()))
-            .await;
-        if let Err(error) = sent {
-            self.close(&format!("the websocket failed: {error}"));
-        }
-    }
-
-    /// How long since the TV last sent anything.
-    pub fn silent_for(&self) -> Duration {
-        self.heard.lock().unwrap().elapsed()
+        self.pending.lock().unwrap().clear();
     }
 
     /// Sends a request for `uri` with `payload`, and returns the answer's
-    /// payload.
+    /// payload. A TV that takes over [`REQUEST_TIMEOUT`] to take the request
+    /// and answer it is taken to be gone, and the connection is closed.
     async fn request(&self, uri: &str, payload: Value) -> Result<Value, Error> {
+        tokio::time::timeout(REQUEST_TIMEOUT, self.send_request(uri, payload))
+            .await
+            .unwrap_or_else(|_| {
+                self.close("the TV stopped answering");
+                Err(Error::Timeout("to a request"))
+            })
+    }
+
+    async fn send_request(&self, uri: &str, payload: Value) -> Result<Value, Error> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
         let (answer, answered) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), answer);
@@ -529,20 +514,14 @@ impl Client {
             self.close(&error.to_string());
             return Err(error);
         }
-        match tokio::time::timeout(REQUEST_TIMEOUT, answered).await {
-            Ok(Ok(frame)) => frame.answer(),
-            Ok(Err(_)) => Err(Error::Closed(
+        match answered.await {
+            Ok(frame) => frame.answer(),
+            Err(_) => Err(Error::Closed(
                 self.ended
                     .borrow()
                     .clone()
                     .unwrap_or_else(|| "the TV closed it".to_owned()),
             )),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                // A TV that stops answering is taken to be gone.
-                self.close("the TV stopped answering");
-                Err(Error::Timeout("to a request"))
-            }
         }
     }
 
@@ -666,8 +645,18 @@ impl Client {
     /// Presses the button the TV calls `name`, such as `ENTER`. The TV
     /// doesn't acknowledge presses, so one sent as the pointer socket drops
     /// is lost; a press that can't be sent is sent once more on a new
-    /// pointer socket.
+    /// pointer socket. One that can't be sent within [`REQUEST_TIMEOUT`]
+    /// closes the connection, as an unanswered request does.
     pub async fn press(&self, name: &str) -> Result<(), Error> {
+        tokio::time::timeout(REQUEST_TIMEOUT, self.send_press(name))
+            .await
+            .unwrap_or_else(|_| {
+                self.close("the TV stopped answering");
+                Err(Error::Timeout("to a button press"))
+            })
+    }
+
+    async fn send_press(&self, name: &str) -> Result<(), Error> {
         let frame = format!("type:button\nname:{name}\n\n");
         let mut pointer = self.pointer.lock().await;
         if let Some(open) = pointer.as_mut().filter(|open| !open.is_closed())

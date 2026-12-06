@@ -260,7 +260,72 @@ async fn turning_on_needs_a_known_mac() {
     let f = fixture().await;
     f.tv.turn_off();
     let error = f.act(Action::On).await.unwrap_err();
-    assert!(matches!(error, Error::NoMac), "{error}");
+    assert!(matches!(error, Error::NoMac(_)), "{error}");
+}
+
+#[tokio::test]
+async fn turning_on_one_in_standby_learns_its_mac_and_wakes_it() {
+    let f = fixture().await;
+    f.tv.screen().key = Some("known".to_owned());
+    f.tv.screen().standby = true;
+    std::fs::write(
+        f.state_dir.path().join(PAIRINGS_FILE),
+        r#"{"living-room":{"key":"known"}}"#,
+    )
+    .unwrap();
+    let tvs = Tvs::plain(f.state_dir.path(), f.tv.addr.port());
+    let turning_on = tvs.act(&f.name, &f.declared, Action::On);
+    let waking = async {
+        while tvs.pairings.get(&f.name).macs.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        f.tv.screen().standby = false;
+    };
+    let (turned_on, ()) = tokio::time::timeout(WAIT, async { tokio::join!(turning_on, waking) })
+        .await
+        .unwrap();
+    // Where nothing can be broadcast, as in a build sandbox, it can't wake.
+    assert!(
+        matches!(turned_on, Ok(()) | Err(Error::Wake(_))),
+        "{turned_on:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_tv_in_use_that_goes_into_standby_is_off() {
+    let f = fixture().await;
+    f.pair().await;
+    let mut watcher = f.tvs.watch(&f.name, &f.declared);
+    f.tv.screen().standby = true;
+    let state = tokio::time::timeout(CHECK_EVERY + WAIT, watcher.changed())
+        .await
+        .unwrap();
+    assert_eq!(
+        *state,
+        TvState::Off {
+            why: IN_STANDBY.to_owned()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_tv_in_use_that_stops_answering_is_off() {
+    let f = fixture().await;
+    f.pair().await;
+    let mut watcher = f.tvs.watch(&f.name, &f.declared);
+    f.tv.screen().silent = true;
+    let state = tokio::time::timeout(
+        CHECK_EVERY + webos::REQUEST_TIMEOUT + WAIT,
+        watcher.changed(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *state,
+        TvState::Off {
+            why: "the TV stopped answering".to_owned()
+        }
+    );
 }
 
 #[tokio::test]

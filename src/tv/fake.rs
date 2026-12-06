@@ -25,6 +25,8 @@ pub(crate) struct Screen {
     pub off: bool,
     /// Whether it says it's in standby.
     pub standby: bool,
+    /// Silent, it answers nothing, as when it loses power.
+    pub silent: bool,
     pub input: String,
     /// The text in the field its system keyboard is open for, if open.
     pub text: Option<String>,
@@ -169,6 +171,9 @@ async fn serve(
             {
                 return;
             }
+            continue;
+        }
+        if screen.lock().unwrap().silent {
             continue;
         }
         let payload = &request["payload"];

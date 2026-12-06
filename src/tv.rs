@@ -32,15 +32,16 @@ const IDLE: Duration = Duration::from_secs(60);
 /// the TV couldn't be reached.
 const RETRY: Duration = Duration::from_secs(2);
 
-/// How often a connection in use is pinged.
-const PING_EVERY: Duration = Duration::from_secs(5);
-
-/// How long a TV may send nothing, pongs included, before its connection is
-/// taken to be dead, as when it loses power without closing it.
-const SILENCE: Duration = Duration::from_secs(12);
+/// How often a connection in use asks whether the TV is still on, so that
+/// one that went into standby, or stopped answering without closing the
+/// connection, as when it loses power, is noticed.
+const CHECK_EVERY: Duration = Duration::from_secs(5);
 
 /// How long a TV may take to come on and answer after being woken.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Why a TV that answers counts as off.
+const IN_STANDBY: &str = "it's in standby";
 
 /// The most text one request may type.
 pub const MAX_TEXT: usize = 1000;
@@ -256,8 +257,9 @@ pub enum Error {
     Unreachable(String),
     /// It refused or failed a request.
     Failed(webos::Error),
-    /// Turning it on needs its MAC address, which isn't known yet.
-    NoMac,
+    /// Turning it on needs its MAC address, which isn't known yet, and it
+    /// couldn't be reached to learn it, for the reason given.
+    NoMac(String),
     /// The Wake-on-LAN packet couldn't be sent.
     Wake(String),
     /// It was woken, but didn't answer in time.
@@ -271,8 +273,9 @@ impl fmt::Display for Error {
         match self {
             Self::Unreachable(why) => write!(f, "the TV is off or can't be reached: {why}"),
             Self::Failed(error) => error.fmt(f),
-            Self::NoMac => f.write_str(
-                "the TV's MAC address isn't known yet, so it can't be turned on: turn it on by hand once and use it from heighliner",
+            Self::NoMac(why) => write!(
+                f,
+                "{why}, and it can't be turned on until heighliner has reached it, on or in standby, to learn its MAC address"
             ),
             Self::Wake(why) => write!(f, "can't send the Wake-on-LAN packet: {why}"),
             Self::DidNotWake(why) => write!(
@@ -511,12 +514,16 @@ impl Tvs {
         let session = self.session(name, tv);
         // Held, so the session keeps trying until the TV answers.
         let _hold = Hold::new(&session);
-        let macs = self.pairings.get(name).macs;
+        let mut macs = self.pairings.get(name).macs;
         if macs.is_empty() {
-            return match session.client().await {
-                Ok(_) => Ok(()),
-                Err(_) => Err(Error::NoMac),
-            };
+            // Reaching it, on or in standby, learns them.
+            let reached = session.client().await;
+            macs = self.pairings.get(name).macs;
+            match reached {
+                Ok(_) => return Ok(()),
+                Err(error) if macs.is_empty() => return Err(Error::NoMac(error.to_string())),
+                Err(_) => {}
+            }
         }
         wake(tv.address, &macs).map_err(|error| {
             Error::Wake(if error.kind() == io::ErrorKind::PermissionDenied {
@@ -686,7 +693,7 @@ impl Session {
         loop {
             let paused = match self.connect().await {
                 Ok(client) => {
-                    let mut pinged = Instant::now();
+                    let mut checked = Instant::now();
                     let why = loop {
                         tokio::select! {
                             why = client.closed() => break why,
@@ -695,11 +702,12 @@ impl Session {
                                     self.state.send_replace(Link::Idle);
                                     return;
                                 }
-                                if client.silent_for() >= SILENCE {
-                                    client.close("the TV stopped answering");
-                                } else if pinged.elapsed() >= PING_EVERY {
-                                    pinged = Instant::now();
-                                    client.ping().await;
+                                // One that doesn't answer is closed then.
+                                if checked.elapsed() >= CHECK_EVERY {
+                                    checked = Instant::now();
+                                    if client.in_standby().await {
+                                        client.close(IN_STANDBY);
+                                    }
                                 }
                             }
                         }
@@ -763,7 +771,7 @@ impl Session {
             }
         }
         if client.in_standby().await {
-            return Err(("it's in standby".to_owned(), false));
+            return Err((IN_STANDBY.to_owned(), false));
         }
         let inputs = match client.inputs().await {
             Ok(inputs) => inputs,
@@ -772,6 +780,10 @@ impl Session {
                 Vec::new()
             }
         };
+        // A request that timed out closed it.
+        if client.is_closed() {
+            return Err((client.closed().await, false));
+        }
         tracing::info!(tv = %self.name, "connected to the TV");
         self.state.send_replace(Link::On {
             client: client.clone(),

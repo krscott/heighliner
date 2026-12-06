@@ -143,14 +143,14 @@ address = "192.168.1.50"
 services.heighliner.tvNetworks = [ "192.168.1.0/24" ];
 ```
 
-The first time the TV is used, it shows a prompt to let heighliner control it;
-accept it within a minute. The key the TV gives is kept in the Node's state
-directory, `tvs.json`, which lets anything holding it control the TV. Turning
-the TV on sends Wake-on-LAN, so it works only once heighliner has reached the
-TV, to learn its MAC address, and with the TV's "TV On With
+The first time the TV is used, it shows a prompt to let heighliner control
+it; accept it within a minute. The key the TV gives is kept in the Node's
+state directory, `tvs.json`, which lets anything holding it control the TV.
+Turning the TV on sends Wake-on-LAN, so it works only once heighliner has
+reached the TV, to learn its MAC address, and with the TV's "TV On With
 Mobile" setting on ("LG Connect Apps" on older TVs). Typing reaches the TV
-only while its own on-screen keyboard is open; apps that draw their own ignore
-it.
+only while its own on-screen keyboard is open; apps that draw their own
+ignore it.
 
 A Peripheral is named by its Bluetooth address or by any Node's name for it.
 Pairing works only for a Peripheral another Node already has paired, and only

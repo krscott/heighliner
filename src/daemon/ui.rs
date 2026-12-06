@@ -735,7 +735,7 @@ async fn item<T: LocalApi + Clone>(
     uri: Uri,
 ) -> Response {
     let status = &api.status().await;
-    let place = Place::in_app(uri.path(), App::Data);
+    let place = Place::in_app(uri.path());
     let Some(item) = find_item(status, &id) else {
         let what = "No item has that ID; it may have been untracked.";
         return not_found(status, api.port, place, what);
@@ -833,7 +833,7 @@ async fn replica<T: LocalApi + Clone>(
 ) -> Response {
     let status = &api.status().await;
     let Some(item) = find_item(status, &id) else {
-        let place = Place::in_app(uri.path(), App::Data);
+        let place = Place::in_app(uri.path());
         let what = "No item has that ID; it may have been untracked.";
         return not_found(status, api.port, place, what);
     };
@@ -951,7 +951,7 @@ async fn conflicts<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
         }
         (conflict_list(now, &listed, CONFLICTS))
     };
-    let place = Place::in_app(CONFLICTS, App::Data);
+    let place = Place::in_app(CONFLICTS);
     page(
         status,
         api.port,

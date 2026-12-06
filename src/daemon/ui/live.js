@@ -84,7 +84,14 @@
       if (next && main) {
         shown = true;
         if (next.innerHTML !== main.innerHTML && !inUse(main)) {
+          // A focused link, such as a wide screen's Back, keeps focus.
+          const focused = main.contains(document.activeElement)
+            ? document.activeElement.getAttribute("href")
+            : null;
           main.replaceWith(next);
+          if (focused !== null) {
+            next.querySelector(`a[href="${CSS.escape(focused)}"]`)?.focus();
+          }
           document.title = page.title;
           shownValues = values(next);
         }

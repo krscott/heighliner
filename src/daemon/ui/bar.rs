@@ -2,8 +2,9 @@
 //! a page within an app, the logo, the app's name, the Node switcher, the
 //! connection's state, the Peripherals menu and Fullscreen. `ui/bar.js`
 //! works its buttons and shows the state of the connection the page's own
-//! script keeps. A wide screen keeps the sidebar open beside the page, and
-//! shows Back above the page's content, in place of Apps and the bar's Back.
+//! script keeps. A wide screen keeps the sidebar open beside the page in
+//! place of Apps, and shows Back above the page's content in place of the
+//! bar's.
 
 use axum::Router;
 use axum::extract::State;
@@ -118,8 +119,9 @@ impl<'a> Place<'a> {
         }
     }
 
-    /// A page within `app`, at `path`, under the app's own page.
-    pub fn in_app(path: &'a str, app: App) -> Place<'a> {
+    /// A page within an app, at `path`, under the app's own page.
+    pub fn in_app(path: &'a str) -> Place<'a> {
+        let app = App::of(path);
         Place::within(path, app.href(), app.name())
     }
 
@@ -266,7 +268,7 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
 pub(super) fn back(place: Place) -> Markup {
     html! {
         @if let Some(back) = place.back {
-            p.back { a href=(back.href) { (icon(BACK)) (back.label) } }
+            p.back { a href=(back.href) title="Back" { (icon(BACK)) (back.label) } }
         }
     }
 }

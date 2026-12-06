@@ -106,7 +106,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         problems: Vec::new(),
     };
     let item = format!("/items/{ITEM}");
-    let bar = bar::bar(&status, 7130, Place::in_app(&item, App::Data)).into_string();
+    let bar = bar::bar(&status, 7130, Place::in_app(&item)).into_string();
     assert!(
         bar.contains(&format!("href=\"http://100.64.0.2:7130/items/{ITEM}\"")),
         "{bar}"
@@ -188,7 +188,7 @@ async fn item_and_replica_pages_show_their_details() {
     );
     // A wide screen's Back, above the content, names where it leads.
     assert!(
-        body.contains("<p class=\"back\"><a href=\"/items\">"),
+        body.contains("<p class=\"back\"><a href=\"/items\" title=\"Back\">"),
         "{body}"
     );
     assert!(body.contains("</svg>Data</a></p>"), "{body}");
@@ -198,26 +198,43 @@ async fn item_and_replica_pages_show_their_details() {
     assert_eq!(code, StatusCode::OK);
     assert!(body.contains("docs on laptop"), "{body}");
     assert!(
-        body.contains(&format!("<p class=\"back\"><a href=\"/items/{ITEM}\">")),
+        body.contains(&format!(
+            "<p class=\"back\"><a href=\"/items/{ITEM}\" title=\"Back\">"
+        )),
         "{body}"
     );
     assert!(body.contains("</svg>docs</a></p>"), "{body}");
     assert!(body.contains("Last confirmed current</dt><dd>never"));
 
-    // Gone, or never there: Back leads to what is still there.
-    for (path, back) in [
-        ("/items/nonsense".to_owned(), ITEMS.to_owned()),
-        (format!("/items/{}", ItemId::from_u128(2)), ITEMS.to_owned()),
+    // Gone, or never there: Back, in the bar and above the content, leads to
+    // what is still there, which it names.
+    for (path, back, label) in [
+        ("/items/nonsense".to_owned(), ITEMS.to_owned(), "Data"),
+        (
+            format!("/items/{}", ItemId::from_u128(2)),
+            ITEMS.to_owned(),
+            "Data",
+        ),
         (
             format!("/items/{ITEM}/replicas/n-elsewhere"),
             format!("/items/{ITEM}"),
+            "docs",
         ),
     ] {
         let (code, _, body) = get_page(&daemon, &path).await;
         assert_eq!(code, StatusCode::NOT_FOUND, "{path}");
-        assert!(body.contains("<main>"), "{body}");
         assert!(
-            body.contains(&format!("href=\"{back}\" title=\"Back\"")),
+            body.contains(&format!("id=\"up\" href=\"{back}\" title=\"Back\"")),
+            "{path}: {body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "<p class=\"back\"><a href=\"{back}\" title=\"Back\">"
+            )),
+            "{path}: {body}"
+        );
+        assert!(
+            body.contains(&format!("</svg>{label}</a></p>")),
             "{path}: {body}"
         );
     }
@@ -488,6 +505,9 @@ async fn a_refused_action_says_why() {
         body.contains("isn&#39;t absolute") || body.contains("isn't absolute"),
         "{body}"
     );
+    // Back leads to the form's page.
+    assert!(body.contains("<p class=\"back\"><a href=\""), "{body}");
+    assert!(body.contains("</svg>Back</a></p>"), "{body}");
 
     let (code, _, body) = post_form(&daemon, actions::TRACK, "node=n-laptop", OURS).await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");

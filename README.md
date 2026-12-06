@@ -1,3 +1,5 @@
+<p align="center"><img src="src/daemon/ui/logo.svg" width="96" height="96" alt=""></p>
+
 # heighliner
 
 A control plane for your Tailscale fleet. It tracks directories across the fleet

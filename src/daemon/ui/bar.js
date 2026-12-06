@@ -28,15 +28,13 @@
     });
   }
 
-  // The Apps sidebar, which shows its apps without their alerts until the
-  // fetch counts them. Each link takes its count in place, so one being
-  // tapped or focused stays as it is.
+  // The Apps sidebar, which shows its apps without their alerts until a
+  // fetch counts them: each time it opens, or, kept open beside the page on
+  // a wide screen, once the page loads. Each link takes its count in place,
+  // so one being tapped or focused stays as it is.
   const apps = document.querySelector("#apps");
   let appFetches = 0;
-  apps?.addEventListener("beforetoggle", async (event) => {
-    if (event.newState !== "open") {
-      return;
-    }
+  async function countAlerts() {
     const fetched = ++appFetches;
     try {
       const response = await fetch(apps.dataset.src);
@@ -61,6 +59,21 @@
       }
     } catch {
       // It still leads to each app.
+    }
+  }
+  apps.addEventListener("beforetoggle", (event) => {
+    if (event.newState === "open") {
+      countAlerts();
+    }
+  });
+  // As wide as style.css keeps the sidebar open from.
+  const kept = matchMedia("(min-width: 64rem)");
+  if (kept.matches) {
+    countAlerts();
+  }
+  kept.addEventListener("change", () => {
+    if (kept.matches) {
+      countAlerts();
     }
   });
 

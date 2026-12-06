@@ -12,6 +12,7 @@
   --bad: #b3261e;
   --idle: #5d636e;
   --page-width: 60rem;
+  --sidebar-width: 18rem;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -474,7 +475,7 @@ form.stack button {
 /* The Apps sidebar, down the screen's left side. */
 #apps {
   inset: 0 auto 0 0;
-  width: min(18rem, 85vw);
+  width: min(var(--sidebar-width), 85vw);
   height: 100dvh;
   max-height: none;
   border-width: 0 1px 0 0;
@@ -647,5 +648,30 @@ form.stack button {
 
   dd {
     margin-bottom: 0.5rem;
+  }
+}
+
+/* A wide screen keeps the Apps sidebar open, under the bar, which spans
+   the screen, and the page beside it. The bar's padding, 2.75rem buttons
+   and border take 3.75rem and a pixel. */
+@media (min-width: 64rem) {
+  body {
+    padding-left: var(--sidebar-width);
+  }
+
+  header {
+    margin-left: calc(-1 * var(--sidebar-width));
+  }
+
+  #apps {
+    display: block;
+    inset: calc(3.75rem + 1px) auto 0 0;
+    width: var(--sidebar-width);
+    height: auto;
+    box-shadow: none;
+  }
+
+  .bar [popovertarget="apps"] {
+    display: none;
   }
 }

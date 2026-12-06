@@ -1,5 +1,5 @@
-//! The bar atop every page: the Apps sidebar, or Back on a page within an
-//! app, the logo, the app's name, the Node switcher, the connection's
+//! The bar atop every page: Apps, which opens the Apps sidebar, or Back on
+//! a page within an app, the logo, the app's name, the Node switcher, the connection's
 //! state, the Peripherals menu and Fullscreen. `ui/bar.js` works its buttons and
 //! shows the state of the connection the page's own script keeps.
 
@@ -22,7 +22,8 @@ use crate::tailscale::LocalApi;
 pub(super) const PERIPHERAL_MENU: &str = "/ui/peripheral-menu";
 
 /// The Apps sidebar's contents with each app's alerts counted, fetched
-/// each time it opens, since reading the Data Conflicts can take seconds.
+/// each time it opens, or once a page kept beside it loads, since reading
+/// the Data Conflicts can take seconds.
 pub(super) const APP_MENU: &str = "/ui/app-menu";
 
 pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
@@ -236,11 +237,10 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
             // Notices from the page's script.
             p.note.bar-note role="status" {}
         }
-        @if place.back.is_none() {
-            div #apps .menu popover data-src=(APP_MENU) {
-                // Without the script, which counts the alerts.
-                (app_menu(Some(app), &[]))
-            }
+        // Opened by Apps, or kept open beside the page on a wide screen.
+        div #apps .menu popover data-src=(APP_MENU) {
+            // Without the script, which counts the alerts.
+            (app_menu(Some(app), &[]))
         }
         div #nodes .menu popover { (node_menu(status, port, place.path)) }
         div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {

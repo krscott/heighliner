@@ -200,6 +200,27 @@
     button.addEventListener("pointerdown", (event) => event.preventDefault());
     button.addEventListener("click", () => send({ action: "press", buttons: [button.dataset.press] }));
   }
+
+  // The keyboard's arrows and Enter press the remote's, unless something
+  // focused takes them, such as the text field, or a button Enter presses.
+  const KEYS = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", Enter: "ok" };
+  document.addEventListener("keydown", (event) => {
+    const pressed = KEYS[event.key];
+    if (
+      !pressed ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      event.isComposing ||
+      event.target.closest("input, textarea, select, button, a, [contenteditable]")
+    ) {
+      return;
+    }
+    // Rather than scroll the page.
+    event.preventDefault();
+    send({ action: "press", buttons: [pressed] });
+  });
   for (const button of power) {
     button.addEventListener("click", () => send({ action: button.dataset.power }));
   }

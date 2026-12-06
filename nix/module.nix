@@ -270,7 +270,9 @@ in
       description = "heighliner";
       wantedBy = [ "multi-user.target" ];
       # The default config file is in the user's home, which may be a mount.
-      unitConfig.RequiresMountsFor = [ config.users.users.${cfg.user}.home ];
+      unitConfig.RequiresMountsFor = lib.mkIf (cfg.configFile == null) [
+        "${config.users.users.${cfg.user}.home}/.config/heighliner"
+      ];
       wants = [
         "heighliner-syncthing.service"
         "tailscaled.service"

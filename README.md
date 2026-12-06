@@ -170,10 +170,10 @@ each Replica's `.stversions`, and the other side of each Data Conflict in its
 Each Node's Replicas, [Backups](#backups) and TVs are declared in its config
 file, TOML at `services.heighliner.configFile`, by default
 `~/.config/heighliner/config.toml` (`$XDG_CONFIG_HOME/heighliner/config.toml`
-when the daemon runs with it set). It's the source of truth for them: the daemon
-rereads it when it changes, and the CLI and web UI edit it, on any Node, by
-asking the Node that owns the Replica to edit its own file. Edits keep the
-file's comments and order.
+when the daemon runs with that set to an absolute path). It's the source of
+truth for them: the daemon rereads it when it changes, and the CLI and web UI
+edit it, on any Node, by asking the Node that owns the Replica to edit its own
+file. Edits keep the file's comments and order.
 
 ```toml
 [replicas.0f8fad5b-d9cb-469f-a165-70867728950e]  # the Item's ID

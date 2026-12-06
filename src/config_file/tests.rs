@@ -498,3 +498,36 @@ fn keep_nothing() -> crate::backup::Keep {
         yearly: None,
     }
 }
+
+#[test]
+fn the_default_path_is_in_the_xdg_config_dir() {
+    let var = |value: &str| Some(OsString::from(value));
+    assert_eq!(
+        default_path(var("/xdg"), var("/home/alice")),
+        Some(PathBuf::from("/xdg/heighliner/config.toml"))
+    );
+    // A relative XDG_CONFIG_HOME is ignored, as the spec says.
+    for xdg in [None, var(""), var("xdg")] {
+        assert_eq!(
+            default_path(xdg, var("/home/alice")),
+            Some(PathBuf::from("/home/alice/.config/heighliner/config.toml"))
+        );
+    }
+    assert_eq!(default_path(None, None), None);
+    assert_eq!(default_path(var("xdg"), var("home")), None);
+}
+
+#[test]
+fn the_default_directory_is_made_private() {
+    let dir = tempfile::tempdir().unwrap();
+    make_default_dir(&dir.path().join("config/heighliner")).unwrap();
+    for dir in [
+        dir.path().join("config"),
+        dir.path().join("config/heighliner"),
+    ] {
+        let mode = fs::metadata(dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+    // And is left as it is if it's there.
+    make_default_dir(&dir.path().join("config/heighliner")).unwrap();
+}

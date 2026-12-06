@@ -42,11 +42,12 @@
 //! symlink.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::num::NonZeroU32;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -57,8 +58,28 @@ use crate::config::Change;
 use crate::model::{AbsPath, ExcludePattern, ItemId, Replica, Role};
 use crate::tv::{Tv, TvName};
 
-/// The file's name in the state directory, unless another is configured.
-pub const DEFAULT_NAME: &str = "config.toml";
+/// The file's name in its default directory, heighliner's XDG config
+/// directory.
+pub(crate) const DEFAULT_NAME: &str = "config.toml";
+
+/// Where the daemon's user's config file is unless another is given:
+/// heighliner/config.toml in `xdg_config_home`, or in `home`'s .config if
+/// that isn't absolute, as the XDG Base Directory spec says. None if
+/// neither is absolute.
+pub fn default_path(xdg_config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |var: Option<OsString>| var.map(PathBuf::from).filter(|path| path.is_absolute());
+    let dir = absolute(xdg_config_home).or_else(|| Some(absolute(home)?.join(".config")))?;
+    Some(dir.join("heighliner").join(DEFAULT_NAME))
+}
+
+/// Makes `dir`, the default config file's directory, if it's missing,
+/// private to the user as the XDG Base Directory spec asks.
+pub fn make_default_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
 
 /// What a file the daemon writes anew starts with.
 const HEADER: &str = "\

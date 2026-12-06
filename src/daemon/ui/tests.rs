@@ -141,20 +141,38 @@ fn the_bar_names_the_peripherals_connected() {
         backups: Vec::new(),
         problems: Vec::new(),
     };
-    let bar = |connected: &[&str]| {
+    let render = |connected| {
         let here = bar::Here {
             port: 7130,
-            connected: bar::Connected::new(connected.iter().map(|alias| (*alias).to_owned())),
+            connected,
         };
         bar::bar(&status, &here, Place::within(ITEMS, "/")).into_string()
     };
+    let bar = |connected: &[&str]| {
+        render(bar::Connected::new(
+            connected.iter().map(|alias| (*alias).to_owned()),
+        ))
+    };
 
     // Each icon has a label, which only a wide screen shows.
-    let none = bar(&[]);
-    assert!(none.contains("<span class=\"label\">Back</span>"), "{none}");
-    assert!(none.contains("title=\"Peripherals\"><svg"), "{none}");
+    let unknown = render(bar::Connected::unknown());
     assert!(
-        none.contains("<span class=\"label\">Peripherals</span>"),
+        unknown.contains("<span class=\"label\">Back</span>"),
+        "{unknown}"
+    );
+    assert!(unknown.contains("title=\"Peripherals\"><svg"), "{unknown}");
+    assert!(
+        unknown.contains("<span class=\"label\">Peripherals</span>"),
+        "{unknown}"
+    );
+
+    let none = bar(&[]);
+    assert!(
+        none.contains("title=\"Peripherals: none connected\"><svg"),
+        "{none}"
+    );
+    assert!(
+        none.contains("<span class=\"label\">(none)</span>"),
         "{none}"
     );
 
@@ -204,7 +222,14 @@ fn the_peripheral_menu_names_those_connected_here_only_as_read() {
         "{menu}"
     );
 
-    // Unknown, as when nothing is connected.
+    let menu =
+        bar::peripheral_menu_contents(&view(BluetoothState::Ready, Vec::new()), &me).into_string();
+    assert!(
+        menu.contains("<span id=\"connected-here\" hidden title=\"Peripherals: none connected\">"),
+        "{menu}"
+    );
+
+    // Unknown, unlike when nothing is connected.
     let failed = BluetoothState::Failed {
         error: "BlueZ didn't answer in time".to_owned(),
     };

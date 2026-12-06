@@ -157,7 +157,7 @@ pub struct Bluez {
     /// Held while pairing, which scans and serves the agent.
     pairing: Arc<tokio::sync::Mutex<()>>,
     /// What [`Bluez::seen`] returns.
-    seen: Arc<std::sync::Mutex<Vec<Paired>>>,
+    seen: Arc<std::sync::Mutex<Option<Vec<Paired>>>>,
 }
 
 /// An adapter, as BlueZ last listed it.
@@ -262,7 +262,7 @@ impl Bluez {
     /// each read for [`Bluez::seen`]. Each burst of BlueZ's signals is
     /// checked once it settles, so a scan's churn, such as signal
     /// strengths, doesn't count. BlueZ stopping or starting counts too,
-    /// as does the watch ending, which leaves none seen.
+    /// as does the watch ending, which leaves them unknown.
     pub async fn watch(&self, changed: impl Fn()) -> Result<(), Error> {
         let rule = MatchRule::builder()
             .msg_type(Type::Signal)
@@ -296,7 +296,7 @@ impl Bluez {
             let mut failing = false;
             loop {
                 // Read without starting BlueZ, so that one stopped stays
-                // so. A read that fails counts as knowing of none, and is
+                // so. A read that fails counts as not knowing, and is
                 // tried again even if BlueZ signals nothing more.
                 let read = self.paired_with(MethodFlags::NO_AUTO_START).await;
                 let failed = read.is_err();
@@ -339,12 +339,13 @@ impl Bluez {
     /// Keeps `paired` for [`Bluez::seen`]: `None` if unknown, or if this
     /// Node has no adapter.
     fn see(&self, paired: Option<Vec<Paired>>) {
-        *self.seen.lock().unwrap() = paired.unwrap_or_default();
+        *self.seen.lock().unwrap() = paired;
     }
 
     /// The paired Peripherals as [`Bluez::watch`] last read them, without
-    /// asking BlueZ: none while it isn't watching.
-    pub fn seen(&self) -> Vec<Paired> {
+    /// asking BlueZ: `None` if unknown, such as while it isn't watching,
+    /// or if this Node has no adapter.
+    pub fn seen(&self) -> Option<Vec<Paired>> {
         self.seen.lock().unwrap().clone()
     }
 

@@ -161,10 +161,13 @@ impl Kind {
 impl<T> Api<T> {
     /// What the bar shows of this daemon besides its status.
     fn here(&self) -> Here {
-        let connected = self.bluetooth.as_ref().map(bluetooth::Bluetooth::connected);
+        let connected = self
+            .bluetooth
+            .as_ref()
+            .and_then(bluetooth::Bluetooth::connected);
         Here {
             port: self.port,
-            connected: bar::Connected::new(connected.unwrap_or_default()),
+            connected: connected.map_or_else(bar::Connected::unknown, bar::Connected::new),
         }
     }
 }

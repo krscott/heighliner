@@ -124,14 +124,18 @@ pub(super) struct Here {
 }
 
 /// The aliases of the Peripherals connected to this Node, as the bar
-/// names them.
-pub(super) struct Connected(Vec<String>);
+/// names them: `None` if unknown, such as when it has no adapter.
+pub(super) struct Connected(Option<Vec<String>>);
 
 impl Connected {
     pub fn new(aliases: impl IntoIterator<Item = String>) -> Self {
         let mut aliases: Vec<String> = aliases.into_iter().collect();
         aliases.sort_by_cached_key(|alias| (alias.to_lowercase(), alias.clone()));
-        Self(aliases)
+        Self(Some(aliases))
+    }
+
+    pub fn unknown() -> Self {
+        Self(None)
     }
 
     /// The Peripherals button's label: the first alphabetically, which
@@ -139,9 +143,10 @@ impl Connected {
     fn label(&self) -> Markup {
         html! {
             span.label {
-                @match self.0.as_slice() {
-                    [] => "Peripherals",
-                    [first, more @ ..] => {
+                @match self.0.as_deref() {
+                    None => "Peripherals",
+                    Some([]) => "(none)",
+                    Some([first, more @ ..]) => {
                         span.first { (first) }
                         @if !more.is_empty() { " " span.more { "+" (more.len()) } }
                     }
@@ -152,10 +157,10 @@ impl Connected {
 
     /// The Peripherals button's title, naming every one connected.
     fn title(&self) -> String {
-        if self.0.is_empty() {
-            "Peripherals".to_owned()
-        } else {
-            format!("Peripherals: {} connected", self.0.join(", "))
+        match self.0.as_deref() {
+            None => "Peripherals".to_owned(),
+            Some([]) => "Peripherals: none connected".to_owned(),
+            Some(aliases) => format!("Peripherals: {} connected", aliases.join(", ")),
         }
     }
 }
@@ -368,13 +373,15 @@ pub(super) fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Marku
         .iter()
         .find(|node| node.node == *me)
         .and_then(|node| node.bluetooth.problem());
-    // Empty if this Node couldn't list them, which the bar says as it does
-    // when nothing is connected.
-    let connected = Connected::new(
-        here.iter()
-            .filter(|(_, on)| on.connected)
-            .map(|(_, on)| on.alias.clone()),
-    );
+    let connected = if problem.is_some() {
+        Connected::unknown()
+    } else {
+        Connected::new(
+            here.iter()
+                .filter(|(_, on)| on.connected)
+                .map(|(_, on)| on.alias.clone()),
+        )
+    };
     html! {
         span #connected-here hidden title=(connected.title()) { (connected.label()) }
         @if let Some(problem) = problem {

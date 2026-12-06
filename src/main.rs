@@ -1,5 +1,5 @@
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use heighliner::daemon::{self, DEFAULT_PORT};
 use heighliner::tailscale::{self, DEFAULT_SOCKET};
 use heighliner::tv::{Action, Button, TvName};
-use heighliner::{api, cli};
+use heighliner::{api, cli, config_file};
 
 /// A control plane for a Tailscale fleet: keeps directories replicated with
 /// Syncthing, moves Bluetooth Peripherals between Nodes, and takes Remote
@@ -41,12 +41,13 @@ enum Command {
         #[arg(long, default_value = "/var/lib/heighliner")]
         state_dir: PathBuf,
         /// The TOML file declaring this Node's Replicas and Backups, which
-        /// the daemon writes edits to and follows when it changes;
-        /// $XDG_CONFIG_HOME/heighliner/config.toml if not given, or
-        /// ~/.config/heighliner/config.toml without XDG_CONFIG_HOME, where
-        /// config.toml in the state directory is moved if it's there.
-        /// Written from the Node's records after the first pull round if
-        /// it doesn't exist.
+        /// the daemon writes edits to and follows when it changes. If not
+        /// given, $XDG_CONFIG_HOME/heighliner/config.toml, or
+        /// ~/.config/heighliner/config.toml if XDG_CONFIG_HOME isn't an
+        /// absolute path; the daemon makes its directory, and moves
+        /// config.toml from the state directory, the earlier default,
+        /// there if nothing is there yet. Written from the Node's records
+        /// after the first pull round if it doesn't exist.
         #[arg(long)]
         config_file: Option<PathBuf>,
         /// Seconds between pulls of the other Nodes' records.
@@ -257,7 +258,7 @@ fn main() -> ExitCode {
             remote_input,
             backup_port,
             backup_password_file,
-        } => daemon_config_file(config_file, &state_dir).and_then(|config_file| {
+        } => daemon_config_file(config_file).and_then(|config_file| {
             run_daemon(daemon::Options {
                 config_file,
                 state_dir,
@@ -497,27 +498,19 @@ fn open_browser(url: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// The config file the daemon was given, or the default one, into which
-/// the file at the state directory's old default is moved.
-fn daemon_config_file(given: Option<PathBuf>, state_dir: &Path) -> Result<PathBuf, String> {
-    use heighliner::config_file;
-    if let Some(path) = given {
-        return Ok(path);
-    }
-    let path = config_file::default_path(
-        std::env::var_os("XDG_CONFIG_HOME"),
-        std::env::var_os("HOME"),
-    )
-    .ok_or("can't place the config file: neither XDG_CONFIG_HOME nor HOME is an absolute path; give --config-file")?;
-    let old = state_dir.join(config_file::DEFAULT_NAME);
-    config_file::move_old_default(&old, &path).map_err(|error| {
-        format!(
-            "can't move the config file from {} to {}: {error}",
-            old.display(),
-            path.display()
+/// The config file the daemon was given, or else the default one.
+fn daemon_config_file(given: Option<PathBuf>) -> Result<config_file::Location, String> {
+    match given {
+        Some(path) => Ok(config_file::Location::Given(path)),
+        None => config_file::default_path(
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("HOME"),
         )
-    })?;
-    Ok(path)
+        .map(config_file::Location::Default)
+        .ok_or_else(|| {
+            "can't place the config file: neither XDG_CONFIG_HOME nor HOME is an absolute path; give --config-file".to_owned()
+        }),
+    }
 }
 
 fn run_daemon(options: daemon::Options) -> Result<(), daemon::Error> {

@@ -150,21 +150,21 @@ in
       description = ''
         This Node's config file: the TOML file declaring the replicas it holds
         and its backups, which is the source of truth for them. If null, it's
-        heighliner/config.toml in the user's XDG config directory, ~/.config
-        unless XDG_CONFIG_HOME is set; the daemon moves a file left at
-        ${stateDir}/config.toml, the earlier default, there if nothing is
-        there yet. If it doesn't exist when the daemon starts, the daemon
-        writes it after its first pull of the other Nodes' records, from them
-        and its saved state. The daemon rereads it when it changes, and edits
-        it when the web UI or CLI changes them, keeping its comments.
+        ~/.config/heighliner/config.toml in the user's home, which the daemon
+        makes the directory of, so the home must be writable when the service
+        starts; a file at ${stateDir}/config.toml, the earlier default, is
+        moved there if nothing is there yet. If the file doesn't exist when
+        the daemon starts, the daemon writes it after its first pull of the
+        other Nodes' records, from them and its saved state. The daemon
+        rereads it when it changes, and edits it when the web UI or CLI
+        changes them, keeping its comments.
 
         It may be a symlink, for example into a checkout of your
         configuration; edits replace what it points to by writing a new file
         beside it and renaming that over it. So the user must be able to write
-        the file and the directory it's in, which the daemon makes if it's
-        missing; that rules out /etc and /usr, read-only to the daemon. Give
-        it as a string, not a Nix path, which would be copied into the
-        read-only Nix store.
+        the file and the directory it's in, which rules out /etc and /usr,
+        read-only to the daemon. Give it as a string, not a Nix path, which
+        would be copied into the read-only Nix store.
       '';
     };
 

@@ -4,6 +4,7 @@ use axum::routing::get;
 
 use super::*;
 use crate::config::Change;
+use crate::config_file::Location;
 use crate::model::{AbsPath, BehindCause, ItemId, Replica, ReplicaState, Role};
 use crate::tailscale::UserId;
 use crate::tailscale::fake::{Fake, device};
@@ -21,7 +22,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             fs::create_dir_all(state_dir).unwrap();
             fs::write(&config_file, "").unwrap();
         }
-        Self::open_with(api, state_dir, config_file, port).await
+        Self::open_with(api, state_dir, Location::Given(config_file), port).await
     }
 }
 
@@ -1002,7 +1003,14 @@ fn settle(daemon: &Daemon<Fake>) -> bool {
 async fn a_missing_config_file_starts_with_the_replicas_held() {
     let dir = tempfile::tempdir().unwrap();
     let fake = tailnet("127.0.0.1", &[]);
-    let open = || Daemon::open_with(fake.clone(), dir.path(), config_file(dir.path()), 1);
+    let open = || {
+        Daemon::open_with(
+            fake.clone(),
+            dir.path(),
+            Location::Given(config_file(dir.path())),
+            1,
+        )
+    };
     // Not until the first pull round, before which edits are refused.
     let daemon = open().await.unwrap();
     assert!(!config_file(dir.path()).exists());
@@ -1328,7 +1336,7 @@ async fn a_node_whose_state_was_lost_gets_its_replicas_back_from_the_others() {
     let b = Daemon::open_with(
         tailnet("127.0.0.2", &["127.0.0.1"]),
         lost.path(),
-        config_file(lost.path()),
+        Location::Given(config_file(lost.path())),
         port,
     )
     .await

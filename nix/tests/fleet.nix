@@ -61,12 +61,14 @@ pkgs.testers.runNixOSTest {
     };
     beta = {
       imports = [ node ];
-      # A symlink into a checkout of the user's configuration, which
-      # doesn't hold the file yet.
-      services.heighliner.configFile = "/home/alice/heighliner.toml";
+      # The default config file is a symlink into a checkout of the user's
+      # configuration, which doesn't hold the file yet, as Home Manager
+      # would link it.
       systemd.tmpfiles.rules = [
         "d /home/alice/fleet 0755 alice users -"
-        "L+ /home/alice/heighliner.toml - - - - /home/alice/fleet/beta.toml"
+        "d /home/alice/.config 0700 alice users -"
+        "d /home/alice/.config/heighliner 0700 alice users -"
+        "L+ /home/alice/.config/heighliner/config.toml - - - - /home/alice/fleet/beta.toml"
         # Made at boot, as alpha's /srv/local is.
         "d /srv/backups 0700 alice users -"
       ];
@@ -164,13 +166,13 @@ pkgs.testers.runNixOSTest {
 
     with subtest("Each Node's config file declares its replicas"):
         alpha.succeed("grep -qF 'path = \"/home/alice/docs\"' /home/alice/.config/heighliner/config.toml")
-        beta.succeed("test -L /home/alice/heighliner.toml")
+        beta.succeed("test -L /home/alice/.config/heighliner/config.toml")
         beta.succeed("grep -qF 'path = \"/home/alice/docs\"' /home/alice/fleet/beta.toml")
 
     with subtest("Another Node's replica is edited in its config file"):
         as_alice(alpha, "heighliner pause docs beta")
         beta.succeed("grep -qx 'paused = true' /home/alice/fleet/beta.toml")
-        beta.succeed("test -L /home/alice/heighliner.toml")
+        beta.succeed("test -L /home/alice/.config/heighliner/config.toml")
         assert beta.succeed("stat -c %U /home/alice/fleet/beta.toml").strip() == "alice"
         status = as_alice(alpha, "heighliner status")
         assert "beta:/home/alice/docs peer, paused" in status, status

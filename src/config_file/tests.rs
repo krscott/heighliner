@@ -511,32 +511,36 @@ fn the_default_path_is_in_the_xdg_config_dir() {
     assert_eq!(default_path(var("xdg"), var("home")), None);
 }
 
+/// A state directory with a config file at the earlier default, and the
+/// default path, in a config directory not made yet.
+fn old_and_new(dir: &Path) -> (PathBuf, PathBuf) {
+    fs::create_dir(dir.join("state")).unwrap();
+    let old = old_default(&dir.join("state"));
+    fs::write(&old, "# mine\n").unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o600)).unwrap();
+    (old, dir.join("config/heighliner/config.toml"))
+}
+
 #[test]
-fn writing_makes_the_files_directory() {
+fn preparing_the_default_makes_its_directory_private() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config/heighliner/config.toml");
-    file(&path).create(&Declared::default()).unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), HEADER);
-    let mode = fs::metadata(path.parent().unwrap())
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o700);
+    prepare_default(&path, &dir.path().join("state/config.toml")).unwrap();
+    for dir in [
+        dir.path().join("config"),
+        dir.path().join("config/heighliner"),
+    ] {
+        let mode = fs::metadata(dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+    assert!(!path.exists());
 }
 
 #[test]
 fn the_old_default_is_moved_to_the_new() {
     let dir = tempfile::tempdir().unwrap();
-    let old = dir.path().join("state/config.toml");
-    let new = dir.path().join("config/heighliner/config.toml");
-    // Nothing to move.
-    move_old_default(&old, &new).unwrap();
-    assert!(!new.exists());
-
-    fs::create_dir(dir.path().join("state")).unwrap();
-    fs::write(&old, "# mine\n").unwrap();
-    fs::set_permissions(&old, fs::Permissions::from_mode(0o600)).unwrap();
-    move_old_default(&old, &new).unwrap();
+    let (old, new) = old_and_new(dir.path());
+    prepare_default(&new, &old).unwrap();
     assert!(!old.exists());
     assert_eq!(fs::read_to_string(&new).unwrap(), "# mine\n");
     assert_eq!(
@@ -546,28 +550,48 @@ fn the_old_default_is_moved_to_the_new() {
 }
 
 #[test]
-fn the_old_default_stays_if_the_new_exists() {
+fn the_old_default_moves_through_a_dangling_symlink() {
     let dir = tempfile::tempdir().unwrap();
-    let old = dir.path().join("old.toml");
-    let new = dir.path().join("new.toml");
-    fs::write(&old, "# old\n").unwrap();
-    // Even a dangling symlink, which the daemon writes through.
-    symlink(dir.path().join("checkout/new.toml"), &new).unwrap();
-    move_old_default(&old, &new).unwrap();
-    assert_eq!(fs::read_to_string(&old).unwrap(), "# old\n");
+    let (old, new) = old_and_new(dir.path());
+    let checkout = dir.path().join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    symlink(checkout.join("node.toml"), &new).unwrap();
+    prepare_default(&new, &old).unwrap();
+    assert!(!old.exists());
     assert!(new.is_symlink());
+    assert_eq!(
+        fs::read_to_string(checkout.join("node.toml")).unwrap(),
+        "# mine\n"
+    );
 }
 
 #[test]
-fn an_old_default_symlink_moves_pointing_at_the_same_file() {
+fn the_old_default_stays_if_the_new_exists() {
     let dir = tempfile::tempdir().unwrap();
-    let old = dir.path().join("state/config.toml");
-    let new = dir.path().join("config/heighliner/config.toml");
-    fs::create_dir(dir.path().join("state")).unwrap();
-    fs::write(dir.path().join("mine.toml"), "# mine\n").unwrap();
-    symlink("../mine.toml", &old).unwrap();
-    move_old_default(&old, &new).unwrap();
-    assert!(!old.exists() && !old.is_symlink());
-    assert!(new.is_symlink());
+    let (old, new) = old_and_new(dir.path());
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::write(&new, "# new\n").unwrap();
+    prepare_default(&new, &old).unwrap();
+    assert_eq!(fs::read_to_string(&old).unwrap(), "# mine\n");
+    assert_eq!(fs::read_to_string(&new).unwrap(), "# new\n");
+
+    // Nor if the new is a link to it.
+    fs::remove_file(&new).unwrap();
+    symlink(&old, &new).unwrap();
+    prepare_default(&new, &old).unwrap();
     assert_eq!(fs::read_to_string(&new).unwrap(), "# mine\n");
+}
+
+#[test]
+fn an_old_default_symlink_isnt_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = old_and_new(dir.path());
+    let mine = dir.path().join("mine.toml");
+    fs::rename(&old, &mine).unwrap();
+    symlink(&mine, &old).unwrap();
+    let error = prepare_default(&new, &old).unwrap_err();
+    assert!(error.to_string().contains("is a symlink"), "{error}");
+    assert!(old.is_symlink());
+    assert!(!new.exists());
 }

@@ -38,7 +38,7 @@
 //! Edits keep the file's comments and ordering. A write resolves symlinks
 //! first, then writes a temporary file next to the target and renames it
 //! over the target, so the write is atomic and a symlinked file stays a
-//! symlink. It makes the target's directory if it's missing.
+//! symlink.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -46,7 +46,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::num::NonZeroU32;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -57,8 +57,27 @@ use crate::config::Change;
 use crate::model::{AbsPath, ExcludePattern, ItemId, Replica, Role};
 use crate::tv::{Tv, TvName};
 
-/// The file's name in its default directory.
+/// The file's name in its default directory, heighliner's XDG config
+/// directory.
 pub const DEFAULT_NAME: &str = "config.toml";
+
+/// Where a daemon's config file is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Location {
+    /// A path given for it.
+    Given(PathBuf),
+    /// The default path, from [`default_path`], which the daemon prepares
+    /// with [`prepare_default`].
+    Default(PathBuf),
+}
+
+impl Location {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Given(path) | Self::Default(path) => path,
+        }
+    }
+}
 
 /// Where the daemon's user's config file is unless another is given:
 /// heighliner/config.toml in `xdg_config_home`, or in `home`'s .config if
@@ -70,65 +89,61 @@ pub fn default_path(xdg_config_home: Option<OsString>, home: Option<OsString>) -
     Some(dir.join("heighliner").join(DEFAULT_NAME))
 }
 
-/// Moves the file at `old`, where an earlier version kept the config file
-/// by default, to `new`, unless something is already there. A symlink
-/// moves as a symlink to the same file.
-// TODO: remove once no Node still has a config file at the state
-// directory's config.toml, the default before $XDG_CONFIG_HOME's.
-pub fn move_old_default(old: &Path, new: &Path) -> io::Result<()> {
+/// Where earlier versions kept the config file by default: config.toml in
+/// the state directory.
+// TODO: remove, with the move in `prepare_default`, once no Node still
+// has a config file there.
+pub fn old_default(state_dir: &Path) -> PathBuf {
+    state_dir.join("config.toml")
+}
+
+/// Makes the directory of `path`, the default config file, private to the
+/// user as the XDG Base Directory spec asks, if it's missing. Then moves
+/// the file at `old`, the earlier default, to `path`, or to what `path`
+/// links to, unless something is already there.
+pub fn prepare_default(path: &Path, old: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
     let metadata = match fs::symlink_metadata(old) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    match fs::symlink_metadata(new) {
-        Ok(_) => {
-            tracing::warn!(
-                old = %old.display(),
-                new = %new.display(),
-                "the config file's old default place still holds one, which heighliner no longer reads; move anything it declares that the new one lacks, such as TVs, then delete it"
-            );
+    if metadata.is_symlink() {
+        return Err(io::Error::other(format!(
+            "{} is a symlink; move it to {} by hand",
+            old.display(),
+            path.display()
+        )));
+    }
+    let target = resolve(path)?;
+    let mode = metadata.permissions().mode() & 0o7777;
+    match crate::atomic::create(&target, &fs::read(old)?, mode) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let current = fs::metadata(&target)?;
+            if (current.dev(), current.ino()) != (metadata.dev(), metadata.ino()) {
+                tracing::warn!(
+                    old = %old.display(),
+                    path = %path.display(),
+                    "heighliner no longer reads its config file's earlier default place, which still holds one; move anything it declares that the config file lacks, such as TVs, then delete it"
+                );
+            }
             return Ok(());
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    create_parent(new)?;
-    if metadata.is_symlink() {
-        // Made anew, as a relative target would point elsewhere from `new`.
-        let target = fs::read_link(old)?;
-        let target = old.parent().map_or(target.clone(), |dir| dir.join(target));
-        std::os::unix::fs::symlink(target, new)?;
-        fs::remove_file(old)?;
-    } else {
-        match fs::rename(old, new) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                let mode = metadata.permissions().mode() & 0o7777;
-                crate::atomic::write(new, &fs::read(old)?, mode)?;
-                fs::remove_file(old)?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    fs::remove_file(old)?;
     tracing::info!(
         old = %old.display(),
-        new = %new.display(),
-        "moved the config file from its old default place"
+        path = %path.display(),
+        "moved the config file from its earlier default place"
     );
     Ok(())
-}
-
-/// Makes the directory `path` is in, and the ones above it, if missing,
-/// private to the user as the XDG Base Directory spec asks.
-fn create_parent(path: &Path) -> io::Result<()> {
-    match path.parent() {
-        Some(dir) => fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir),
-        None => Ok(()),
-    }
 }
 
 /// What a file the daemon writes anew starts with.
@@ -491,7 +506,6 @@ impl ConfigFile {
             source,
         })?;
         let write = || {
-            create_parent(&target)?;
             // The target's permissions, or readable by all for a new file.
             let mode = match fs::metadata(&target) {
                 Ok(metadata) => metadata.permissions().mode() & 0o7777,

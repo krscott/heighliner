@@ -121,6 +121,12 @@ pub enum Error {
     StateLocked {
         path: PathBuf,
     },
+    /// The default config file's directory couldn't be made, or the file
+    /// at its earlier default place couldn't be moved there.
+    DefaultConfigFile {
+        path: PathBuf,
+        source: io::Error,
+    },
     /// The file with Syncthing's API key can't be read or used.
     ApiKey {
         path: PathBuf,
@@ -186,6 +192,11 @@ impl fmt::Display for Error {
             Self::StateLocked { path } => {
                 write!(f, "another heighliner daemon is using {}", path.display())
             }
+            Self::DefaultConfigFile { path, source } => write!(
+                f,
+                "can't set up the config file at {}: {source}; give --config-file (services.heighliner.configFile on NixOS) to keep it elsewhere",
+                path.display()
+            ),
             Self::ApiKey { path, reason } => write!(
                 f,
                 "can't use Syncthing's API key from {}: {reason}",
@@ -211,9 +222,10 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Tailscale(error) => Some(error),
-            Self::State { source, .. } | Self::Listen { source, .. } | Self::Signals(source) => {
-                Some(source)
-            }
+            Self::State { source, .. }
+            | Self::DefaultConfigFile { source, .. }
+            | Self::Listen { source, .. }
+            | Self::Signals(source) => Some(source),
             Self::StateDecode { source, .. } => Some(source),
             Self::Serve(error) => Some(error),
             Self::StateFormat { .. }
@@ -538,12 +550,12 @@ impl Replicas {
 
 impl<T: LocalApi + Clone> Daemon<T> {
     /// Opens the state in `state_dir`, creating it if needed, for this
-    /// device, with the config file at `config_file`. Fails if another
-    /// daemon uses the state.
+    /// device, with the config file at `config_file`, prepared first if
+    /// it's the default. Fails if another daemon uses the state.
     pub async fn open_with(
         api: T,
         state_dir: &Path,
-        config_file: PathBuf,
+        config_file: config_file::Location,
         port: u16,
     ) -> Result<Self, Error> {
         let tailnet = api.status().await?;
@@ -563,13 +575,25 @@ impl<T: LocalApi + Clone> Daemon<T> {
             }
             Err(fs::TryLockError::Error(source)) => return Err(state_error(&lock_file)(source)),
         }
+        // Under the lock, so the file isn't moved from under another daemon.
+        if let config_file::Location::Default(path) = &config_file {
+            config_file::prepare_default(path, &config_file::old_default(state_dir)).map_err(
+                |source| Error::DefaultConfigFile {
+                    path: path.clone(),
+                    source,
+                },
+            )?;
+        }
         let state_file = state_dir.join(STATE_FILE);
         let (mut db, last_current) = load(&state_file, tailnet.me().id.clone(), tailnet.owner())?;
         // Count the state as it was opened as saved, so nothing is written
         // until it changes; a daemon that changed nothing writes no file.
         let saved = Mutex::new(snapshot(&db, tailnet.owner(), &last_current));
         let home = home(std::env::var("HOME").ok());
-        let declarations = Declarations::open(ConfigFile::new(config_file, home.clone()), &mut db);
+        let declarations = Declarations::open(
+            ConfigFile::new(config_file.path().to_owned(), home.clone()),
+            &mut db,
+        );
         let db = Arc::new(Mutex::new(db));
         let replicas = Arc::new(Mutex::new(Replicas {
             reconciled: None,
@@ -1187,7 +1211,7 @@ fn same_kind(a: &ReplicaState, b: &ReplicaState) -> bool {
 pub struct Options {
     pub state_dir: PathBuf,
     /// This Node's config file.
-    pub config_file: PathBuf,
+    pub config_file: config_file::Location,
     pub port: u16,
     pub tailscale_socket: PathBuf,
     pub pull_every: Duration,
@@ -1394,12 +1418,12 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
 async fn open_when_ready(
     api: Client,
     state_dir: &Path,
-    config_file: &Path,
+    config_file: &config_file::Location,
     port: u16,
 ) -> Result<Daemon<Client>, Error> {
     let mut delay = Duration::from_secs(1);
     loop {
-        match Daemon::open_with(api.clone(), state_dir, config_file.to_owned(), port).await {
+        match Daemon::open_with(api.clone(), state_dir, config_file.clone(), port).await {
             Err(error) if error.is_transient() => {
                 tracing::warn!(%error, "can't start yet; retrying in {}s", delay.as_secs());
                 tokio::time::sleep(delay).await;

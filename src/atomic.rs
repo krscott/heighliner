@@ -4,11 +4,29 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Replaces the file at `path` with `bytes`, with permissions `mode`, by
 /// writing a temporary file beside it and renaming that over it.
 pub(crate) fn write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let tmp = temporary(path, bytes, mode)?;
+    fs::rename(&tmp, path)?;
+    File::open(dir(path))?.sync_all()
+}
+
+/// Makes the file at `path`, with `bytes` and permissions `mode`, all at
+/// once, failing with [`io::ErrorKind::AlreadyExists`] if something is
+/// already there.
+pub(crate) fn create(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let tmp = temporary(path, bytes, mode)?;
+    let linked = fs::hard_link(&tmp, path);
+    fs::remove_file(&tmp)?;
+    linked?;
+    File::open(dir(path))?.sync_all()
+}
+
+/// A file beside `path` holding `bytes`, with permissions `mode`, synced.
+fn temporary(path: &Path, bytes: &[u8], mode: u32) -> io::Result<PathBuf> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::other("the path has no file name"))?;
@@ -31,8 +49,7 @@ pub(crate) fn write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     file.set_permissions(fs::Permissions::from_mode(mode))?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    fs::rename(&tmp, path)?;
-    File::open(dir(path))?.sync_all()
+    Ok(tmp)
 }
 
 /// The directory `path` is in.
@@ -65,5 +82,21 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn creating_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        create(&path, b"new", 0o600).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let error = create(&path, b"other", 0o600).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

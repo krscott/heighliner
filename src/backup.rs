@@ -637,6 +637,11 @@ impl Backup {
         for pattern in &self.sqlite {
             glob::Pattern::new(pattern.as_str())
                 .map_err(|error| format!("sqlite: {pattern} isn't a pattern: {error}"))?;
+            if pattern.as_str().contains("**") {
+                return Err(format!(
+                    "sqlite: {pattern}: ** isn't supported; give a pattern for each level of directories"
+                ));
+            }
         }
         if self.schedule.trim().is_empty() {
             return Err("schedule: it can't be blank".into());

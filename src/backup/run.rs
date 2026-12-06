@@ -121,8 +121,8 @@ impl Runner {
             Err(error) => return Err(error),
         };
         // Copies left by a run that was stopped with the daemon.
-        // Absolute, as restic's ls takes it.
-        let copies_dir = std::path::absolute(state_dir.join("sqlite"))?;
+        // As restic's ls names it: absolute, with no links or `..`.
+        let copies_dir = fs::canonicalize(state_dir)?.join("sqlite");
         sqlite::remove(&copies_dir)?;
         Ok(Self {
             password_file,
@@ -472,8 +472,8 @@ impl Runner {
         let output = self.restic(&repository, &args).await?;
         let missing = match output.status.code() {
             Some(0) => None,
-            Some(INCOMPLETE) => Some(tail(&output)),
-            _ => return Err(tail(&output)),
+            Some(INCOMPLETE) => Some(restic_tail(&output)),
+            _ => return Err(restic_tail(&output)),
         };
         let left_out = match staged {
             Some(staged) => self.copies_left_out(&repository, &output, staged).await,
@@ -729,19 +729,35 @@ async fn probe(addr: SocketAddr, path: &str) -> Result<bool, String> {
     }
 }
 
-/// The end of what a command wrote, errors last, with restic's JSON
-/// messages as text.
+/// The end of what a command wrote, errors last.
 pub(super) fn tail(output: &Output) -> String {
+    shorten(&format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
+}
+
+/// [`tail`] of restic run with `--json`, its messages as text.
+fn restic_tail(output: &Output) -> String {
     let (stdout, stderr) = (
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+    // restic reports a file it can't read both as it scans and as it
+    // reads, so each is kept once.
+    let mut said = BTreeSet::new();
     let text: Vec<String> = stdout
         .lines()
         .chain(stderr.lines())
         .filter_map(as_text)
+        .filter(|line| said.insert(line.clone()))
         .collect();
-    let text = text.join("\n");
+    shorten(&text.join("\n"))
+}
+
+/// The end of `text`, as much as is kept.
+fn shorten(text: &str) -> String {
     let text = text.trim();
     match text.char_indices().rev().nth(KEPT_OUTPUT) {
         Some((start, _)) => format!("…{}", &text[start..]),
@@ -1108,6 +1124,8 @@ mod tests {
             stderr: concat!(
                 r#"{"message_type":"error","error":{"message":"permission denied"},"item":"/a/b"}"#,
                 "\n",
+                r#"{"message_type":"error","error":{"message":"permission denied"},"item":"/a/b"}"#,
+                "\n",
                 r#"{"message_type":"exit_error","code":3,"message":"Warning: at least one source file could not be read"}"#,
                 "\nplain\n",
             )
@@ -1115,7 +1133,7 @@ mod tests {
             .to_vec(),
         };
         assert_eq!(
-            tail(&output),
+            restic_tail(&output),
             "/a/b: permission denied\nWarning: at least one source file could not be read\nplain"
         );
     }

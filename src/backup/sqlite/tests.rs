@@ -175,11 +175,16 @@ async fn only_databases_found_are_copied_each_once() {
     fs::create_dir(&locked).unwrap();
     drop(database(&locked.join("d.db"), 1));
     fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
-    let error = stage(&[abs(&locked.join("d.db"))], staged_dir.clone())
-        .await
-        .unwrap_err();
+    // Whether before a wildcard or after one.
+    let mut errors = Vec::new();
+    for pattern in [locked.join("d.db"), dir.path().join("*/d.db")] {
+        let staged = stage(&[abs(&pattern)], staged_dir.clone()).await;
+        errors.push(staged.unwrap_err());
+    }
     fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    assert!(error.contains("can't look for databases"), "{error}");
+    for error in errors {
+        assert!(error.contains("can't look for databases"), "{error}");
+    }
 
     // Something else matched fails, naming it.
     fs::write(app.join("notes.db"), "not a database").unwrap();

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -35,15 +35,17 @@ pub struct Staged {
     pub dir: PathBuf,
     /// Each copy made, by its path.
     pub copies: Vec<PathBuf>,
-    /// The paths the databases were found at, their real paths among them,
-    /// whether or not each was still there to copy.
+    /// The paths where a snapshot may meet the databases: each real path,
+    /// and each other path a pattern found one at that isn't a symlink
+    /// (which a snapshot takes as a link), whether or not each database was
+    /// still there to copy.
     live: BTreeSet<PathBuf>,
     stop: Arc<AtomicBool>,
 }
 
 impl Staged {
-    /// The databases' live files: each database, by each path it was found
-    /// at, and its side files.
+    /// The databases' live files: each database, by each path a snapshot
+    /// may meet it at, and its side files.
     fn live_files(&self) -> impl Iterator<Item = String> + '_ {
         self.live.iter().flat_map(|database| {
             let database = database.to_string_lossy();
@@ -101,7 +103,7 @@ pub async fn stage(patterns: &[AbsPath], dir: PathBuf) -> Result<Staged, String>
 }
 
 /// The copies made into `dir` of the databases matching `patterns`, and
-/// the paths the databases were found at.
+/// the paths where a snapshot may meet the databases.
 fn copy_all(
     patterns: &[AbsPath],
     dir: &Path,
@@ -120,44 +122,14 @@ fn copy_all(
 }
 
 /// The files matching `patterns`, each once, by its real path, leaving out
-/// SQLite's side files, which go with their database; and every path they
-/// were found at, real paths included, where a snapshot may meet them.
+/// SQLite's side files, which go with their database; and the paths where
+/// a snapshot may meet them, as [`Staged`] keeps them.
 fn find(patterns: &[AbsPath]) -> Result<(Vec<PathBuf>, BTreeSet<PathBuf>), String> {
-    let options = glob::MatchOptions {
-        require_literal_separator: true,
-        ..glob::MatchOptions::new()
-    };
     let mut seen = BTreeSet::new();
     let mut found = Vec::new();
     let mut live = BTreeSet::new();
     for pattern in patterns {
-        // Where glob can't look, it finds nothing, so that is told apart
-        // from nothing being there.
-        let fixed: PathBuf = Path::new(pattern.as_str())
-            .components()
-            .take_while(|part| {
-                let part = part.as_os_str().to_string_lossy();
-                glob::Pattern::escape(&part) == part
-            })
-            .collect();
-        match fs::metadata(&fixed) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                return Err(format!(
-                    "can't look for databases matching {pattern}: {}: {error}",
-                    fixed.display()
-                ));
-            }
-            _ => {}
-        }
-        let paths = glob::glob_with(pattern.as_str(), options)
-            .map_err(|error| format!("{pattern} isn't a pattern: {error}"))?;
-        for path in paths {
-            let path = path
-                .map_err(|error| format!("can't look for databases matching {pattern}: {error}"))?;
-            // A pattern such as `.*` matches `..`, which leads elsewhere.
-            if path.components().any(|part| part == Component::ParentDir) {
-                continue;
-            }
+        for path in matching(pattern)? {
             let looked_up =
                 fs::canonicalize(&path).and_then(|real| Ok((real, fs::metadata(&path)?)));
             let (real, metadata) = match looked_up {
@@ -188,6 +160,57 @@ fn find(patterns: &[AbsPath]) -> Result<(Vec<PathBuf>, BTreeSet<PathBuf>), Strin
     Ok((found, live))
 }
 
+/// The paths matching `pattern`, a name at a time, so that a directory
+/// on the way that can't be looked in fails the search, rather than
+/// hiding what may be in it.
+fn matching(pattern: &AbsPath) -> Result<Vec<PathBuf>, String> {
+    let cant = |path: &Path, error: io::Error| {
+        format!(
+            "can't look for databases matching {pattern}: {}: {error}",
+            path.display()
+        )
+    };
+    let absent = |error: &io::Error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    };
+    let mut paths = vec![PathBuf::from("/")];
+    for part in pattern.as_str().split('/').filter(|part| !part.is_empty()) {
+        let mut next = Vec::new();
+        for dir in &paths {
+            if glob::Pattern::escape(part) == part {
+                let path = dir.join(part);
+                match fs::symlink_metadata(&path) {
+                    Ok(_) => next.push(path),
+                    Err(error) if absent(&error) => {}
+                    Err(error) => return Err(cant(&path, error)),
+                }
+                continue;
+            }
+            let names = glob::Pattern::new(part)
+                .map_err(|error| format!("{pattern} isn't a pattern: {error}"))?;
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(error) if absent(&error) => continue,
+                Err(error) => return Err(cant(dir, error)),
+            };
+            let mut matched = Vec::new();
+            for entry in entries {
+                let name = entry.map_err(|error| cant(dir, error))?.file_name();
+                if names.matches(&name.to_string_lossy()) {
+                    matched.push(dir.join(name));
+                }
+            }
+            matched.sort();
+            next.extend(matched);
+        }
+        paths = next;
+    }
+    Ok(paths)
+}
+
 /// Copies the database at `database` to `to`, as it was at one moment,
 /// and says whether it did: it doesn't if the database is gone. One read
 /// transaction is held for the whole copy, so the copy doesn't start over
@@ -198,16 +221,16 @@ fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<bool, String> {
         tracing::info!(database = %shown, "a backup's database is gone, so it isn't copied");
         Ok(false)
     };
-    let source_metadata = match fs::metadata(database) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return gone(),
-        Err(error) => return Err(format!("can't open the database {shown}: {error}")),
-    };
     // Read-only, so a database deleted since it was found isn't made anew.
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let source = match Connection::open_with_flags(database, flags) {
         Ok(source) => source,
-        Err(_) if !database.exists() => return gone(),
+        Err(_)
+            if fs::symlink_metadata(database)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            return gone();
+        }
         Err(error) => return Err(format!("can't open the database {shown}: {error}")),
     };
     let read = |error: rusqlite::Error| {
@@ -251,9 +274,6 @@ fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<bool, String> {
         }
     }
     copy.close().map_err(|(_, error)| write(&error))?;
-    // Restored, it is as private as the database was.
-    let mode = source_metadata.permissions();
-    fs::set_permissions(to, mode).map_err(|error| write(&error))?;
     Ok(true)
 }
 

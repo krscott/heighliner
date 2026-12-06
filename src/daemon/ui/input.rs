@@ -168,7 +168,7 @@ async fn page<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
         RemoteInput::Ready(_) => {
             return any_page(
                 status,
-                api.port,
+                &api.here(),
                 place,
                 "KB/M",
                 StatusCode::OK,
@@ -189,7 +189,7 @@ async fn page<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
         p.callout { (why) }
         (other_pages(status, api.port))
     };
-    super::page(status, api.port, place, "KB/M", StatusCode::OK, main)
+    super::page(status, &api.here(), place, "KB/M", StatusCode::OK, main)
 }
 
 async fn socket<T: LocalApi + Clone>(

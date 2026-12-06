@@ -120,7 +120,8 @@ services.heighliner.remoteInput.enable = true;
 
 Then open KB/M from the Apps sidebar on that Node's UI: its touchpad and keys fill
 the screen. As on every page, the bar's menus switch to the same page on another
-Node and connect a Peripheral paired with this Node to it. The daemon types
+Node and connect a Peripheral paired with this Node to it; on a wide screen,
+the bar names the Peripheral connected to it. The daemon types
 text through a US keyboard layout, so set the desktop's layout to US, and it
 types only printable ASCII. It releases every button a page held when the
 page's connection drops. The option gives only heighliner's service

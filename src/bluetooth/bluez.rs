@@ -8,10 +8,10 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio::sync::Notify;
 use tokio::time::Instant;
-use zbus::fdo::ObjectManagerProxy;
+use zbus::fdo::{ManagedObjects, ObjectManagerProxy};
 use zbus::message::Type;
 use zbus::names::OwnedInterfaceName;
-use zbus::proxy::CacheProperties;
+use zbus::proxy::{CacheProperties, MethodFlags};
 use zbus::{Connection, MatchRule, MessageStream, ObjectPath, OwnedObjectPath, OwnedVariant};
 
 use super::{Address, Error, Paired};
@@ -36,6 +36,10 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long to wait after BlueZ signals a change for the rest of its burst,
 /// such as a scan's, before seeing what changed.
 const SETTLE: Duration = Duration::from_millis(500);
+
+/// How long after a failed read of the paired Peripherals to read them
+/// again, whether or not BlueZ signals a change.
+const REREAD: Duration = Duration::from_secs(5);
 
 /// How long connecting keeps trying while the Peripheral frees itself
 /// from the host it just left.
@@ -152,6 +156,8 @@ pub struct Bluez {
     connection: Connection,
     /// Held while pairing, which scans and serves the agent.
     pairing: Arc<tokio::sync::Mutex<()>>,
+    /// What [`Bluez::seen`] returns.
+    seen: Arc<std::sync::Mutex<Option<Vec<Paired>>>>,
 }
 
 /// An adapter, as BlueZ last listed it.
@@ -247,22 +253,36 @@ impl Bluez {
         Ok(Self {
             connection,
             pairing: Arc::default(),
+            seen: Arc::default(),
         })
     }
 
     /// Calls `changed` whenever this Node's paired Peripherals change, such
-    /// as one connecting, until the connection to the bus closes. Each burst
-    /// of BlueZ's signals is checked once it settles, so a scan's churn,
-    /// such as signal strengths, doesn't count.
+    /// as one connecting, until the connection to the bus closes, keeping
+    /// each read for [`Bluez::seen`]. Each burst of BlueZ's signals is
+    /// checked once it settles, so a scan's churn, such as signal
+    /// strengths, doesn't count. BlueZ stopping or starting counts too,
+    /// as does the watch ending, which leaves them unknown.
     pub async fn watch(&self, changed: impl Fn()) -> Result<(), Error> {
         let rule = MatchRule::builder()
             .msg_type(Type::Signal)
             .sender(SERVICE)
             .build()
             .map_err(Error::Bus)?;
-        let mut signals = MessageStream::for_match_rule(rule, &self.connection, None)
-            .await
+        let owner = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender("org.freedesktop.DBus")
+            .interface("org.freedesktop.DBus")
+            .member("NameOwnerChanged")
+            .add_arg(SERVICE)
+            .build()
             .map_err(Error::Bus)?;
+        let stream = |rule| MessageStream::for_match_rule(rule, &self.connection, None);
+        // The few owner changes first, so that BlueZ's many signals, such
+        // as a scan's, are read from as soon as they arrive.
+        let owners = stream(owner).await.map_err(Error::Bus)?;
+        let mut signals =
+            futures_util::stream::select(stream(rule).await.map_err(Error::Bus)?, owners);
         // The signals are read all along, so they never back up behind
         // the replies this Node's other calls wait for.
         let signalled = Notify::new();
@@ -272,26 +292,69 @@ impl Bluez {
             }
         };
         let check = async {
-            let mut last = self.paired().await.ok();
+            let mut last = None;
+            let mut failing = false;
             loop {
-                signalled.notified().await;
-                tokio::time::sleep(SETTLE).await;
-                // A failed read says nothing about what changed.
-                if let Ok(now) = self.paired().await
-                    && last.as_ref() != Some(&now)
-                {
-                    last = Some(now);
+                // Read without starting BlueZ, so that one stopped stays
+                // so. A read that fails counts as not knowing, and is
+                // tried again even if BlueZ signals nothing more.
+                let read = self.paired_with(MethodFlags::NO_AUTO_START).await;
+                let failed = read.is_err();
+                match &read {
+                    Err(error) if !failing => tracing::warn!(
+                        %error,
+                        "can't read this Node's Peripherals from BlueZ; retrying every {} s",
+                        REREAD.as_secs()
+                    ),
+                    Ok(_) if failing => {
+                        tracing::info!("reading this Node's Peripherals from BlueZ again")
+                    }
+                    _ => {}
+                }
+                failing = failed;
+                let now = read.unwrap_or(None);
+                if now != last {
+                    // Kept before the pages are told, which read it.
+                    self.see(now.clone());
+                    last = now;
                     changed();
                 }
+                if failed {
+                    let _ = tokio::time::timeout(REREAD, signalled.notified()).await;
+                } else {
+                    signalled.notified().await;
+                }
+                tokio::time::sleep(SETTLE).await;
             }
         };
-        tokio::select! {
+        let watched = tokio::select! {
             () = read => Ok(()),
             never = check => never,
-        }
+        };
+        self.see(None);
+        changed();
+        watched
+    }
+
+    /// Keeps `paired` for [`Bluez::seen`]: `None` if unknown, or if this
+    /// Node has no adapter.
+    fn see(&self, paired: Option<Vec<Paired>>) {
+        *self.seen.lock().unwrap() = paired;
+    }
+
+    /// The paired Peripherals as [`Bluez::watch`] last read them, without
+    /// asking BlueZ: `None` if unknown, such as while it isn't watching,
+    /// or if this Node has no adapter.
+    pub fn seen(&self) -> Option<Vec<Paired>> {
+        self.seen.lock().unwrap().clone()
     }
 
     async fn objects(&self) -> Result<Objects, Error> {
+        self.objects_with(MethodFlags::empty()).await
+    }
+
+    /// What BlueZ manages, asking it with `flags`.
+    async fn objects_with(&self, flags: MethodFlags) -> Result<Objects, Error> {
         let manager = ObjectManagerProxy::builder(&self.connection)
             .destination(SERVICE)
             .path("/")
@@ -299,7 +362,16 @@ impl Bluez {
             .build()
             .await
             .map_err(Error::Bus)?;
-        let managed = manager.get_managed_objects().await.map_err(fdo_error)?;
+        // Bounded here: unlike the proxy's own calls, a call with flags
+        // isn't held to the connection's method timeout.
+        let call = manager
+            .inner()
+            .call_with_flags("GetManagedObjects", flags, &());
+        let managed: ManagedObjects = tokio::time::timeout(CALL_TIMEOUT, call)
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(|error| fdo_error(error.into()))?
+            .expect("a reply, which only NO_REPLY_EXPECTED goes without");
         let mut adapters = Vec::new();
         let mut devices = Vec::new();
         let interface = |name: &str| OwnedInterfaceName::try_from(name).expect("a valid name");
@@ -345,7 +417,12 @@ impl Bluez {
     }
 
     pub async fn paired(&self) -> Result<Option<Vec<Paired>>, Error> {
-        let objects = match self.objects().await {
+        self.paired_with(MethodFlags::empty()).await
+    }
+
+    /// [`Bluez::paired`], asking BlueZ with `flags`.
+    async fn paired_with(&self, flags: MethodFlags) -> Result<Option<Vec<Paired>>, Error> {
+        let objects = match self.objects_with(flags).await {
             Ok(objects) => objects,
             Err(Error::NoAdapter) => return Ok(None),
             Err(error) => return Err(error),

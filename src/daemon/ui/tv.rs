@@ -109,7 +109,7 @@ async fn list<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     };
     page(
         &status,
-        api.port,
+        &api.here(),
         Place::app(App::Tv),
         "TV Remote",
         StatusCode::OK,
@@ -187,7 +187,7 @@ async fn remote<T: LocalApi + Clone>(
     match api.own_tv(&tv).await {
         Ok((name, _)) => any_page(
             &status,
-            api.port,
+            &api.here(),
             place,
             &format!("{name} · TV Remote"),
             StatusCode::OK,
@@ -200,7 +200,7 @@ async fn remote<T: LocalApi + Clone>(
                 p.callout { (refusal.1) }
                 p { a href=(PAGE) { "The Fleet's TVs" } }
             };
-            page(&status, api.port, place, "TV Remote", refusal.0, main)
+            page(&status, &api.here(), place, "TV Remote", refusal.0, main)
         }
     }
 }

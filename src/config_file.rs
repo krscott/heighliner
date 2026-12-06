@@ -24,6 +24,7 @@
 //! excludes = ["*.tmp"]               # optional; restic exclude patterns
 //! hook = "/run/current-system/sw/bin/dump-db" # optional; run before each
 //! schedule = "daily"                 # optional; a systemd calendar event
+//! keep = { daily = 30, monthly = 12 } # optional; "forever" keeps a level
 //! ```
 //!
 //! Edits keep the file's comments and ordering. A write resolves symlinks
@@ -42,7 +43,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
-use crate::backup::{Backup, BackupName, Destination};
+use crate::backup::{Backup, BackupName, Count, Destination, Keep};
 use crate::config::Change;
 use crate::model::{AbsPath, ExcludePattern, ItemId, Replica, Role};
 
@@ -146,6 +147,7 @@ struct BackupDeclaration {
     excludes: Vec<String>,
     hook: Option<String>,
     schedule: Option<String>,
+    keep: Option<Keep>,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +240,9 @@ impl ConfigFile {
             backup.hook = declaration.hook;
             if let Some(schedule) = declaration.schedule {
                 backup.schedule = schedule;
+            }
+            if let Some(keep) = declaration.keep {
+                backup.keep = keep;
             }
             backup
                 .check()
@@ -508,6 +513,17 @@ fn backup_declaration(backup: &Backup) -> Table {
     }
     if backup.schedule != crate::backup::DEFAULT_SCHEDULE {
         table.insert("schedule", value(backup.schedule.as_str()));
+    }
+    if backup.keep != Keep::default() {
+        let mut keep = toml_edit::InlineTable::new();
+        for (level, count) in backup.keep.levels() {
+            let count: toml_edit::Value = match count {
+                Count::Last(n) => i64::from(n.get()).into(),
+                Count::Forever => "forever".into(),
+            };
+            keep.insert(level, count);
+        }
+        table.insert("keep", value(keep));
     }
     table
 }

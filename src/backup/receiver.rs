@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
-use super::{REPOSITORY_MARKER, repository};
+use super::{Backup, BackupName, Destination, Keep, REPOSITORY_MARKER, repository};
 use crate::config::Config;
 use crate::model::{AbsPath, NodeId};
 use crate::tailscale::Identity;
@@ -37,23 +37,56 @@ const NODE_HEADER: &str = "x-heighliner-node";
 /// serves none.
 pub fn served(config: &Config, me: &NodeId, my_name: &str) -> BTreeMap<AbsPath, BTreeSet<NodeId>> {
     let mut served: BTreeMap<AbsPath, BTreeSet<NodeId>> = BTreeMap::new();
-    if config.departed.contains(me) {
-        return served;
-    }
-    let sources = config
-        .backups
-        .iter()
-        .filter(|(node, _)| !config.departed.contains(*node));
-    for (node, backups) in sources {
-        let destinations = backups.values().flat_map(|backup| &backup.destinations);
-        for destination in destinations.filter(|destination| destination.node == my_name) {
-            served
-                .entry(destination.path.clone())
-                .or_default()
-                .insert(node.clone());
-        }
+    for (node, _, _, destination) in sending(config, me, my_name) {
+        served
+            .entry(destination.path.clone())
+            .or_default()
+            .insert(node.clone());
     }
     served
+}
+
+/// The repositories this Node, `me`, named `my_name` on the tailnet, keeps
+/// Backups in, by their paths, with the retention each Backup sending
+/// there declares, as [`served`] serves them.
+pub fn kept(
+    config: &Config,
+    me: &NodeId,
+    my_name: &str,
+) -> BTreeMap<AbsPath, BTreeMap<BackupName, Keep>> {
+    let mut kept: BTreeMap<AbsPath, BTreeMap<BackupName, Keep>> = BTreeMap::new();
+    for (node, name, backup, destination) in sending(config, me, my_name) {
+        if let Ok(path) = AbsPath::new(destination.repository(node)) {
+            kept.entry(path)
+                .or_default()
+                .insert(name.clone(), backup.keep.clone());
+        }
+    }
+    kept
+}
+
+/// Each Backup that sends to `me`, named `my_name`, with its Node and the
+/// destination on `me`. A departed Node sends none, and a departed receiver
+/// receives none.
+fn sending<'a>(
+    config: &'a Config,
+    me: &NodeId,
+    my_name: &'a str,
+) -> impl Iterator<Item = (&'a NodeId, &'a BackupName, &'a Backup, &'a Destination)> {
+    let receives = !config.departed.contains(me);
+    config
+        .backups
+        .iter()
+        .filter(move |(node, _)| receives && !config.departed.contains(*node))
+        .flat_map(|(node, backups)| {
+            backups.iter().flat_map(move |(name, backup)| {
+                backup
+                    .destinations
+                    .iter()
+                    .map(move |destination| (node, name, backup, destination))
+            })
+        })
+        .filter(move |(.., destination)| destination.node == my_name)
 }
 
 /// The REST servers this Node runs, one per directory it serves.

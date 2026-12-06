@@ -1343,3 +1343,208 @@ async fn a_node_whose_state_was_lost_gets_its_replicas_back_from_the_others() {
             .contains_key(&b_node)
     );
 }
+
+#[test]
+fn backups_show_how_they_went_and_their_problems() {
+    use crate::backup::retention::RetentionRun;
+    use crate::backup::run::DestinationRun;
+    use crate::backup::{Backup, BackupName, BackupStates};
+
+    let node = |id: &str| NodeId::new(id).unwrap();
+    let (alpha, nas, gone, old, away) = (
+        node("n-alpha"),
+        node("n-nas"),
+        node("n-gone"),
+        node("n-old"),
+        node("n-away"),
+    );
+    let names = BTreeMap::from([
+        (alpha.clone(), "alpha".to_owned()),
+        (nas.clone(), "nas".to_owned()),
+        (old.clone(), "old".to_owned()),
+        (away.clone(), "away".to_owned()),
+    ]);
+    let name = |name: &str| BackupName::new(name).unwrap();
+    let backup = |destinations: &[&str]| {
+        let destinations = destinations.iter().map(|d| d.parse().unwrap()).collect();
+        Backup::new(vec![AbsPath::new("/a").unwrap()], destinations)
+    };
+    let mut config = Config::default();
+    config.backups.insert(
+        alpha.clone(),
+        BTreeMap::from([
+            (name("docs"), backup(&["nas:/b", "alpha:/local"])),
+            (name("first"), backup(&["nas:/b"])),
+            (name("local"), backup(&["alpha:/local"])),
+            (name("new"), backup(&["nas:/b"])),
+            (name("slow"), backup(&["nas:/b"])),
+            (name("stale"), backup(&["nas:/b"])),
+        ]),
+    );
+    for node in [&old, &away] {
+        config.backups.insert(
+            node.clone(),
+            BTreeMap::from([(name("docs"), backup(&["nas:/b"]))]),
+        );
+    }
+    config.backups.insert(
+        gone.clone(),
+        BTreeMap::from([(name("docs"), backup(&["nas:/b"]))]),
+    );
+    config.departed.insert(gone.clone());
+
+    let hour = std::time::Duration::from_secs(60 * 60);
+    let at = Timestamp::from_millis(1_000_000_000);
+    let now = at.saturating_add(48 * hour);
+    let ok = DestinationRun {
+        at,
+        error: None,
+        missing: None,
+        failures: 0,
+        snapshot_at: Some(at),
+        next_due: Some(at.saturating_add(hour)),
+    };
+    let failed = DestinationRun {
+        error: Some("the receiver refused".into()),
+        failures: 2,
+        ..ok.clone()
+    };
+    // Its next snapshot was due 23 hours ago, but it is tried again.
+    let slow = DestinationRun {
+        at: now,
+        failures: 1,
+        next_due: Some(at.saturating_add(25 * hour)),
+        ..failed.clone()
+    };
+    // Its first try failed, as often before the receiver has heard of it.
+    let first = DestinationRun {
+        at: now,
+        failures: 1,
+        snapshot_at: None,
+        next_due: None,
+        ..failed.clone()
+    };
+    let mine = BackupStates {
+        runs: BTreeMap::from([
+            (
+                name("docs"),
+                BTreeMap::from([
+                    ("nas:/b".parse().unwrap(), failed.clone()),
+                    ("alpha:/local".parse().unwrap(), ok.clone()),
+                ]),
+            ),
+            (
+                name("first"),
+                BTreeMap::from([("nas:/b".parse().unwrap(), first)]),
+            ),
+            (
+                name("local"),
+                BTreeMap::from([("alpha:/local".parse().unwrap(), ok.clone())]),
+            ),
+            (
+                name("slow"),
+                BTreeMap::from([("nas:/b".parse().unwrap(), slow)]),
+            ),
+            (
+                name("stale"),
+                BTreeMap::from([("nas:/b".parse().unwrap(), ok.clone())]),
+            ),
+        ]),
+        unscheduled: BTreeMap::from([(name("new"), "schedule \"x\" isn't one".into())]),
+        retention: BTreeMap::new(),
+    };
+    let mut remote = Remote::default();
+    let nas_states = protocol::NodeStates {
+        states: BTreeMap::new(),
+        backups: Some(BackupStates {
+            retention: BTreeMap::from([(
+                AbsPath::new("/b/n-alpha").unwrap(),
+                RetentionRun {
+                    at,
+                    error: Some("permission denied".into()),
+                    failures: 1,
+                },
+            )]),
+            ..BackupStates::default()
+        }),
+    };
+    remote.states.insert(nas.clone(), (at, nas_states));
+    // A Node of a version that doesn't say how its Backups go.
+    remote
+        .states
+        .insert(old.clone(), (at, protocol::NodeStates::default()));
+    // A Node that is off, whose snapshot was recent when it was last read.
+    let away_states = protocol::NodeStates {
+        states: BTreeMap::new(),
+        backups: Some(BackupStates {
+            runs: BTreeMap::from([(
+                name("docs"),
+                BTreeMap::from([("nas:/b".parse().unwrap(), ok.clone())]),
+            )]),
+            ..BackupStates::default()
+        }),
+    };
+    remote.states.insert(away.clone(), (at, away_states));
+
+    let (backups, problems) =
+        api::backup_status(&config, &alpha, Some(&mine), &remote, &names, now);
+    assert_eq!(
+        problems,
+        [
+            "backup docs on alpha couldn't take a snapshot at nas:/b (2 tries in a row): the receiver refused",
+            "backup docs on alpha has no recent snapshot on another Node",
+            "backup local on alpha keeps its snapshots only on alpha, so they'd be lost with it; add a destination on another Node",
+            "backup new on alpha can't run: schedule \"x\" isn't one",
+            "backup stale on alpha has no recent snapshot on another Node",
+            "nas couldn't apply retention in /b/n-alpha: permission denied",
+        ]
+    );
+    // Every Backup is shown, a departed Node's too, with no problem.
+    let shown: Vec<(&str, &str)> = backups
+        .iter()
+        .map(|backup| (backup.node.as_str(), backup.name.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("n-gone", "docs"),
+            ("n-alpha", "docs"),
+            ("n-alpha", "first"),
+            ("n-alpha", "local"),
+            ("n-alpha", "new"),
+            ("n-alpha", "slow"),
+            ("n-alpha", "stale"),
+            ("n-away", "docs"),
+            ("n-old", "docs"),
+        ]
+    );
+    let docs = &backups[1];
+    assert_eq!(docs.read_at, None);
+    assert!(docs.reported);
+    assert_eq!(docs.destinations[0].run, Some(failed));
+    assert!(docs.destinations[0].off_node);
+    assert!(!docs.destinations[1].off_node);
+    assert_eq!(
+        docs.destinations[0]
+            .retention
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref(),
+        Some("permission denied")
+    );
+    assert!(backups[0].departed);
+    let unsaid = &backups[8];
+    assert_eq!((unsaid.read_at, unsaid.reported), (Some(at), false));
+
+    // Another Node's Backups are shown as last read, and a Node never read
+    // makes no problem.
+    let (backups, problems) = api::backup_status(&config, &nas, None, &remote, &names, now);
+    assert_eq!(
+        problems,
+        ["nas couldn't apply retention in /b/n-alpha: permission denied"]
+    );
+    assert_eq!(backups[1].read_at, None);
+    assert!(!backups[1].reported);
+    assert_eq!(backups[1].destinations[0].run, None);
+}

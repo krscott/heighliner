@@ -411,6 +411,54 @@ pub fn format_status(status: &Status) -> String {
             out.push('\n');
         }
     }
+    if !status.backups.is_empty() {
+        out.push_str("Backups:\n");
+    }
+    for backup in &status.backups {
+        let node = backup.node_name.as_deref().unwrap_or(backup.node.as_str());
+        let mut flags = String::new();
+        if backup.departed {
+            flags.push_str(", departed");
+        }
+        if backup.unscheduled.is_some() {
+            flags.push_str(", can't run");
+        }
+        if let Some(at) = backup.read_at {
+            flags.push_str(&format!(", as of {at}"));
+        }
+        out.push_str(&format!(
+            "  {} on {node} ({}; keeps {}{flags})\n    {}\n",
+            backup.name,
+            backup.schedule,
+            backup.keep,
+            backup.paths.join(" ")
+        ));
+        for shown in &backup.destinations {
+            let state = match &shown.run {
+                None if !backup.reported => "unknown".to_owned(),
+                None => "not tried yet".to_owned(),
+                Some(run) => {
+                    let mut state = match (&run.error, &run.missing) {
+                        (Some(_), _) => format!("failed at {}", run.at),
+                        (None, Some(_)) => format!("snapshot missing files at {}", run.at),
+                        (None, None) => format!("snapshot at {}", run.at),
+                    };
+                    if run.failures > 1 {
+                        state.push_str(&format!(", {} tries in a row", run.failures));
+                    }
+                    if let (Some(_), Some(at)) = (&run.error, run.snapshot_at) {
+                        state.push_str(&format!("; last snapshot at {at}"));
+                    }
+                    state
+                }
+            };
+            let retention = match &shown.retention {
+                Some(run) if run.error.is_some() => "; retention failed",
+                _ => "",
+            };
+            out.push_str(&format!("    {}: {state}{retention}\n", shown.destination));
+        }
+    }
     if !status.nodes.is_empty() {
         out.push_str("Nodes:\n");
     }

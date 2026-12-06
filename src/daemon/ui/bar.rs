@@ -23,8 +23,9 @@ use crate::tailscale::LocalApi;
 pub(super) const PERIPHERAL_MENU: &str = "/ui/peripheral-menu";
 
 /// The Apps sidebar's contents with each app's alerts counted, fetched
-/// each time it opens, or once per page where a wide screen keeps it open,
-/// since reading the Data Conflicts can take seconds.
+/// each time it opens, or, where a wide screen keeps it open, as the page
+/// loads or the screen widens, since reading the Data Conflicts can take
+/// seconds.
 pub(super) const APP_MENU: &str = "/ui/app-menu";
 
 pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {

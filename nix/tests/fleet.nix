@@ -53,12 +53,14 @@ pkgs.testers.runNixOSTest {
     };
     beta = {
       imports = [ node ];
-      # A symlink into a checkout of the user's configuration, which
-      # doesn't hold the file yet.
-      services.heighliner.configFile = "/home/alice/heighliner.toml";
+      # The default config file is a symlink into a checkout of the user's
+      # configuration, which doesn't hold the file yet, as Home Manager
+      # would link it.
       systemd.tmpfiles.rules = [
         "d /home/alice/fleet 0755 alice users -"
-        "L+ /home/alice/heighliner.toml - - - - /home/alice/fleet/beta.toml"
+        "d /home/alice/.config 0700 alice users -"
+        "d /home/alice/.config/heighliner 0700 alice users -"
+        "L+ /home/alice/.config/heighliner/config.toml - - - - /home/alice/fleet/beta.toml"
         # Made at boot, as alpha's /srv/local is.
         "d /srv/backups 0700 alice users -"
       ];
@@ -128,9 +130,11 @@ pkgs.testers.runNixOSTest {
     beta_ip = beta.succeed("tailscale ip -4").strip()
     for machine in [alpha, beta]:
         machine.wait_until_succeeds("journalctl -u heighliner.service | grep -q 'serving the Node protocol'")
+    # The default config file's directory, made at start.
+    alpha.succeed("test \"$(stat -c '%U %a' /home/alice/.config/heighliner)\" = 'alice 700'")
     # Written after the first pull round, before which a Node started
     # without its config file refuses edits of its replicas.
-    alpha.wait_until_succeeds("test -e /var/lib/heighliner/config.toml", timeout=60)
+    alpha.wait_until_succeeds("test -e /home/alice/.config/heighliner/config.toml", timeout=60)
     beta.wait_until_succeeds("test -e /home/alice/fleet/beta.toml", timeout=60)
 
     with subtest("Syncthing listens only on the tailnet"):
@@ -151,14 +155,14 @@ pkgs.testers.runNixOSTest {
         assert beta.succeed("stat -c %U /home/alice/docs/hello.txt").strip() == "alice"
 
     with subtest("Each Node's config file declares its replicas"):
-        alpha.succeed("grep -qF 'path = \"/home/alice/docs\"' /var/lib/heighliner/config.toml")
-        beta.succeed("test -L /home/alice/heighliner.toml")
+        alpha.succeed("grep -qF 'path = \"/home/alice/docs\"' /home/alice/.config/heighliner/config.toml")
+        beta.succeed("test -L /home/alice/.config/heighliner/config.toml")
         beta.succeed("grep -qF 'path = \"/home/alice/docs\"' /home/alice/fleet/beta.toml")
 
     with subtest("Another Node's replica is edited in its config file"):
         as_alice(alpha, "heighliner pause docs beta")
         beta.succeed("grep -qx 'paused = true' /home/alice/fleet/beta.toml")
-        beta.succeed("test -L /home/alice/heighliner.toml")
+        beta.succeed("test -L /home/alice/.config/heighliner/config.toml")
         assert beta.succeed("stat -c %U /home/alice/fleet/beta.toml").strip() == "alice"
         status = as_alice(alpha, "heighliner status")
         assert "beta:/home/alice/docs peer, paused" in status, status
@@ -243,7 +247,7 @@ pkgs.testers.runNixOSTest {
             alpha,
             "printf '%s\\n' '[backups.docs]' 'paths = [\"~/docs\"]'"
             " 'destinations = [\"beta:/srv/backups\", \"alpha:/srv/local\"]'"
-            " >>/var/lib/heighliner/config.toml",
+            " >>/home/alice/.config/heighliner/config.toml",
         )
         alpha_id = json.loads(alpha.succeed("tailscale status --json"))["Self"]["ID"]
         repository = f"/srv/backups/{alpha_id}"
@@ -288,7 +292,7 @@ pkgs.testers.runNixOSTest {
         )
         snapshots = f"{restic} -r {repository} snapshots --json | grep -o '\"id\":' | wc -l"
         assert int(beta.succeed(snapshots)) >= 2
-        as_alice(alpha, "echo 'keep = { last = 1 }' >>/var/lib/heighliner/config.toml")
+        as_alice(alpha, "echo 'keep = { last = 1 }' >>/home/alice/.config/heighliner/config.toml")
         beta.wait_until_succeeds(f"test $({snapshots}) = 1", timeout=180)
         # Every Node's status shows the Backup, with no problem.
         for machine in [alpha, beta]:

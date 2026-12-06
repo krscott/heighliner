@@ -144,23 +144,26 @@ in
     };
 
     configFile = lib.mkOption {
-      type = lib.types.strMatching "/.+";
-      default = "${stateDir}/config.toml";
+      type = lib.types.nullOr (lib.types.strMatching "/.+");
+      default = null;
       example = "/home/alice/fleet/laptop.toml";
       description = ''
-        This Node's config file: the TOML file declaring the replicas it
-        holds and its backups, which is the source of truth for them. If
-        it doesn't exist when the daemon starts, the daemon writes it
-        after its first pull of the other Nodes' records, from them and
-        its saved state. The daemon rereads it when it changes, and edits
-        it when the web UI or CLI changes them, keeping its comments.
+        This Node's config file: the TOML file declaring the replicas it holds
+        and its backups, which is the source of truth for them. If null, it's
+        ~/.config/heighliner/config.toml in the user's home; the daemon makes
+        that directory at start if it's missing, so the home must then be
+        writable. If the file doesn't exist when the daemon starts, the
+        daemon writes it after its first pull of the other Nodes' records,
+        from them and its saved state. The daemon rereads it when it
+        changes, and edits it when the web UI or CLI changes them, keeping
+        its comments.
 
         It may be a symlink, for example into a checkout of your
-        configuration; edits replace what it points to by writing a new
-        file beside it and renaming that over it. So the user must be able
-        to write the file and the directory it's in, which rules out /etc
-        and /usr, read-only to the daemon. Give it as a string, not a Nix
-        path, which would be copied into the read-only Nix store.
+        configuration; edits replace what it points to by writing a new file
+        beside it and renaming that over it. So the user must be able to write
+        the file and the directory it's in, which rules out /etc and /usr,
+        read-only to the daemon. Give it as a string, not a Nix path, which
+        would be copied into the read-only Nix store.
       '';
     };
 
@@ -266,6 +269,15 @@ in
     systemd.services.heighliner = {
       description = "heighliner";
       wantedBy = [ "multi-user.target" ];
+      # The config file may be on a mount, as a home may be.
+      unitConfig.RequiresMountsFor = [
+        (
+          if cfg.configFile == null then
+            "${config.users.users.${cfg.user}.home}/.config/heighliner/config.toml"
+          else
+            cfg.configFile
+        )
+      ];
       wants = [
         "heighliner-syncthing.service"
         "tailscaled.service"
@@ -291,8 +303,6 @@ in
               "daemon"
               "--state-dir"
               stateDir
-              "--config-file"
-              cfg.configFile
               "--pull-every"
               cfg.pullEvery
               "--retention-days"
@@ -303,6 +313,10 @@ in
               apiKeyFile
               "--backup-port"
               cfg.backups.port
+            ]
+            ++ lib.optionals (cfg.configFile != null) [
+              "--config-file"
+              cfg.configFile
             ]
             ++ lib.optionals (cfg.backups.passwordFile != null) [
               "--backup-password-file"

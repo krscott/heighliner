@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use heighliner::daemon::{self, DEFAULT_PORT};
 use heighliner::tailscale::{self, DEFAULT_SOCKET};
 use heighliner::tv::{Action, Button, TvName};
-use heighliner::{api, cli};
+use heighliner::{api, cli, config_file};
 
 /// A control plane for a Tailscale fleet: keeps directories replicated with
 /// Syncthing, moves Bluetooth Peripherals between Nodes, and takes Remote
@@ -41,10 +41,13 @@ enum Command {
         #[arg(long, default_value = "/var/lib/heighliner")]
         state_dir: PathBuf,
         /// The TOML file declaring this Node's Replicas and Backups, which
-        /// the daemon writes edits to and follows when it changes;
-        /// config.toml in the state directory if not given. Written from
-        /// the Node's records after the first pull round if it doesn't
-        /// exist.
+        /// the daemon writes edits to and follows when it changes. If not
+        /// given, $XDG_CONFIG_HOME/heighliner/config.toml, or
+        /// ~/.config/heighliner/config.toml if XDG_CONFIG_HOME isn't an
+        /// absolute path, whose directory the daemon makes. Written
+        /// from the Node's records after the first pull round if it
+        /// doesn't exist. Daemons run as the same user each need their
+        /// own.
         #[arg(long)]
         config_file: Option<PathBuf>,
         /// Seconds between pulls of the other Nodes' records.
@@ -255,25 +258,26 @@ fn main() -> ExitCode {
             remote_input,
             backup_port,
             backup_password_file,
-        } => run_daemon(daemon::Options {
-            config_file: config_file
-                .unwrap_or_else(|| state_dir.join(heighliner::config_file::DEFAULT_NAME)),
-            state_dir,
-            port,
-            tailscale_socket,
-            pull_every: Duration::from_secs(pull_every),
-            retention: Duration::from_secs(retention_days * 24 * 60 * 60),
-            syncthing: syncthing_socket.zip(syncthing_api_key_file).map(
-                |(socket, api_key_file)| daemon::SyncthingOptions {
-                    socket,
-                    api_key_file,
-                },
-            ),
-            remote_input,
-            backup_port,
-            backup_password_file,
-        })
-        .map_err(|error| error.to_string()),
+        } => daemon_config_file(config_file).and_then(|config_file| {
+            run_daemon(daemon::Options {
+                config_file,
+                state_dir,
+                port,
+                tailscale_socket,
+                pull_every: Duration::from_secs(pull_every),
+                retention: Duration::from_secs(retention_days * 24 * 60 * 60),
+                syncthing: syncthing_socket.zip(syncthing_api_key_file).map(
+                    |(socket, api_key_file)| daemon::SyncthingOptions {
+                        socket,
+                        api_key_file,
+                    },
+                ),
+                remote_input,
+                backup_port,
+                backup_password_file,
+            })
+            .map_err(|error| error.to_string())
+        }),
         command => runtime().block_on(run_command(command, port, tailscale_socket, on)),
     };
     match result {
@@ -492,6 +496,27 @@ fn open_browser(url: &str) -> bool {
         .arg(url)
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// The config file the daemon was given, or else the default one, whose
+/// directory it makes if it's missing.
+fn daemon_config_file(given: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(path) = given {
+        return Ok(path);
+    }
+    let path = config_file::default_path(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+    .ok_or("can't place the config file: neither XDG_CONFIG_HOME nor HOME is an absolute path; give --config-file")?;
+    let dir = path.parent().expect("the default path is in a directory");
+    config_file::make_default_dir(dir).map_err(|error| {
+        format!(
+            "can't make {}, the default config file's directory: {error}; give --config-file (services.heighliner.configFile on NixOS) to keep it elsewhere",
+            dir.display()
+        )
+    })?;
+    Ok(path)
 }
 
 fn run_daemon(options: daemon::Options) -> Result<(), daemon::Error> {

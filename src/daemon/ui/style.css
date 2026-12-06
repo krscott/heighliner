@@ -398,6 +398,19 @@ form.stack button {
   border-color: transparent;
 }
 
+/* The logo fills less of its square than the icons do of theirs. */
+.bar .logo img {
+  width: 1.5rem;
+  height: 1.5rem;
+}
+
+/* The logo, which leads Home, gives up its room on a narrow screen. */
+@media not (min-width: 40rem) {
+  .bar .logo {
+    display: none;
+  }
+}
+
 /* Whether the page hears its Node's daemon: a ring while connecting, a
    dot once connected, and a cross once lost. */
 .connection {

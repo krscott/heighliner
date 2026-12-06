@@ -1,6 +1,6 @@
 //! The bar atop every page: the Apps sidebar, or Back on a page within an
-//! app, the app's name, the Node switcher, the connection's state, the
-//! Peripherals menu and Fullscreen. `ui/bar.js` works its buttons and
+//! app, the logo, the app's name, the Node switcher, the connection's
+//! state, the Peripherals menu and Fullscreen. `ui/bar.js` works its buttons and
 //! shows the state of the connection the page's own script keeps.
 
 use axum::Router;
@@ -11,8 +11,8 @@ use axum::routing::get;
 use maud::{Markup, html};
 
 use super::actions;
-use super::{CONFLICTS, ITEMS, PERIPHERALS, input, node_name, other_nodes, respond};
-use crate::api::{self, BluetoothState, Peripherals, Status};
+use super::{CONFLICTS, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes, respond};
+use crate::api::{self, Peripherals, Status};
 use crate::daemon::api::Api;
 use crate::model::NodeId;
 use crate::tailscale::LocalApi;
@@ -256,6 +256,10 @@ pub(super) fn bar(status: &Status, here: &Here, place: Place) -> Markup {
                     (icon(BACK)) span.label { "Back" }
                 },
             }
+            // Shown where the bar has room for it.
+            a.logo.icon-button href=(App::Home.href()) title=(App::Home.name()) {
+                img src=(LOGO) alt="";
+            }
             span.app { (app.name()) }
             button.host type="button" popovertarget="nodes" title="Switch Node" {
                 span { (node_name(status, &status.node)) }
@@ -350,7 +354,7 @@ fn node_menu(status: &Status, port: u16, path: &str) -> Markup {
 /// connect it here unless it is, which disconnects it from the others,
 /// and, hidden, the bar's Peripherals button's label and title as just
 /// read, which bar.js takes.
-fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
+pub(super) fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
     let here: Vec<_> = view
         .peripherals
         .iter()
@@ -359,28 +363,20 @@ fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
             Some((peripheral, on))
         })
         .collect();
-    let state = view
+    let problem = view
         .nodes
         .iter()
         .find(|node| node.node == *me)
-        .map(|node| &node.bluetooth);
-    let problem = state.and_then(BluetoothState::problem);
-    // Only where it is known what is connected here.
-    let connected = matches!(
-        state,
-        Some(BluetoothState::Ready | BluetoothState::NoAdapter)
-    )
-    .then(|| {
-        Connected::new(
-            here.iter()
-                .filter(|(_, on)| on.connected)
-                .map(|(_, on)| on.alias.clone()),
-        )
-    });
+        .and_then(|node| node.bluetooth.problem());
+    // None if this Node couldn't list them, which the bar says as it does
+    // when nothing is connected.
+    let connected = Connected::new(
+        here.iter()
+            .filter(|(_, on)| on.connected)
+            .map(|(_, on)| on.alias.clone()),
+    );
     html! {
-        @if let Some(connected) = connected {
-            span #connected-here hidden title=(connected.title()) { (connected.label()) }
-        }
+        span #connected-here hidden title=(connected.title()) { (connected.label()) }
         @if let Some(problem) = problem {
             p.note { "This Node " (problem) "." }
         } @else if here.is_empty() {

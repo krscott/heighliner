@@ -49,8 +49,11 @@ const SETTLE: Duration = Duration::from_millis(500);
 /// ages they show stay right.
 const TICK: Duration = Duration::from_secs(30);
 
-/// Pages load only the daemon's own script and style, can't be framed,
-/// and send forms only to it.
+/// The logo, which is also every page's icon.
+const LOGO: &str = "/ui/logo.svg";
+
+/// Pages load only the daemon's own script, style and images, can't be
+/// framed, and send forms only to it.
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
     connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; \
     frame-ancestors 'none'";
@@ -66,6 +69,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
         .route(EVENTS, get(events::<T>))
         .route("/ui/style.css", get(style))
         .route("/ui/live.js", get(script))
+        .route(LOGO, get(logo))
         .with_state(api.clone())
         .merge(bar::router(api.clone()))
         .merge(input::router(api.clone()))
@@ -89,6 +93,13 @@ async fn style() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
         include_str!("ui/style.css"),
+    )
+}
+
+async fn logo() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml")],
+        include_str!("ui/logo.svg"),
     )
 }
 
@@ -211,6 +222,7 @@ fn any_page(
                     meta name="viewport" content="width=device-width, initial-scale=1";
                 }
                 title { (title) " · heighliner on " (me) }
+                link rel="icon" type="image/svg+xml" href=(LOGO);
                 link rel="stylesheet" href="/ui/style.css";
                 script src="/ui/bar.js" defer {}
                 @match kind {

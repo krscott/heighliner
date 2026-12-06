@@ -98,8 +98,8 @@
 
   // The Peripherals menu, fetched afresh each time it opens. Connecting one
   // posts its form in the background, so the page stays as it is, then
-  // fetches the menu again, open or not, which names the Peripherals
-  // connected on the bar.
+  // fetches the menu again, open or not, which on a page without live
+  // updates names the Peripherals connected on the bar.
   const peripherals = document.querySelector("#peripherals");
   // Only the latest fetch fills the menu.
   let fetches = 0;

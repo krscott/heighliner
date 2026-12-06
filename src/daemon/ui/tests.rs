@@ -179,6 +179,46 @@ fn the_bar_names_the_peripherals_connected() {
     );
 }
 
+#[test]
+fn the_peripheral_menu_names_those_connected_here_only_as_read() {
+    use crate::api::{BluetoothNode, BluetoothState, PairedOn, Peripheral, Peripherals};
+    let me = crate::model::NodeId::new("n-laptop").unwrap();
+    let view = |bluetooth, peripherals| Peripherals {
+        nodes: vec![BluetoothNode {
+            node: me.clone(),
+            name: Some("laptop".to_owned()),
+            bluetooth,
+        }],
+        peripherals,
+    };
+    let keyboard = Peripheral {
+        address: "98:47:44:A6:21:19".parse().unwrap(),
+        alias: "Q20 Work".to_owned(),
+        paired: vec![PairedOn {
+            node: me.clone(),
+            alias: "Q20 Work".to_owned(),
+            connected: true,
+        }],
+    };
+    let menu = bar::peripheral_menu_contents(&view(BluetoothState::Ready, vec![keyboard]), &me)
+        .into_string();
+    assert!(
+        menu.contains("title=\"Peripherals: Q20 Work connected\""),
+        "{menu}"
+    );
+
+    // Unknown, as when nothing is connected.
+    let failed = BluetoothState::Failed {
+        error: "BlueZ didn't answer in time".to_owned(),
+    };
+    let menu = bar::peripheral_menu_contents(&view(failed, Vec::new()), &me).into_string();
+    assert!(
+        menu.contains("<span id=\"connected-here\" hidden title=\"Peripherals\">"),
+        "{menu}"
+    );
+    assert!(menu.contains("didn't answer in time"), "{menu}");
+}
+
 #[tokio::test]
 async fn data_shows_the_backups() {
     let dir = tempfile::tempdir().unwrap();
@@ -253,6 +293,28 @@ async fn the_conflicts_page_says_when_there_are_none() {
     assert_eq!(code, StatusCode::OK);
     assert!(body.contains("Data conflicts on laptop"), "{body}");
     assert!(body.contains("None."));
+}
+
+#[tokio::test]
+async fn pages_show_the_logo_the_daemon_serves() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = daemon(dir.path()).await;
+    let (_, _, home) = get_page(&daemon, "/").await;
+    assert!(
+        home.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/ui/logo.svg\">"),
+        "{home}"
+    );
+    assert!(
+        home.contains(
+            "<a class=\"logo icon-button\" href=\"/\" title=\"Home\"><img src=\"/ui/logo.svg\""
+        ),
+        "{home}"
+    );
+
+    let (code, headers, logo) = get_page(&daemon, LOGO).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/svg+xml");
+    assert!(logo.starts_with("<svg"), "{logo}");
 }
 
 #[tokio::test]

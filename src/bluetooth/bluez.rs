@@ -261,7 +261,8 @@ impl Bluez {
     /// as one connecting, until the connection to the bus closes, keeping
     /// each read for [`Bluez::seen`]. Each burst of BlueZ's signals is
     /// checked once it settles, so a scan's churn, such as signal
-    /// strengths, doesn't count. BlueZ stopping or starting counts too.
+    /// strengths, doesn't count. BlueZ stopping or starting counts too,
+    /// as does the watch ending, which leaves none seen.
     pub async fn watch(&self, changed: impl Fn()) -> Result<(), Error> {
         let rule = MatchRule::builder()
             .msg_type(Type::Signal)
@@ -277,10 +278,11 @@ impl Bluez {
             .build()
             .map_err(Error::Bus)?;
         let stream = |rule| MessageStream::for_match_rule(rule, &self.connection, None);
-        let mut signals = futures_util::stream::select(
-            stream(rule).await.map_err(Error::Bus)?,
-            stream(owner).await.map_err(Error::Bus)?,
-        );
+        // The few owner changes first, so that BlueZ's many signals, such
+        // as a scan's, are read from as soon as they arrive.
+        let owners = stream(owner).await.map_err(Error::Bus)?;
+        let mut signals =
+            futures_util::stream::select(stream(rule).await.map_err(Error::Bus)?, owners);
         // The signals are read all along, so they never back up behind
         // the replies this Node's other calls wait for.
         let signalled = Notify::new();
@@ -291,12 +293,25 @@ impl Bluez {
         };
         let check = async {
             let mut last = None;
+            let mut failing = false;
             loop {
                 // Read without starting BlueZ, so that one stopped stays
                 // so. A read that fails counts as knowing of none, and is
                 // tried again even if BlueZ signals nothing more.
                 let read = self.paired_with(MethodFlags::NO_AUTO_START).await;
                 let failed = read.is_err();
+                match &read {
+                    Err(error) if !failing => tracing::warn!(
+                        %error,
+                        "can't read this Node's Peripherals from BlueZ; retrying every {} s",
+                        REREAD.as_secs()
+                    ),
+                    Ok(_) if failing => {
+                        tracing::info!("reading this Node's Peripherals from BlueZ again")
+                    }
+                    _ => {}
+                }
+                failing = failed;
                 let now = read.unwrap_or(None);
                 if now != last {
                     // Kept before the pages are told, which read it.
@@ -305,10 +320,7 @@ impl Bluez {
                     changed();
                 }
                 if failed {
-                    tokio::select! {
-                        () = signalled.notified() => {}
-                        () = tokio::time::sleep(REREAD) => {}
-                    }
+                    let _ = tokio::time::timeout(REREAD, signalled.notified()).await;
                 } else {
                     signalled.notified().await;
                 }
@@ -320,6 +332,7 @@ impl Bluez {
             never = check => never,
         };
         self.see(None);
+        changed();
         watched
     }
 

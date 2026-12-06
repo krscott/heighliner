@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <title>heighliner</title>
+  <style>
+    :root { color: #1d1f23; }
+    @media (prefers-color-scheme: dark) { :root { color: #e6e8eb; } }
+  </style>
+  <!-- The hull. -->
+  <ellipse cx="16" cy="16" rx="14" ry="10" transform="rotate(-18 16 16)" fill="none" stroke="currentColor" stroke-width="2"/>
+  <!-- Its mouth, touching the hull at one point, with two stars cut out of it. -->
+  <path fill="currentColor" fill-rule="evenodd" d="M13.24 12.2a8 5.26 0 1 0 16 0a8 5.26 0 1 0-16 0ZM20.2 8.7l1.04 2.86l2.86 1.04l-2.86 1.04l-1.04 2.86l-1.04-2.86l-2.86-1.04l2.86-1.04ZM25.6 8.3l.45 1.25l1.25.45l-1.25.45l-.45 1.25l-.45-1.25l-1.25-.45l1.25-.45Z"/>
+</svg>

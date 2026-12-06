@@ -635,7 +635,7 @@ impl Backup {
             return Err(format!("hook: {hook:?} isn't a command"));
         }
         for pattern in &self.sqlite {
-            sqlite::names(pattern.as_str()).map_err(|why| format!("sqlite: {pattern}: {why}"))?;
+            sqlite::names(pattern.as_str()).map_err(|why| format!("sqlite: {pattern} {why}"))?;
         }
         if self.schedule.trim().is_empty() {
             return Err("schedule: it can't be blank".into());

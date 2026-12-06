@@ -181,13 +181,13 @@ async fn only_databases_found_are_copied_each_once() {
     drop(database(&app.join("d.db"), 1));
     fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
     // Whether before a wildcard or after one.
-    let mut unsearched = Vec::new();
+    let mut unread = Vec::new();
     for pattern in [locked.join("d.db"), dir.path().join("*/d.db")] {
         let staged = stage(&[abs(&pattern)], staged_dir.clone()).await.unwrap();
-        unsearched.push((staged.copies.clone(), staged.unread.clone()));
+        unread.push((staged.copies.clone(), staged.unread.clone()));
     }
     fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let [(none, first), (found, second)] = &unsearched[..] else {
+    let [(none, first), (found, second)] = &unread[..] else {
         unreachable!()
     };
     assert!(none.is_empty(), "{none:?}");
@@ -195,10 +195,10 @@ async fn only_databases_found_are_copied_each_once() {
         found,
         &[staged_dir.join(app.join("d.db").strip_prefix("/").unwrap())]
     );
-    for unsearched in [first, second] {
+    for unread in [first, second] {
         assert!(
-            unsearched.len() == 1 && unsearched[0].contains("can't look for databases"),
-            "{unsearched:?}"
+            unread.len() == 1 && unread[0].contains("can't look for databases"),
+            "{unread:?}"
         );
     }
     // Nor a database it can't read, which it says.
@@ -237,13 +237,14 @@ fn a_database_gone_since_it_was_found_is_passed_over_not_made() {
     let dir = tempfile::tempdir().unwrap();
     let gone = dir.path().join("gone.db");
     let to = dir.path().join("copy.db");
-    copy(&gone, &to, &AtomicBool::new(false)).unwrap();
+    assert_eq!(copy(&gone, &to, &AtomicBool::new(false)), Ok(Copied::Gone));
     assert!(!gone.exists());
     assert!(!to.exists());
 }
 
 #[test]
 fn a_stopped_copy_stops() {
+    // Before it opens the database, so it starts no wait for it.
     let dir = tempfile::tempdir().unwrap();
     let live = dir.path().join("app.db");
     drop(database(&live, 1));

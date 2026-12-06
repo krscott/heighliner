@@ -467,7 +467,11 @@ impl Runner {
                 .map(AbsPath::as_str)
                 .filter(|path| !staged.is_some_and(|staged| staged.is_live_file(path))),
         );
-        let copies = staged.map(|staged| staged.dir.to_string_lossy());
+        // Not an empty directory, which would make a snapshot of nothing
+        // where `paths` are all gone.
+        let copies = staged
+            .filter(|staged| !staged.copies.is_empty())
+            .map(|staged| staged.dir.to_string_lossy());
         args.extend(copies.as_deref());
         let output = self.restic(&repository, &args).await?;
         let missing = match output.status.code() {
@@ -479,11 +483,13 @@ impl Runner {
             Some(staged) => self.copies_left_out(&repository, &output, staged).await,
             None => None,
         };
+        // Its own notes last, which shortening keeps.
         let unread = staged.into_iter().flat_map(|staged| &staged.unread);
-        let missing: Vec<&str> = unread
-            .map(String::as_str)
+        let missing: Vec<&str> = missing
+            .as_deref()
+            .into_iter()
             .chain(left_out.as_deref())
-            .chain(missing.as_deref())
+            .chain(unread.map(String::as_str))
             .collect();
         Ok((!missing.is_empty()).then(|| shorten(&missing.join("; "))))
     }
@@ -1080,6 +1086,23 @@ mod tests {
             missing.contains(&format!("can't look for databases matching {locked}/*.db")),
             "{missing}"
         );
+
+        // With its paths gone and no databases copied, as on a disk that
+        // isn't mounted, it takes no snapshot of nothing.
+        let mut unmounted = backup.clone();
+        let away = dir.path().join("unmounted");
+        unmounted.paths = vec![abs(&away)];
+        unmounted.sqlite = vec![abs(&away.join("*.db"))];
+        let taken = runner
+            .run(
+                &name,
+                &unmounted,
+                std::slice::from_ref(&nas),
+                &alpha,
+                &tailnet,
+            )
+            .await;
+        assert!(taken[&nas].error.is_some(), "{:?}", taken[&nas]);
 
         // A repository it found, gone, isn't made again, as on a disk that
         // isn't mounted.

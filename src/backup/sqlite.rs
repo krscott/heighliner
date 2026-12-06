@@ -106,8 +106,7 @@ pub async fn stage(patterns: &[AbsPath], dir: PathBuf) -> Result<Staged, String>
             unread: Vec::new(),
         };
         let dir = &staged.dir;
-        let made = remove(dir).and_then(|()| fs::create_dir_all(dir));
-        made.map_err(|error| format!("can't make {} for database copies: {error}", dir.display()))?;
+        remove(dir).map_err(|error| format!("can't clear {}: {error}", dir.display()))?;
         copy_all(&patterns, &mut staged, &stopped)?;
         Ok(staged)
     })
@@ -118,20 +117,12 @@ pub async fn stage(patterns: &[AbsPath], dir: PathBuf) -> Result<Staged, String>
 /// Copies the databases matching `patterns` into `staged`.
 fn copy_all(patterns: &[AbsPath], staged: &mut Staged, stop: &AtomicBool) -> Result<(), String> {
     for database in find(patterns, staged)? {
-        // As restic does with a file it can't read, it's listed as missing.
-        if let Err(error) = fs::File::open(&database)
-            && error.kind() == io::ErrorKind::PermissionDenied
-        {
-            let shown = database.display();
-            staged
-                .unread
-                .push(format!("can't read the database {shown}: {error}"));
-            continue;
-        }
         let relative = database.strip_prefix("/").expect("real paths are absolute");
         let to = staged.dir.join(relative);
-        if copy(&database, &to, stop)? {
-            staged.copies.push(to);
+        match copy(&database, &to, stop)? {
+            Copied::Made => staged.copies.push(to),
+            Copied::Gone => {}
+            Copied::Unread(why) => staged.unread.push(why),
         }
     }
     Ok(())
@@ -182,7 +173,7 @@ fn find(patterns: &[AbsPath], staged: &mut Staged) -> Result<Vec<PathBuf>, Strin
 /// on the way that can't be looked in is noted in `unread`, rather than
 /// hiding what may be in it.
 fn matching(pattern: &AbsPath, unread: &mut Vec<String>) -> Result<Vec<PathBuf>, String> {
-    let names = names(pattern.as_str()).map_err(|why| format!("{pattern}: {why}"))?;
+    let names = names(pattern.as_str()).map_err(|why| format!("{pattern} {why}"))?;
     let mut cant = |path: &Path, error: io::Error| {
         unread.push(format!(
             "can't look for databases matching {pattern}: {}: {error}",
@@ -247,7 +238,8 @@ pub(super) fn names(pattern: &str) -> Result<Vec<Name<'_>>, String> {
     fn name(name: &str) -> Result<Name<'_>, String> {
         if name.contains("**") {
             return Err(
-                "** isn't supported; give a pattern for each level of directories".to_owned(),
+                "has **, which isn't supported; give a pattern for each level of directories"
+                    .to_owned(),
             );
         }
         // As the glob crate reads it: a `]` alone is literal.
@@ -274,11 +266,20 @@ fn absent(error: &io::Error) -> bool {
     ) || error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
 }
 
-/// Copies the database at `database` to `to`, as it was at one moment,
-/// and says whether it did: it doesn't if the database is gone. One read
-/// transaction is held for the whole copy, so the copy doesn't start over
-/// each time the database's app writes to it.
-fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<bool, String> {
+/// What [`copy`] did with a database.
+#[derive(Debug, PartialEq)]
+enum Copied {
+    Made,
+    /// It's gone, as since it was found.
+    Gone,
+    /// It can't be read, as restic lists a file it can't read: why.
+    Unread(String),
+}
+
+/// Copies the database at `database` to `to`, as it was at one moment.
+/// One read transaction is held for the whole copy, so the copy doesn't
+/// start over each time the database's app writes to it.
+fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<Copied, String> {
     let shown = database.display();
     let write = |error: &dyn std::fmt::Display| format!("can't copy the database {shown}: {error}");
     // A stopped run starts no wait for a database, which might outlast the
@@ -286,18 +287,26 @@ fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<bool, String> {
     if stop.load(Ordering::Relaxed) {
         return Err(write(&"the run was stopped"));
     }
-    let gone = || {
-        tracing::info!(database = %shown, "a backup's database is gone, so it isn't copied");
-        Ok(false)
-    };
     // Read-only, so a database deleted since it was found isn't made anew.
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let source = match Connection::open_with_flags(database, flags) {
         Ok(source) => source,
         Err(_) if fs::symlink_metadata(database).is_err_and(|error| absent(&error)) => {
-            return gone();
+            tracing::info!(database = %shown, "a backup's database is gone, so it isn't copied");
+            return Ok(Copied::Gone);
         }
-        Err(error) => return Err(format!("can't open the database {shown}: {error}")),
+        Err(error) => {
+            // Asked without opening the file: closing it would release
+            // the locks SQLite holds on it, as for another Backup's copy.
+            let readable = rustix::fs::access(database, rustix::fs::Access::READ_OK);
+            if let Err(denied @ rustix::io::Errno::ACCESS) = readable {
+                let why = io::Error::from(denied);
+                return Ok(Copied::Unread(format!(
+                    "can't read the database {shown}: {why}"
+                )));
+            }
+            return Err(format!("can't open the database {shown}: {error}"));
+        }
     };
     let read = |error: rusqlite::Error| {
         // As when a database in WAL mode, closed, has no -wal and -shm.
@@ -316,11 +325,6 @@ fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<bool, String> {
             row.get::<_, i64>(0)
         })
         .map_err(read)?;
-    // A run stopped while this waited for the database writes nothing into
-    // the next run's copies.
-    if stop.load(Ordering::Relaxed) {
-        return Err(write(&"the run was stopped"));
-    }
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(|error| write(&error))?;
     }
@@ -339,7 +343,7 @@ fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<bool, String> {
         }
     }
     copy.close().map_err(|(_, error)| write(&error))?;
-    Ok(true)
+    Ok(Copied::Made)
 }
 
 /// `path` as a restic pattern matching only it.

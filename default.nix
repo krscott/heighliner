@@ -1,8 +1,10 @@
 {
   lib,
+  pkg-config,
   rustPlatform,
   restic,
   restic-rest-server,
+  sqlite,
   syncthing,
   systemd,
 }:
@@ -36,6 +38,10 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ./Cargo.lock;
+
+  # rusqlite links SQLite, found through pkg-config.
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ sqlite ];
 
   # The Syncthing driver's tests run real Syncthing instances, and the
   # Backup tests real restic, REST servers and systemd-analyze.

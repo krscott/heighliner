@@ -74,6 +74,7 @@ paths = ["~/docs", "/srv/db"]
 destinations = ["nas:/srv/backups", "laptop:/var/backups"]
 excludes = ["*.tmp"]
 hook = "dump-db"
+sqlite = ["~/.local/share/app/*.db", "/srv/db/main.sqlite"]
 schedule = "hourly"
 keep = { last = 3, yearly = "forever" }
 
@@ -93,6 +94,10 @@ destinations = ["nas:/srv/backups"]
     );
     docs.excludes = vec!["*.tmp".into()];
     docs.hook = Some("dump-db".into());
+    docs.sqlite = vec![
+        path("/home/alice/.local/share/app/*.db"),
+        path("/srv/db/main.sqlite"),
+    ];
     docs.schedule = "hourly".into();
     docs.keep = crate::backup::Keep {
         last: Some(crate::backup::Count::Last(NonZeroU32::new(3).unwrap())),
@@ -367,6 +372,7 @@ fn a_new_file_holds_every_setting_and_reads_back() {
     );
     backup.excludes = vec!["*.tmp".into()];
     backup.hook = Some("/usr/local/bin/dump-db".into());
+    backup.sqlite = vec![AbsPath::new("/srv/x/*.db").unwrap()];
     backup.schedule = "hourly".into();
     backup.keep.weekly = Some(crate::backup::Count::Forever);
     let declared = Declared {

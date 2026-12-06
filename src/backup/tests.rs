@@ -68,6 +68,24 @@ fn a_backup_needs_paths_and_destinations() {
     let mut blank = backup.clone();
     blank.hook = Some(String::new());
     assert!(blank.check().is_err());
+    let mut unclosed = backup.clone();
+    unclosed.sqlite = vec![path("/a/[x.db")];
+    assert!(
+        unclosed
+            .check()
+            .unwrap_err()
+            .starts_with("sqlite: /a/[x.db")
+    );
+    let mut split = backup.clone();
+    split.sqlite = vec![path("/a/[/]x.db")];
+    assert!(split.check().unwrap_err().contains("isn't a pattern"));
+    let mut deep = backup.clone();
+    deep.sqlite = vec![path("/a/**/x.db")];
+    assert!(
+        deep.check()
+            .unwrap_err()
+            .contains("has **, which isn't supported")
+    );
     let mut blank = backup;
     blank.schedule = String::new();
     assert!(blank.check().is_err());

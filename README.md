@@ -217,7 +217,8 @@ config file of the Node it backs up, keyed by its name:
 paths = ["~/docs", "/srv/db-dumps"]  # absolute, or under the user's home
 destinations = ["nas:/srv/backups"]   # node:path, by machine name
 excludes = ["*.tmp"]                  # optional; restic exclude patterns
-hook = "/run/current-system/sw/bin/dump-db"  # optional; runs before each
+hook = "/run/current-system/sw/bin/dump-db"  # optional; runs before snapshots
+sqlite = ["~/.local/share/app/*.db"]  # optional; SQLite databases, copied whole
 schedule = "daily"                    # optional; a systemd calendar event
 keep = { daily = 30, monthly = 12 }   # optional; which snapshots are kept
 ```
@@ -245,10 +246,14 @@ A Backup first runs as soon as it's declared, then at each Destination whenever
 its schedule has come due since its last try there ended, so a Node that was off
 catches up when it starts. A Destination added later is tried at once. A
 Destination missed is tried again a minute later, then after twice as long each
-time, up to an hour. If the hook fails or takes over an hour, no snapshot is
-taken. When the hook exits, takes over an hour, or its run is stopped, whatever
-it started in its process group is stopped too. A run whose Backup is changed,
-other than its `keep`, or removed is stopped. Each snapshot is tagged
+time, up to an hour. A run first asks each Destination's Receiver whether it
+answers, and fails at once at those that don't, or whose repository it found
+before is gone; only the others are tried, and the hook runs, and databases are
+copied, only if one does, so a retry at a Destination that is down doesn't redo
+them. If the hook fails or takes over an hour, no snapshot is taken. When the
+hook exits, takes over an hour, or its run is stopped, whatever it started in
+its process group is stopped too. A run whose Backup is changed, other than its
+`keep`, or removed is stopped. Each snapshot is tagged
 `heighliner-backup=<name>` and has the Node's ID as its host. The daemon logs
 each run, and `heighliner status` and the web UI show how each Backup last went
 at each Destination.
@@ -273,14 +278,44 @@ its last `keep` trimmed them, until you forget them on the Receiver (see
 A Receiver needs the password file to do this too.
 
 Status lists as Problems a snapshot that failed twice in a row, with the hook's
-output if the hook failed; a snapshot missing files it couldn't read; a schedule
-systemd can't read; retention that failed on a Receiver; a Backup with no
-Destination on another Node; and a Backup with no recent snapshot on another
-Node, that is, one whose next snapshot is over a day overdue at each of its
-Destinations on other Nodes, or, where it never took one, that failed twice in a
-row. Another Node's Backups are judged as of when its states were last read, so
-a Node that is off doesn't fall behind. A Destination on the Node itself
-guards against deleted or damaged files, but not against losing its disk.
+output if the hook failed; a snapshot missing files, as ones it couldn't read,
+databases it couldn't read or look for, or database copies its excludes left
+out; a schedule systemd can't read; retention that failed on a Receiver; a
+Backup with no Destination on another Node; and a Backup with no recent snapshot
+on another Node, that is, one whose next snapshot is over a day overdue at each
+of its Destinations on other Nodes, or, where it never took one, that failed
+twice in a row. Another Node's Backups are judged as of when its states were
+last read, so a Node that is off doesn't fall behind. A Destination on the Node
+itself guards against deleted or damaged files, but not against losing its disk.
+
+A snapshot taken while an app writes its SQLite database may catch the database
+and its write-ahead log out of step. So name the databases in `sqlite`, as glob
+patterns of absolute paths, or under the user's home; `*` doesn't match `/`, and
+`**` isn't supported. After the hook, each run copies each database matching
+them with SQLite's online backup, holding one read transaction for the whole
+copy, so the copy is the database as it was at one moment, and isn't started
+over each time the app writes. A database not in WAL mode can't be written while
+it is copied, so its app's writes wait, or fail if they can't. Its snapshots
+take each copy at the database's real path under `<state
+directory>/sqlite/<name>`, `/var/lib/heighliner/sqlite/<name>` by default, and
+leave out the database's live file and its `-wal`, `-shm` and `-journal`, even
+where `paths` names them, so these need no `excludes`. They're left out at the
+database's real path and wherever a pattern found it, except where that is a
+symlink, which the snapshot keeps as a link. A pattern matching nothing, or a
+database gone by the time it is copied, is passed over; a database is opened
+read-only, so one is never made where there is none. A database heighliner's
+user can't read, or a directory a pattern has to look in that it can't, is
+listed as missing from the snapshots, which are still taken, as with files
+restic can't read, unless nothing else is left to snapshot, when the run fails,
+saying why; give patterns that reach only directories it can look in. For a
+database in WAL mode, heighliner's user needs to be able to write its directory,
+where SQLite makes its `-wal` and `-shm` when the app hasn't. A database is
+copied once, however many patterns or symlinks lead to it, and SQLite's side
+files aren't copied. If a copy fails, as for a file that isn't a database, no
+snapshot is taken. A Backup's `excludes` apply to the copies too, so don't
+exclude the databases' names, such as with `*.db*`; a snapshot whose `excludes`
+leave out a copy is listed as missing that database. The copies are removed when
+the run ends.
 
 restic and the hook run as heighliner's user, in its service's sandbox, which
 can only reach the tailnet. Files that user can't read are left out of a
@@ -314,6 +349,28 @@ restic restore latest --tag heighliner-backup=docs --target /tmp/restore \
 need. `restic ls latest --tag heighliner-backup=docs` lists a snapshot's files,
 and `restic dump` writes one to stdout. While the Receiver applies retention,
 restic finds the repository locked; `--retry-lock 1h` waits for it.
+
+A database named in `sqlite` is restored from its copy, at its real path under
+`<state directory>/sqlite/<name>` (`restic ls` lists them). First dump the copy
+to a private file:
+
+```sh
+dump=$(mktemp)
+restic dump --retry-lock 1h latest --tag heighliner-backup=app \
+  /var/lib/heighliner/sqlite/app/home/alice/.local/share/app/app.db >"$dump" ||
+  rm -f "$dump"
+```
+
+Only once that has worked, in the same shell, stop the app, then delete the
+database's `-wal`, `-shm` and `-journal`, which belong to the database being
+replaced, and copy the dump over the database, which keeps its owner and mode
+(where there is no database left, give the new file the app's owner):
+
+```sh
+test -s "$dump" && cd /home/alice/.local/share/app &&
+  rm -f app.db-wal app.db-shm app.db-journal &&
+  cp "$dump" app.db && rm "$dump"
+```
 
 Otherwise, as when the Node is gone, run restic on the Receiver as heighliner's
 user (`services.heighliner.user`, as with `sudo -u <user>`), with

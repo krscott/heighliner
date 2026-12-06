@@ -11,6 +11,7 @@
   const said = remote.querySelector(".tv-state");
   const inputs = remote.querySelector(".inputs");
   const typing = remote.querySelector(".typing");
+  const power = remote.querySelectorAll("[data-power]");
   const note = document.querySelector(".bar-note");
 
   // How long a connection waits before trying again.
@@ -45,6 +46,11 @@
       forget();
     }
     remote.dataset.tv = tv.state;
+    // The power button matching the TV's state is shown pressed; either
+    // still sends its command when pressed.
+    for (const button of power) {
+      button.setAttribute("aria-pressed", String(button.dataset.power === tv.state));
+    }
     switch (tv.state) {
       case "connecting":
         said.textContent = "Connecting to the TV…";
@@ -53,11 +59,12 @@
         said.textContent = "Accept the prompt on the TV to let heighliner control it.";
         break;
       case "on":
-        said.textContent = "On";
+        said.textContent = "";
         fillInputs(tv.inputs);
         break;
       case "off":
-        said.textContent = `Off or out of reach: ${tv.why}`;
+        // Off, as the pressed Off button shows, or out of reach, for this.
+        said.textContent = tv.why.charAt(0).toUpperCase() + tv.why.slice(1);
         break;
     }
   }
@@ -172,7 +179,7 @@
     button.addEventListener("pointerdown", (event) => event.preventDefault());
     button.addEventListener("click", () => send({ action: "press", buttons: [button.dataset.press] }));
   }
-  for (const button of remote.querySelectorAll("[data-power]")) {
+  for (const button of power) {
     button.addEventListener("click", () => send({ action: button.dataset.power }));
   }
 

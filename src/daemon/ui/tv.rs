@@ -141,8 +141,8 @@ fn controls(name: &TvName) -> Markup {
             noscript { p.callout { "The TV Remote needs JavaScript." } }
             p.tv-state role="status" { "Connecting to the TV…" }
             div.keys {
-                button type="button" data-power="on" { "On" }
-                button type="button" data-power="off" { "Off" }
+                button type="button" data-power="on" aria-pressed="false" { "On" }
+                button type="button" data-power="off" aria-pressed="false" { "Off" }
             }
             div.dpad {
                 (press("up", icon(UP), "Up"))

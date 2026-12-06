@@ -632,14 +632,33 @@ form.stack button {
   font-size: 1rem;
 }
 
+/* A TV's remote fills the screen under the bar. */
+[data-kind="remote"] {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+[data-kind="remote"] main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  box-sizing: border-box;
+}
+
 /* A TV's remote: its state, then rows of buttons around the arrows, then
    its inputs and the field to type into the TV's. */
 .tv-remote {
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+  width: 100%;
   max-width: 26rem;
   margin: 0 auto;
+  container-type: inline-size;
 }
 
 .tv-state {
@@ -655,15 +674,40 @@ form.stack button {
   min-height: 2.75rem;
 }
 
+/* On a tall screen the rows of buttons share its height, each button
+   growing up to square: as tall as it is wide, its row's width shared by
+   its `--keys` buttons. */
+.tv-remote .keys {
+  --keys: 1;
+  flex: 1 1 2.75rem;
+  max-height: calc((100cqi - (var(--keys) - 1) * 0.4rem) / var(--keys));
+}
+
+.tv-remote .keys:has(> :nth-child(2)) {
+  --keys: 2;
+}
+
+.tv-remote .keys:has(> :nth-child(3)) {
+  --keys: 3;
+}
+
+.tv-remote .keys:has(> :nth-child(4)) {
+  --keys: 4;
+}
+
 /* An icon sits in the middle of its button, as its text would. */
 .tv-remote [data-press] .icon {
   margin: 0 auto;
 }
 
-/* The arrows around OK, as on a remote. */
+/* The arrows around OK, as on a remote, three rows of buttons growing as
+   the others do, up to square. */
 .dpad {
+  flex: 3 1 calc(3 * 3.5rem + 0.8rem);
+  max-height: 100cqi;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: repeat(3, minmax(3.5rem, 1fr));
   grid-template-areas:
     ". up ."
     "left ok right"
@@ -698,8 +742,10 @@ form.stack button {
   grid-area: down;
 }
 
-/* However many inputs the TV has, they wrap rather than shrink. */
-.keys.inputs {
+/* However many inputs the TV has, they wrap rather than shrink or grow. */
+.tv-remote .keys.inputs {
+  flex: none;
+  max-height: none;
   display: flex;
   flex-wrap: wrap;
 }

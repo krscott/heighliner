@@ -1,8 +1,8 @@
 // The bar atop every page: the connection's state, which the page's own
 // script tells it in a "connection" event, Fullscreen, the Apps sidebar,
 // whose alerts are counted each time it opens, or, where a wide screen keeps
-// it open, as the page loads or the screen widens, and the Peripherals menu, which connects a
-// Peripheral paired with this Node to it.
+// it open, as the page loads or the screen widens, and the Peripherals
+// menu, which connects a Peripheral paired with this Node to it.
 "use strict";
 (() => {
   const connection = document.querySelector(".bar .connection");

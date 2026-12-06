@@ -176,7 +176,7 @@ impl Bluetooth {
             .filter(|paired| paired.connected)
             .map(|paired| paired.alias)
             .collect();
-        connected.sort();
+        connected.sort_by_cached_key(|alias| alias.to_lowercase());
         connected
     }
 
@@ -233,6 +233,18 @@ impl Bluetooth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_peripherals_connected_are_named_alphabetically() {
+        use fake::{Fake, paired};
+        let bluetooth = Fake::with([
+            paired("98:47:44:A6:21:19", "Q20 Work", true),
+            paired("98:47:44:A6:21:1A", "keyboard", true),
+            paired("98:47:44:A6:21:1B", "Mouse", false),
+        ])
+        .bluetooth();
+        assert_eq!(bluetooth.connected(), ["keyboard", "Q20 Work"]);
+    }
 
     #[test]
     fn addresses_are_six_hex_pairs_kept_uppercase() {

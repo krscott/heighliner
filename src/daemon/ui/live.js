@@ -73,7 +73,6 @@
           document.title = page.title;
           shownValues = values(next);
         }
-        // The bar takes its own part.
         document.dispatchEvent(new CustomEvent("refetched", { detail: page }));
       }
     } catch {

@@ -106,7 +106,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         problems: Vec::new(),
     };
     let item = format!("/items/{ITEM}");
-    let mut here = bar::Here {
+    let here = bar::Here {
         port: 7130,
         connected: Vec::new(),
     };
@@ -119,32 +119,6 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     assert!(bar.contains("href=\"/items\" title=\"Back\""), "{bar}");
     assert!(!bar.contains("id=\"apps\""), "{bar}");
 
-    // Each icon has a label, which only a wide screen shows.
-    assert!(bar.contains("<span class=\"label\">Back</span>"), "{bar}");
-    assert!(bar.contains("title=\"Peripherals\"><svg"), "{bar}");
-    assert!(
-        bar.contains("<span class=\"label\">Peripherals</span>"),
-        "{bar}"
-    );
-
-    here.connected = vec!["Keyboard".to_owned()];
-    let bar = bar::bar(&status, &here, Place::app(App::Home)).into_string();
-    assert!(
-        bar.contains("<span class=\"label\"><span class=\"first\">Keyboard</span></span>"),
-        "{bar}"
-    );
-
-    // The first connected, and how many more are.
-    here.connected = vec!["Keyboard".to_owned(), "Mouse".to_owned(), "Pad".to_owned()];
-    let bar = bar::bar(&status, &here, Place::app(App::Home)).into_string();
-    assert!(
-        bar.contains("<span class=\"first\">Keyboard</span> <span class=\"more\">+2</span>"),
-        "{bar}"
-    );
-    assert!(
-        bar.contains("title=\"Peripherals: Keyboard, Mouse, Pad connected\""),
-        "{bar}"
-    );
     let bar = bar::bar(&status, &here, Place::app(App::Home)).into_string();
     assert!(bar.contains("href=\"http://100.64.0.2:7130/\""), "{bar}");
     assert!(bar.contains("popovertarget=\"apps\""), "{bar}");
@@ -155,6 +129,53 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     assert!(
         bar.contains(&format!("data-src=\"{}\"", bar::APP_MENU)),
         "{bar}"
+    );
+}
+
+#[test]
+fn the_bar_names_the_peripherals_connected() {
+    let status = Status {
+        node: crate::model::NodeId::new("n-laptop").unwrap(),
+        nodes: Vec::new(),
+        items: Vec::new(),
+        backups: Vec::new(),
+        problems: Vec::new(),
+    };
+    let bar = |connected: &[&str]| {
+        let here = bar::Here {
+            port: 7130,
+            connected: connected.iter().map(|alias| (*alias).to_owned()).collect(),
+        };
+        bar::bar(&status, &here, Place::within(ITEMS, "/")).into_string()
+    };
+
+    // Each icon has a label, which only a wide screen shows.
+    let none = bar(&[]);
+    assert!(none.contains("<span class=\"label\">Back</span>"), "{none}");
+    assert!(
+        none.contains("title=\"Peripherals\" aria-label=\"Peripherals\"><svg"),
+        "{none}"
+    );
+    assert!(
+        none.contains("<span class=\"label\">Peripherals</span>"),
+        "{none}"
+    );
+
+    let one = bar(&["Keyboard"]);
+    assert!(
+        one.contains("<span class=\"label\"><span class=\"first\">Keyboard</span></span>"),
+        "{one}"
+    );
+
+    // The first connected, and how many more are.
+    let three = bar(&["Keyboard", "Mouse", "Pad"]);
+    assert!(
+        three.contains("<span class=\"first\">Keyboard</span> <span class=\"more\">+2</span>"),
+        "{three}"
+    );
+    assert!(
+        three.contains("title=\"Peripherals: Keyboard, Mouse, Pad connected\""),
+        "{three}"
     );
 }
 

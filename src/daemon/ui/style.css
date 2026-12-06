@@ -404,20 +404,16 @@ form.stack button {
   color: var(--idle);
 }
 
-.connection {
-  display: flex;
+.connection > span {
+  display: none;
   align-items: center;
   gap: 0.25rem;
-}
-
-.connection > span:not(.label) {
-  display: none;
 }
 
 .connection[data-state="connecting"] .connecting,
 .connection[data-state="connected"] .connected,
 .connection[data-state="lost"] .lost {
-  display: block;
+  display: flex;
 }
 
 .connection .icon {
@@ -459,13 +455,18 @@ form.stack button {
   }
 
   /* Only the Peripherals connected give way: shrinking the others at
-     all, even by a fraction of a pixel, would cut their names short. */
+     all, even by a fraction of a pixel, would cut their names short. A
+     long Node name is cut at a width that leaves them room at 48rem. */
   .bar > * {
     flex-shrink: 0;
   }
 
   .bar > .peripherals {
     flex-shrink: 1;
+  }
+
+  .bar > .host {
+    max-width: 14rem;
   }
 
   .bar .peripherals .label {

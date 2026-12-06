@@ -152,8 +152,7 @@ pub struct Bluez {
     connection: Connection,
     /// Held while pairing, which scans and serves the agent.
     pairing: Arc<tokio::sync::Mutex<()>>,
-    /// The paired Peripherals as [`Bluez::watch`] last read them: none
-    /// while it isn't watching.
+    /// What [`Bluez::seen`] returns.
     seen: Arc<std::sync::Mutex<Vec<Paired>>>,
 }
 
@@ -255,18 +254,29 @@ impl Bluez {
     }
 
     /// Calls `changed` whenever this Node's paired Peripherals change, such
-    /// as one connecting, until the connection to the bus closes. Each burst
-    /// of BlueZ's signals is checked once it settles, so a scan's churn,
-    /// such as signal strengths, doesn't count.
+    /// as one connecting, until the connection to the bus closes, keeping
+    /// each read for [`Bluez::seen`]. Each burst of BlueZ's signals is
+    /// checked once it settles, so a scan's churn, such as signal
+    /// strengths, doesn't count. BlueZ stopping or starting counts too.
     pub async fn watch(&self, changed: impl Fn()) -> Result<(), Error> {
         let rule = MatchRule::builder()
             .msg_type(Type::Signal)
             .sender(SERVICE)
             .build()
             .map_err(Error::Bus)?;
-        let mut signals = MessageStream::for_match_rule(rule, &self.connection, None)
-            .await
+        let owner = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender("org.freedesktop.DBus")
+            .interface("org.freedesktop.DBus")
+            .member("NameOwnerChanged")
+            .add_arg(SERVICE)
+            .build()
             .map_err(Error::Bus)?;
+        let stream = |rule| MessageStream::for_match_rule(rule, &self.connection, None);
+        let mut signals = futures_util::stream::select(
+            stream(rule).await.map_err(Error::Bus)?,
+            stream(owner).await.map_err(Error::Bus)?,
+        );
         // The signals are read all along, so they never back up behind
         // the replies this Node's other calls wait for.
         let signalled = Notify::new();
@@ -282,10 +292,13 @@ impl Bluez {
                 signalled.notified().await;
                 tokio::time::sleep(SETTLE).await;
                 // A failed read says nothing about what changed.
-                if let Ok(now) = self.paired().await
-                    && last.as_ref() != Some(&now)
-                {
-                    self.see(now.clone());
+                let Ok(now) = self.paired().await else {
+                    continue;
+                };
+                // Kept even if unchanged, over what connect marked since.
+                // Kept before the pages are told, which read it.
+                self.see(now.clone());
+                if last.as_ref() != Some(&now) {
                     last = Some(now);
                     changed();
                 }
@@ -305,12 +318,12 @@ impl Bluez {
         *self.seen.lock().unwrap() = paired.unwrap_or_default();
     }
 
-    /// Has [`Bluez::seen`] show `address` as `connected` now, rather than
-    /// once [`Bluez::watch`] reads it again.
-    fn mark(&self, address: &Address, connected: bool) {
+    /// Has [`Bluez::seen`] show `address` as connected now, rather than
+    /// once [`Bluez::watch`] reads it again, whose read then stands.
+    fn mark_connected(&self, address: &Address) {
         let mut seen = self.seen.lock().unwrap();
         if let Some(paired) = seen.iter_mut().find(|paired| paired.address == *address) {
-            paired.connected = connected;
+            paired.connected = true;
         }
     }
 
@@ -428,12 +441,12 @@ impl Bluez {
     }
 
     pub async fn connect(&self, address: &Address) -> Result<(), Error> {
-        self.connect_once(address).await?;
-        self.mark(address, true);
+        self.connect_retrying(address).await?;
+        self.mark_connected(address);
         Ok(())
     }
 
-    async fn connect_once(&self, address: &Address) -> Result<(), Error> {
+    async fn connect_retrying(&self, address: &Address) -> Result<(), Error> {
         let path = self.powered(address).await?;
         let device = self.device_proxy(&path).await?;
         let deadline = Instant::now() + CONNECT_RETRIES;
@@ -462,15 +475,14 @@ impl Bluez {
     pub async fn disconnect(&self, address: &Address) -> Result<(), Error> {
         let objects = self.objects().await?;
         let device = objects.paired(address).ok_or(Error::NotPaired)?;
-        if device.peripheral.connected {
-            let proxy = self.device_proxy(&device.path).await?;
-            match proxy.disconnect().await.map_err(bluez_error) {
-                Err(error) if !is_bluez(&error, "NotConnected") => return Err(error),
-                _ => {}
-            }
+        if !device.peripheral.connected {
+            return Ok(());
         }
-        self.mark(address, false);
-        Ok(())
+        let proxy = self.device_proxy(&device.path).await?;
+        match proxy.disconnect().await.map_err(bluez_error) {
+            Err(error) if !is_bluez(&error, "NotConnected") => Err(error),
+            _ => Ok(()),
+        }
     }
 
     pub async fn forget(&self, address: &Address) -> Result<(), Error> {

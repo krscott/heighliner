@@ -115,7 +115,7 @@ impl<'a> Place<'a> {
     }
 }
 
-/// What the bar shows of the daemon serving it besides its status.
+/// What the bar needs of the daemon serving it besides its status.
 pub(super) struct Here {
     /// The port its UI is served on, as every Node's is.
     pub port: u16,
@@ -255,13 +255,13 @@ pub(super) fn bar(status: &Status, here: &Here, place: Place) -> Markup {
             // Shown once the page's script starts keeping its connection.
             span.connection hidden role="img" data-state="connecting" title="Connecting"
                 aria-label="Connecting" {
-                span.connecting { (icon(RING)) }
-                span.connected { (icon(DOT)) }
-                span.lost { (icon(CROSS)) }
-                span.label aria-hidden="true" { "Connecting" }
+                span.connecting { (icon(RING)) span.label { "Connecting" } }
+                span.connected { (icon(DOT)) span.label { "Connected" } }
+                span.lost { (icon(CROSS)) span.label { "Lost" } }
             }
             button #peripherals-button .icon-button.peripherals type="button"
-                popovertarget="peripherals" title=(here.peripherals_title()) {
+                popovertarget="peripherals" title=(here.peripherals_title())
+                aria-label=(here.peripherals_title()) {
                 (icon(BLUETOOTH)) (here.peripherals_label())
             }
             // Shown where the browser can make the page fullscreen.

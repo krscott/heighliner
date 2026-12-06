@@ -6,15 +6,12 @@
 "use strict";
 (() => {
   const connection = document.querySelector(".bar .connection");
-  // The state's label, which the title, `text`, says more of.
-  const labels = { connecting: "Connecting", connected: "Connected", lost: "Lost" };
   document.addEventListener("connection", (event) => {
     const { state, text } = event.detail;
     connection.hidden = false;
     connection.dataset.state = state;
     connection.title = text;
     connection.setAttribute("aria-label", text);
-    connection.querySelector(".label").textContent = labels[state];
   });
 
   // Takes the bar's Back, which keeps focus, its menu of Nodes, unless
@@ -35,6 +32,7 @@
     const connected = page.getElementById("peripherals-button");
     if (connected) {
       button.title = connected.title;
+      button.setAttribute("aria-label", connected.getAttribute("aria-label"));
       button.querySelector(".label").innerHTML = connected.querySelector(".label").innerHTML;
     }
   }
@@ -174,8 +172,10 @@
     failed = null;
     peripherals.querySelector(".failed")?.remove();
     connecting = true;
+    let answered = false;
     try {
       const response = await fetch(action, { method: "POST", body, redirect: "manual" });
+      answered = true;
       if (response.type !== "opaqueredirect") {
         failed = trouble(await response.text()) || `The daemon answered ${response.status}.`;
       }
@@ -187,10 +187,11 @@
     if (peripherals.matches(":popover-open")) {
       list();
     }
-    // The bar names the Peripherals connected now. A live page takes them
+    // The bar names the Peripherals connected now, even after a Connect
+    // with problems, which may have connected it. A live page takes them
     // when it next updates; fetching a form's outcome again would ask for
     // its action.
-    if (failed === null && document.body.dataset.kind === "controls") {
+    if (answered && document.body.dataset.kind === "controls") {
       try {
         const response = await fetch(location.href);
         if (response.ok) {

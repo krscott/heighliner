@@ -678,6 +678,7 @@ form.stack button {
     position: sticky;
     inset: var(--bar-height) auto auto;
     flex: none;
+    width: 14rem;
     height: calc(100dvh - var(--bar-height));
     background: none;
     box-shadow: none;

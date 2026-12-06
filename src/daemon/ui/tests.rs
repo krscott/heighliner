@@ -214,7 +214,9 @@ async fn pages_show_the_logo_the_daemon_serves() {
         "{home}"
     );
     assert!(
-        home.contains("<a class=\"logo\" href=\"/\" title=\"Home\"><img src=\"/ui/logo.svg\""),
+        home.contains(
+            "<a class=\"logo icon-button\" href=\"/\" title=\"Home\"><img src=\"/ui/logo.svg\""
+        ),
         "{home}"
     );
 

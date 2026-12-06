@@ -210,7 +210,9 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
                 Some(back) => a #up .icon-button href=(back) title="Back" { (icon(BACK)) },
             }
             // Shown where the bar has room for it.
-            a.logo href="/" title="Home" { img src=(LOGO) alt="Home"; }
+            a.logo.icon-button href=(App::Home.href()) title=(App::Home.name()) {
+                img src=(LOGO) alt=(App::Home.name());
+            }
             span.app { (app.name()) }
             button.host type="button" popovertarget="nodes" title="Switch Node" {
                 span { (node_name(status, &status.node)) }

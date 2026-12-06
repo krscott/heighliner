@@ -83,9 +83,9 @@ impl Drop for Staged {
 }
 
 /// Copies each SQLite database matching `patterns`, with SQLite's online
-/// backup, into `dir`, removed first and made again only by a copy. A pattern matching nothing, or a
-/// database gone by the time it's copied, is passed over; a database is
-/// never made where there is none. A database it can't read, or where it
+/// backup, into `dir`, removed first and made again only by a copy. A
+/// pattern matching nothing, or a database gone by the time it's copied,
+/// is passed over; a database is never made where there is none. A database it can't read, or where it
 /// can't look, it notes in [`Staged::unread`].
 pub async fn stage(patterns: &[AbsPath], dir: PathBuf) -> Result<Staged, String> {
     /// Stops the copying when dropped, as when its run is.

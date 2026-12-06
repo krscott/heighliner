@@ -108,6 +108,14 @@ pub struct Runner {
     making: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// What a run's snapshots take, made ready once for all its Destinations.
+struct Prepared {
+    /// The paths each snapshot takes: the Backup's, less its databases'
+    /// live files, and the directory of its database copies, if it has any.
+    targets: Vec<String>,
+    staged: Option<Staged>,
+}
+
 impl Runner {
     /// A Runner keeping its state in `state_dir`, as it last saved it there.
     pub fn open(state_dir: &Path, password_file: Option<PathBuf>, port: u16) -> io::Result<Self> {
@@ -267,8 +275,8 @@ impl Runner {
         let prepared = self.prepare(name, backup).await;
         for (destination, addr) in answering {
             let taken = match &prepared {
-                Ok(staged) => {
-                    self.snapshot_to(addr, destination, name, backup, me, staged.as_ref())
+                Ok(prepared) => {
+                    self.snapshot_to(addr, destination, name, backup, me, prepared)
                         .await
                 }
                 Err(error) => Err(error.clone()),
@@ -310,15 +318,40 @@ impl Runner {
 
     /// Runs `backup`'s hook, then copies its databases, if it has any,
     /// for `name`'s snapshots to take.
-    async fn prepare(&self, name: &BackupName, backup: &Backup) -> Result<Option<Staged>, String> {
+    async fn prepare(&self, name: &BackupName, backup: &Backup) -> Result<Prepared, String> {
         if let Some(hook) = &backup.hook {
             run_hook(hook).await?;
         }
-        if backup.sqlite.is_empty() {
-            return Ok(None);
+        let staged = if backup.sqlite.is_empty() {
+            None
+        } else {
+            let dir = self.copies_dir.join(name.as_str());
+            Some(sqlite::stage(&backup.sqlite, dir).await?)
+        };
+        let mut targets: Vec<String> = backup
+            .paths
+            .iter()
+            .map(AbsPath::as_str)
+            .filter(|path| {
+                !staged
+                    .as_ref()
+                    .is_some_and(|staged| staged.is_live_file(path))
+            })
+            .map(str::to_owned)
+            .collect();
+        // Its directory is made only by a copy.
+        if let Some(staged) = staged.as_ref().filter(|staged| !staged.copies.is_empty()) {
+            targets.push(staged.dir.to_string_lossy().into_owned());
         }
-        let dir = self.copies_dir.join(name.as_str());
-        sqlite::stage(&backup.sqlite, dir).await.map(Some)
+        // Its paths are only databases, none of which it copied.
+        if targets.is_empty() {
+            let unread = staged.map(|staged| staged.unread.join("; "));
+            return Err(match unread.filter(|unread| !unread.is_empty()) {
+                Some(unread) => format!("nothing to snapshot: {}", shorten(&unread)),
+                None => "nothing to snapshot: its databases are gone".to_owned(),
+            });
+        }
+        Ok(Prepared { targets, staged })
     }
 
     /// Keeps that `name`'s try at `destination` just took a snapshot,
@@ -376,8 +409,7 @@ impl Runner {
 
     /// Takes a snapshot in `me`'s repository at `destination`, served at
     /// `addr`, made first if it doesn't exist and never has, and says what
-    /// it is missing, if anything. It takes the copies in `staged` in
-    /// place of their databases' live files.
+    /// it is missing, if anything, of what's `prepared`.
     async fn snapshot_to(
         &self,
         addr: SocketAddr,
@@ -385,8 +417,9 @@ impl Runner {
         name: &BackupName,
         backup: &Backup,
         me: &NodeId,
-        staged: Option<&Staged>,
+        prepared: &Prepared,
     ) -> Result<Option<String>, String> {
+        let staged = prepared.staged.as_ref();
         let found = repository_of(destination, me)?;
         let path = found.path.as_str();
         let repository = format!("rest:http://{addr}{path}/");
@@ -459,28 +492,8 @@ impl Runner {
         for exclude in &live {
             args.extend(["--exclude", exclude]);
         }
-        // Not an empty directory, which would make a snapshot of nothing
-        // where `paths` are all gone.
-        let copies = staged
-            .filter(|staged| !staged.copies.is_empty())
-            .map(|staged| staged.dir.to_string_lossy());
-        let targets: Vec<&str> = backup
-            .paths
-            .iter()
-            .map(AbsPath::as_str)
-            .filter(|path| !staged.is_some_and(|staged| staged.is_live_file(path)))
-            .chain(copies.as_deref())
-            .collect();
-        // Its paths are only databases, none of which it copied.
-        if targets.is_empty() {
-            let unread = staged.map(|staged| staged.unread.join("; "));
-            return Err(match unread.filter(|unread| !unread.is_empty()) {
-                Some(unread) => format!("nothing to snapshot: {unread}"),
-                None => "nothing to snapshot: its databases are gone".to_owned(),
-            });
-        }
         args.push("--");
-        args.extend(targets);
+        args.extend(prepared.targets.iter().map(String::as_str));
         let output = self.restic(&repository, &args).await?;
         let missing = match output.status.code() {
             Some(0) => None,

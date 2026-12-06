@@ -293,7 +293,8 @@ lists as a Problem.
 
 ### Restoring
 
-Restore with restic itself. A Node's repository at a Destination is
+Restore with restic itself, which the module installs: the same version that
+takes the snapshots. A Node's repository at a Destination is
 `<path>/<node ID>`, where the node ID is the Node's Tailscale ID,
 `tailscale status --json | jq -r .Self.ID` on it. While one of a Node's Backups
 names a Destination, the Receiver lets that Node read its repository there, at

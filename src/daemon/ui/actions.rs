@@ -128,7 +128,6 @@ async fn done<T: LocalApi + Clone>(
             let main = html! {
                 h1 { "Couldn't " (what) }
                 p.callout.refusal { (message) }
-                p { a href=(back) { "Back" } }
             };
             outcome_page(
                 &status,
@@ -391,7 +390,6 @@ async fn peripheral<T: LocalApi + Clone>(
             let main = html! {
                 h1 { "Done, with problems" }
                 ul { @for note in &notes { li { (note) } } }
-                p { a href=(PERIPHERALS) { "Back" } }
             };
             let title = "Done, with problems";
             outcome_page(

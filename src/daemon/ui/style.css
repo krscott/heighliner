@@ -12,6 +12,8 @@
   --bad: #b3261e;
   --idle: #5d636e;
   --page-width: 60rem;
+  /* The bar's padding, 2.75rem buttons and border. */
+  --bar-height: calc(3.75rem + 1px);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -502,8 +504,7 @@ form.stack button {
   }
 }
 
-/* The bar's menus hang from its ends, just under it: its padding,
-   2.75rem buttons and border take 3.75rem and a pixel. */
+/* The bar's menus hang from its ends, just under it. */
 .menu {
   inset: 4rem auto auto auto;
   /* At the ends of the bar, however wide the screen. */
@@ -861,5 +862,84 @@ form.stack button {
 
   dd {
     margin-bottom: 0.5rem;
+  }
+}
+
+/* The breadcrumbs above a page's content, to the pages above it, which a
+   wide screen shows in place of the bar's Back. */
+.crumbs {
+  display: none;
+  margin: 1rem 0 0;
+}
+
+.crumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.crumbs li + li::before {
+  content: "›";
+  content: "›" / "";
+  margin: 0 0.5rem;
+  color: var(--muted);
+}
+
+.crumbs a {
+  text-decoration: none;
+}
+
+/* The sidebar and the page's content. On a narrow screen, the sidebar
+   opens over the page, so this holds only the content. */
+.page {
+  display: contents;
+}
+
+/* A wide screen keeps the Apps sidebar open beside the page's content,
+   both between the bar's ends, and in view under the bar as the page
+   scrolls, and shows breadcrumbs above the content in place of the bar's
+   Back, so the bar starts with the logo on every page. bar.js counts the sidebar's alerts from the same
+   width. */
+@media (min-width: 64rem) {
+  .page {
+    display: flex;
+    width: 100%;
+    max-width: var(--page-width);
+    margin: 0 auto;
+  }
+
+  [data-kind="controls"] .page {
+    flex: 1;
+    min-height: 0;
+  }
+
+  #apps {
+    display: block;
+    position: sticky;
+    inset: var(--bar-height) auto auto;
+    flex: none;
+    width: 14rem;
+    height: calc(100dvh - var(--bar-height));
+    background: none;
+    box-shadow: none;
+  }
+
+  .page main {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .bar #up {
+    display: none;
+  }
+
+  .crumbs {
+    display: block;
+  }
+
+  .crumbs + h1 {
+    margin-top: 0.25rem;
   }
 }

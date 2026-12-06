@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::actions::same_origin;
-use super::bar::{App, Place, icon};
+use super::bar::icon;
 use super::input::{PING_EVERY, RECHECK_EVERY, SILENCE};
 use super::{Kind, any_page, node_name, node_url, page};
 use crate::api::Status;
@@ -110,7 +110,7 @@ async fn list<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     page(
         &status,
         &api.here(),
-        Place::app(App::Tv),
+        super::place(&status, PAGE),
         "TV Remote",
         StatusCode::OK,
         main,
@@ -183,7 +183,7 @@ async fn remote<T: LocalApi + Clone>(
 ) -> Response {
     let status = api.status().await;
     let path = format!("{PAGE}/{tv}");
-    let place = Place::within(&path, PAGE);
+    let place = super::place(&status, &path);
     match api.own_tv(&tv).await {
         Ok((name, _)) => any_page(
             &status,

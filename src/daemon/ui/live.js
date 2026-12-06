@@ -69,7 +69,18 @@
       if (next && main) {
         shown = true;
         if (next.innerHTML !== main.innerHTML && !inUse(main)) {
+          // A focused link, such as a breadcrumb, keeps focus: the
+          // link in the same place among those to the same page, without
+          // scrolling to it.
+          const focused = main.contains(document.activeElement) ? document.activeElement : null;
+          const href = focused?.getAttribute("href");
+          const same = href == null ? null : `a[href="${CSS.escape(href)}"]`;
+          const index = same === null ? -1 : [...main.querySelectorAll(same)].indexOf(focused);
           main.replaceWith(next);
+          if (same !== null) {
+            const links = next.querySelectorAll(same);
+            (links[index] ?? links[0])?.focus({ preventScroll: true });
+          }
           document.title = page.title;
           shownValues = values(next);
         }

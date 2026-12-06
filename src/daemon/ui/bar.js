@@ -1,9 +1,10 @@
 // The bar atop every page: the connection's state, which the page's own
-// script tells it in a "connection" event, Fullscreen, the Apps sidebar,
-// whose alerts are counted each time it opens, and the Peripherals menu,
-// which connects a Peripheral paired with this Node to it. On a live page,
-// the page's script fetches the page again, and the bar takes its own
-// part.
+// script tells it in a "connection" event, Fullscreen, and the Peripherals
+// menu, which connects a Peripheral paired with this Node to it; and the
+// Apps sidebar, whose alerts are counted each time it opens, or, where a
+// wide screen keeps it open, as the page loads or the screen widens. On a
+// live page, the page's script fetches the page again, and the bar takes
+// its own part.
 "use strict";
 (() => {
   const connection = document.querySelector(".bar .connection");
@@ -61,15 +62,13 @@
     });
   }
 
-  // The Apps sidebar, which shows its apps without their alerts until the
-  // fetch counts them. Each link takes its count in place, so one being
-  // tapped or focused stays as it is.
+  // The Apps sidebar, which shows its apps without their alerts until a
+  // fetch counts them: each time it opens, or, kept open beside the page on
+  // a wide screen, as the page loads or the screen widens. Each link takes
+  // its count in place, so one being tapped or focused stays as it is.
   const apps = document.querySelector("#apps");
   let appFetches = 0;
-  apps?.addEventListener("beforetoggle", async (event) => {
-    if (event.newState !== "open") {
-      return;
-    }
+  async function countAlerts() {
     const fetched = ++appFetches;
     try {
       const response = await fetch(apps.dataset.src);
@@ -95,7 +94,23 @@
     } catch {
       // It still leads to each app.
     }
+  }
+  apps.addEventListener("beforetoggle", (event) => {
+    if (event.newState === "open") {
+      countAlerts();
+    }
   });
+  // As wide as style.css keeps the sidebar open from. Opened by Apps before
+  // the screen widened, it would stay over the page, dimming it.
+  const kept = matchMedia("(min-width: 64rem)");
+  function keep() {
+    if (kept.matches) {
+      apps.hidePopover();
+      countAlerts();
+    }
+  }
+  keep();
+  kept.addEventListener("change", keep);
 
   // The Peripherals menu, fetched afresh each time it opens. Connecting one
   // posts its form in the background, so the page stays as it is, then
@@ -121,7 +136,7 @@
   function trouble(text) {
     const page = new DOMParser().parseFromString(text, "text/html");
     const heading = page.querySelector("main h1")?.textContent.trim();
-    const details = [...page.querySelectorAll("main .callout, main li")]
+    const details = [...page.querySelectorAll("main > .callout, main > ul > li")]
       .map((element) => element.textContent.trim())
       .join(" ");
     return [heading, details].filter(Boolean).join(": ") || page.body.textContent.trim();

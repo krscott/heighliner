@@ -33,6 +33,7 @@ use crate::protocol::{self, Hello};
 use crate::record::Store;
 use crate::syncthing::{self, Driver, Outcome};
 use crate::tailscale::{self, Client, LocalApi, Owner, Tailnet};
+use crate::tv::{Tv, TvName, Tvs};
 
 /// The port heighliner listens on unless configured otherwise.
 pub const DEFAULT_PORT: u16 = 7130;
@@ -277,6 +278,7 @@ pub struct Daemon<T> {
     remote_input: RemoteInput,
     /// This Node's part in Backups, if it takes part.
     backups: Option<Arc<Backups>>,
+    tvs: Arc<Tvs>,
 }
 
 /// The state file, which the daemon and its API's edits save to.
@@ -352,6 +354,14 @@ impl Declarations {
 
     pub(crate) fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// The TVs the file last declared.
+    pub(crate) fn tvs(&self) -> BTreeMap<TvName, Tv> {
+        self.declared
+            .as_ref()
+            .map(|declared| declared.tvs.clone())
+            .unwrap_or_default()
     }
 
     /// Reads the file again and, if it changed, makes `db` follow it; one
@@ -598,6 +608,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             bluetooth: None,
             remote_input: RemoteInput::Off,
             backups: None,
+            tvs: Arc::new(Tvs::open(state_dir)),
         })
     }
 
@@ -630,6 +641,13 @@ impl<T: LocalApi + Clone> Daemon<T> {
     /// Nodes', with `backups`.
     pub fn with_backups(mut self, backups: Backups) -> Self {
         self.backups = Some(Arc::new(backups));
+        self
+    }
+
+    /// Makes the daemon control this Node's TVs through `tvs`.
+    #[cfg(test)]
+    pub(crate) fn with_tvs(mut self, tvs: Tvs) -> Self {
+        self.tvs = Arc::new(tvs);
         self
     }
 
@@ -681,6 +699,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             bluetooth: self.bluetooth.clone(),
             remote_input: self.remote_input.clone(),
             backups: self.backups.clone(),
+            tvs: self.tvs.clone(),
         }
     }
 
@@ -706,6 +725,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             let router = protocol::router(self.db.clone())
                 .merge(api::router(api.clone()))
                 .merge(peripherals::router(api.clone()))
+                .merge(tvs::router(api.clone()))
                 .merge(ui::router(api));
             let router = auth::only_for_hosts(router, hosts(self.tailnet.me(), self.port));
             servers.spawn(auth::serve(listener, router, authorizer.clone()));
@@ -1393,6 +1413,7 @@ async fn open_when_ready(
 mod api;
 mod conflicts;
 mod peripherals;
+mod tvs;
 mod ui;
 
 pub use conflicts::ActionError;

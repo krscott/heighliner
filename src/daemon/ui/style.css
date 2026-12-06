@@ -632,6 +632,81 @@ form.stack button {
   font-size: 1rem;
 }
 
+/* A TV's remote: its state, then rows of buttons around the arrows, then
+   its inputs and the field to type into the TV's. */
+.tv-remote {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-width: 26rem;
+  margin: 0 auto;
+}
+
+.tv-state {
+  margin: 0;
+}
+
+.tv-remote[data-tv="off"] .tv-state,
+.tv-remote[data-tv="pairing"] .tv-state {
+  color: var(--warn);
+}
+
+.tv-remote .keys button {
+  min-height: 2.75rem;
+}
+
+/* The arrows around OK, as on a remote. */
+.dpad {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-areas:
+    ". up ."
+    "left ok right"
+    ". down .";
+  gap: 0.4rem;
+}
+
+.dpad button {
+  min-height: 3.5rem;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.dpad [data-press="up"] {
+  grid-area: up;
+}
+
+.dpad [data-press="left"] {
+  grid-area: left;
+}
+
+.dpad [data-press="ok"] {
+  grid-area: ok;
+}
+
+.dpad [data-press="right"] {
+  grid-area: right;
+}
+
+.dpad [data-press="down"] {
+  grid-area: down;
+}
+
+/* However many inputs the TV has, they wrap rather than shrink. */
+.keys.inputs {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.inputs button {
+  flex: 1 0 6rem;
+}
+
+.inputs button.unplugged {
+  color: var(--muted);
+}
+
 /* Five keys to a row fit their labels on the narrowest phones. */
 @media (max-width: 22.5rem) {
   .keys button {

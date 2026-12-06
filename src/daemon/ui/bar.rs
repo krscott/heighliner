@@ -11,7 +11,7 @@ use axum::routing::get;
 use maud::{Markup, html};
 
 use super::actions;
-use super::{CONFLICTS, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes, respond};
+use super::{CONFLICTS, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes, respond, tv};
 use crate::api::{self, Peripherals, Status};
 use crate::daemon::api::Api;
 use crate::model::NodeId;
@@ -47,10 +47,11 @@ pub(super) enum App {
     Data,
     Peripherals,
     Kbm,
+    Tv,
 }
 
 impl App {
-    const ALL: [App; 4] = [App::Home, App::Data, App::Peripherals, App::Kbm];
+    const ALL: [App; 5] = [App::Home, App::Data, App::Peripherals, App::Kbm, App::Tv];
 
     fn name(self) -> &'static str {
         match self {
@@ -58,6 +59,7 @@ impl App {
             App::Data => "Data",
             App::Peripherals => "Peripherals",
             App::Kbm => "KB/M",
+            App::Tv => "TV Remote",
         }
     }
 
@@ -68,6 +70,7 @@ impl App {
             App::Data => ITEMS,
             App::Peripherals => PERIPHERALS,
             App::Kbm => input::PAGE,
+            App::Tv => tv::PAGE,
         }
     }
 
@@ -83,6 +86,8 @@ impl App {
             App::Peripherals
         } else if within(input::PAGE) {
             App::Kbm
+        } else if within(tv::PAGE) {
+            App::Tv
         } else {
             App::Home
         }

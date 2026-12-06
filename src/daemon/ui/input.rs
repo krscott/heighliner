@@ -34,14 +34,14 @@ const SOCKET: &str = "/ui/input";
 
 /// How often the daemon pings a page, so that a page that went away, such
 /// as on a phone that slept, is noticed.
-const PING_EVERY: Duration = Duration::from_secs(2);
+pub(super) const PING_EVERY: Duration = Duration::from_secs(2);
 
 /// How long a page may go without a message or an answer to a ping before
 /// its connection is closed, releasing what it held.
-const SILENCE: Duration = Duration::from_secs(6);
+pub(super) const SILENCE: Duration = Duration::from_secs(6);
 
 /// How often a page's caller is authorized again while it is connected.
-const RECHECK_EVERY: Duration = Duration::from_secs(30);
+pub(super) const RECHECK_EVERY: Duration = Duration::from_secs(30);
 
 /// The largest message a page may send: text up to [`MAX_TEXT`]
 /// characters, each at most 12 bytes once escaped.

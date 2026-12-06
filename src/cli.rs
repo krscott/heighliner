@@ -23,6 +23,7 @@ use crate::api::{
 use crate::http::{self, BoxError};
 use crate::model::{Direction, NodeId, ReplicaState};
 use crate::tailscale::{self, LocalApi};
+use crate::tv::{Input, TvName};
 
 /// How long a request may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -30,6 +31,10 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the daemon may take to act on a Peripheral, which can involve
 /// another Node scanning for it, then pairing and connecting it.
 const PERIPHERAL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long the daemon may take to act on a TV, which can involve waiting
+/// for someone to accept its pairing prompt, or for it to come on.
+const TV_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long connecting to one of the daemon's addresses may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -189,6 +194,24 @@ impl Client {
     ) -> Result<api::Done, Error> {
         let path = api::peripheral(peripheral);
         self.call_for(Method::POST, &path, Some(action), PERIPHERAL_TIMEOUT)
+            .await
+    }
+
+    pub async fn tvs(&self) -> Result<api::FleetTvs, Error> {
+        self.call(Method::GET, api::TVS, None::<&()>).await
+    }
+
+    /// Carries out `action` on the daemon's TV `tv`, which can take a
+    /// while, as when it waits for its pairing prompt to be accepted.
+    pub async fn act_on_tv(&self, tv: &TvName, action: &api::TvAction) -> Result<(), Error> {
+        self.call_for::<api::Done>(Method::POST, &api::tv(tv), Some(action), TV_TIMEOUT)
+            .await
+            .map(drop)
+    }
+
+    /// The inputs of the daemon's TV `tv`.
+    pub async fn tv_inputs(&self, tv: &TvName) -> Result<Vec<Input>, Error> {
+        self.call_for(Method::GET, &api::tv_inputs(tv), None::<&()>, TV_TIMEOUT)
             .await
     }
 
@@ -534,6 +557,50 @@ pub fn format_peripherals(view: &api::Peripherals) -> String {
     if !unknown.is_empty() {
         out.push_str("Nodes not shown:\n");
         out.extend(unknown);
+    }
+    out
+}
+
+/// The Fleet's TVs as text, each with the Node that declares it, then the
+/// Nodes that couldn't say.
+pub fn format_tvs(view: &api::FleetTvs) -> String {
+    let mut out = String::new();
+    if view.tvs.is_empty() {
+        out.push_str("No Node that could be asked declares a TV.\n");
+    }
+    for tv in &view.tvs {
+        out.push_str(&format!(
+            "{} ({}) on {}\n",
+            tv.name,
+            tv.tv.address,
+            view.node_name(&tv.node)
+        ));
+    }
+    let unknown: Vec<String> = view
+        .nodes
+        .iter()
+        .filter_map(|node| {
+            let problem = node.problem.as_ref()?;
+            Some(format!("  {} {problem}\n", view.node_name(&node.node)))
+        })
+        .collect();
+    if !unknown.is_empty() {
+        out.push_str("Nodes not shown:\n");
+        out.extend(unknown);
+    }
+    out
+}
+
+/// A TV's inputs as text, with the ID to switch to each.
+pub fn format_inputs(inputs: &[Input]) -> String {
+    let mut out = String::new();
+    for input in inputs {
+        let unplugged = if input.connected {
+            ""
+        } else {
+            " (nothing plugged in)"
+        };
+        out.push_str(&format!("{}: {}{unplugged}\n", input.id, input.label));
     }
     out
 }

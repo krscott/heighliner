@@ -27,6 +27,14 @@
 //! keep = { daily = 30, monthly = 12 } # optional; "forever" keeps a level
 //! ```
 //!
+//! and the TVs it controls, each keyed by its name (ADR-0009), which are
+//! only declared by hand:
+//!
+//! ```toml
+//! [tvs.living-room]
+//! address = "192.168.1.50"  # on this Node's LAN; reserve it for the TV
+//! ```
+//!
 //! Edits keep the file's comments and ordering. A write resolves symlinks
 //! first, then writes a temporary file next to the target and renames it
 //! over the target, so the write is atomic and a symlinked file stays a
@@ -46,6 +54,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 use crate::backup::{Backup, BackupName, Count, Destination, Keep};
 use crate::config::Change;
 use crate::model::{AbsPath, ExcludePattern, ItemId, Replica, Role};
+use crate::tv::{Tv, TvName};
 
 /// The file's name in the state directory, unless another is configured.
 pub const DEFAULT_NAME: &str = "config.toml";
@@ -65,6 +74,7 @@ const MAX_LINKS: usize = 40;
 pub struct Declared {
     pub replicas: BTreeMap<ItemId, Replica>,
     pub backups: BTreeMap<BackupName, Backup>,
+    pub tvs: BTreeMap<TvName, Tv>,
 }
 
 /// Why a config file couldn't be read, written or edited.
@@ -150,6 +160,13 @@ struct BackupDeclaration {
     keep: Option<Keep>,
 }
 
+/// A TV as the file declares it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TvDeclaration {
+    address: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contents {
@@ -157,6 +174,8 @@ struct Contents {
     replicas: BTreeMap<String, Declaration>,
     #[serde(default)]
     backups: BTreeMap<String, BackupDeclaration>,
+    #[serde(default)]
+    tvs: BTreeMap<String, TvDeclaration>,
 }
 
 /// A Node's config file at `path`, where `~` in a path on this Node stands
@@ -248,6 +267,17 @@ impl ConfigFile {
                 .check()
                 .map_err(|error| invalid(format!("backups.{key}.{error}")))?;
             declared.backups.insert(name, backup);
+        }
+        for (key, declaration) in contents.tvs {
+            let name =
+                TvName::new(key.clone()).map_err(|error| invalid(format!("tvs.{key}: {error}")))?;
+            let address = declaration.address.parse().map_err(|_| {
+                invalid(format!(
+                    "tvs.{key}.address: {:?} isn't an IP address",
+                    declaration.address
+                ))
+            })?;
+            declared.tvs.insert(name, Tv { address });
         }
         Ok(declared)
     }

@@ -20,3 +20,4 @@ pub mod protocol;
 pub mod record;
 pub mod syncthing;
 pub mod tailscale;
+pub mod tv;

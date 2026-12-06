@@ -120,7 +120,7 @@ fn reads_the_tvs_it_declares_and_keeps_them_through_edits() {
     let path = dir.path().join("config.toml");
     fs::write(
         &path,
-        "[tvs.living-room]\naddress = \"192.168.1.50\"\n\n[tvs.den]\naddress = \"fd00::2\"\n",
+        "[tvs.living-room]\naddress = \"192.168.1.50\"\n\n[tvs.den]\naddress = \"192.168.1.51\"\n",
     )
     .unwrap();
     let config = file(&path);
@@ -128,7 +128,7 @@ fn reads_the_tvs_it_declares_and_keeps_them_through_edits() {
         (
             TvName::new("den").unwrap(),
             Tv {
-                address: "fd00::2".parse().unwrap(),
+                address: "192.168.1.51".parse().unwrap(),
             },
         ),
         (
@@ -202,7 +202,11 @@ fn mistakes_are_refused_saying_where() {
         ),
         (
             "[tvs.tv]\naddress = \"tv.lan\"\n".to_owned(),
-            "tvs.tv.address: \"tv.lan\" isn't an IP address",
+            "tvs.tv.address: \"tv.lan\" isn't an IPv4 address",
+        ),
+        (
+            "[tvs.tv]\naddress = \"fd00::2\"\n".to_owned(),
+            "tvs.tv.address: \"fd00::2\" isn't an IPv4 address",
         ),
         ("[tvs.tv]\naddress = \"10.0.0.2\"\nmac = \"x\"\n".to_owned(), "mac"),
         ("replicas = 1".to_owned(), "replicas"),

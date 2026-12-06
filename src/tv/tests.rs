@@ -19,7 +19,7 @@ async fn fixture() -> Fixture {
     let tvs = Tvs::plain(state_dir.path(), tv.addr.port());
     Fixture {
         declared: Tv {
-            address: tv.addr.ip(),
+            address: Ipv4Addr::LOCALHOST,
         },
         tv,
         tvs,
@@ -28,10 +28,32 @@ async fn fixture() -> Fixture {
     }
 }
 
+fn press(buttons: &[Button]) -> Action {
+    Action::Press {
+        buttons: buttons.to_vec(),
+    }
+}
+
+fn text(delete: u32, text: &str, enter: bool) -> Action {
+    Action::Text {
+        delete,
+        text: text.to_owned(),
+        enter,
+    }
+}
+
 impl Fixture {
+    async fn act(&self, action: Action) -> Result<(), Error> {
+        tokio::time::timeout(WAIT, self.tvs.act(&self.name, &self.declared, action))
+            .await
+            .unwrap()
+    }
+
     /// Pairs, accepting the TV's prompt.
     async fn pair(&self) {
-        let pressing = self.tvs.press(&self.name, &self.declared, &[Button::Home]);
+        let pressing = self
+            .tvs
+            .act(&self.name, &self.declared, press(&[Button::Home]));
         let accepting = async {
             while self.tv.screen().prompts == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -75,15 +97,27 @@ fn tv_names_are_like_backup_names() {
 }
 
 #[test]
+fn macs_are_read_strictly_and_written_plainly() {
+    let mac: Mac = "a0:B1:c2:d3:e4:f5".parse().unwrap();
+    assert_eq!(mac.to_string(), "a0:b1:c2:d3:e4:f5");
+    assert_eq!("a0-b1-c2-d3-e4-f5".parse(), Ok(mac));
+    for bad in [
+        "",
+        "a0:b1:c2:d3:e4",
+        "a0:b1:c2:d3:e4:f5:06",
+        "a0:b1:c2:d3:e4:f",
+        "g0:b1:c2:d3:e4:f5",
+    ] {
+        assert!(bad.parse::<Mac>().is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn magic_packets_repeat_the_mac_after_six_ff_bytes() {
-    let packet = magic_packet("a0:B1:c2:d3:e4:f5").unwrap();
+    let packet = magic_packet(&"a0:b1:c2:d3:e4:f5".parse().unwrap());
     assert_eq!(packet.len(), 102);
     assert_eq!(&packet[..6], &[0xff; 6]);
     assert_eq!(&packet[96..], &[0xa0, 0xb1, 0xc2, 0xd3, 0xe4, 0xf5]);
-    assert_eq!(magic_packet("a0-b1-c2-d3-e4-f5"), Some(packet));
-    assert_eq!(magic_packet("a0:b1:c2:d3:e4"), None);
-    assert_eq!(magic_packet("a0:b1:c2:d3:e4:f5:06"), None);
-    assert_eq!(magic_packet("a0:b1:c2:d3:e4:f"), None);
 }
 
 #[tokio::test]
@@ -110,14 +144,12 @@ async fn first_use_pairs_and_saves_the_key_and_macs() {
 async fn one_connection_serves_commands_until_idle() {
     let f = fixture().await;
     f.pair().await;
-    f.tvs
-        .press(&f.name, &f.declared, &[Button::Up, Button::Ok])
-        .await
-        .unwrap();
-    f.tvs
-        .switch_input(&f.name, &f.declared, "HDMI_2")
-        .await
-        .unwrap();
+    f.act(press(&[Button::Up, Button::Ok])).await.unwrap();
+    f.act(Action::Input {
+        id: "HDMI_2".to_owned(),
+    })
+    .await
+    .unwrap();
     assert_eq!(f.presses(3).await, ["HOME", "UP", "ENTER"]);
     let screen = f.tv.screen();
     assert_eq!(screen.input, "HDMI_2");
@@ -131,7 +163,7 @@ async fn a_saved_key_pairs_without_a_prompt() {
     f.pair().await;
     // Another daemon, with the same state directory.
     let tvs = Tvs::plain(f.state_dir.path(), f.tv.addr.port());
-    tokio::time::timeout(WAIT, tvs.press(&f.name, &f.declared, &[Button::Back]))
+    tokio::time::timeout(WAIT, tvs.act(&f.name, &f.declared, press(&[Button::Back])))
         .await
         .unwrap()
         .unwrap();
@@ -143,10 +175,13 @@ async fn a_saved_key_pairs_without_a_prompt() {
 async fn a_denied_prompt_says_so() {
     let f = fixture().await;
     f.tv.screen().deny = true;
-    let error = tokio::time::timeout(WAIT, f.tvs.press(&f.name, &f.declared, &[Button::Home]))
-        .await
-        .unwrap()
-        .unwrap_err();
+    let error = tokio::time::timeout(
+        WAIT,
+        f.tvs.act(&f.name, &f.declared, press(&[Button::Home])),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
     assert!(error.to_string().contains("turned down pairing"), "{error}");
 }
 
@@ -176,28 +211,18 @@ async fn inputs_are_listed() {
 async fn text_goes_to_the_open_keyboard_or_is_refused() {
     let f = fixture().await;
     f.pair().await;
-    let error = f
-        .tvs
-        .edit_text(&f.name, &f.declared, 0, "hi", false)
-        .await
-        .unwrap_err();
+    let error = f.act(text(0, "hi", false)).await.unwrap_err();
     assert!(
         error.to_string().contains("Keyboard is not open"),
         "{error}"
     );
     f.tv.screen().text = Some(String::new());
-    f.tvs
-        .edit_text(&f.name, &f.declared, 0, "helo", false)
-        .await
-        .unwrap();
-    f.tvs
-        .edit_text(&f.name, &f.declared, 2, "llo", true)
-        .await
-        .unwrap();
+    f.act(text(0, "helo", false)).await.unwrap();
+    f.act(text(2, "llo", true)).await.unwrap();
     assert_eq!(f.tv.screen().text.as_deref(), Some("hello\n"));
     let long = "x".repeat(MAX_TEXT + 1);
     assert!(matches!(
-        f.tvs.edit_text(&f.name, &f.declared, 0, &long, false).await,
+        f.act(text(0, &long, false)).await,
         Err(Error::TooLong)
     ));
 }
@@ -206,10 +231,13 @@ async fn text_goes_to_the_open_keyboard_or_is_refused() {
 async fn an_unreachable_tv_says_it_is_off() {
     let f = fixture().await;
     f.tv.turn_off();
-    let error = tokio::time::timeout(WAIT, f.tvs.press(&f.name, &f.declared, &[Button::Home]))
-        .await
-        .unwrap()
-        .unwrap_err();
+    let error = tokio::time::timeout(
+        WAIT,
+        f.tvs.act(&f.name, &f.declared, press(&[Button::Home])),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
     assert!(matches!(error, Error::Unreachable(_)), "{error}");
 }
 
@@ -220,7 +248,7 @@ async fn a_tv_in_standby_is_off() {
     // A new connection finds it in standby.
     f.tv.screen().standby = true;
     let tvs = Tvs::plain(f.state_dir.path(), f.tv.addr.port());
-    let error = tokio::time::timeout(WAIT, tvs.press(&f.name, &f.declared, &[Button::Home]))
+    let error = tokio::time::timeout(WAIT, tvs.act(&f.name, &f.declared, press(&[Button::Home])))
         .await
         .unwrap()
         .unwrap_err();
@@ -231,8 +259,24 @@ async fn a_tv_in_standby_is_off() {
 async fn turning_on_needs_a_known_mac() {
     let f = fixture().await;
     f.tv.turn_off();
-    let error = f.tvs.turn_on(&f.name, &f.declared).await.unwrap_err();
+    let error = f.act(Action::On).await.unwrap_err();
     assert!(matches!(error, Error::NoMac), "{error}");
+}
+
+#[tokio::test]
+async fn turning_on_one_already_on_needs_no_mac() {
+    let f = fixture().await;
+    f.tv.screen().key = Some("known".to_owned());
+    std::fs::write(
+        f.state_dir.path().join(PAIRINGS_FILE),
+        r#"{"living-room":{"key":"known"}}"#,
+    )
+    .unwrap();
+    let tvs = Tvs::plain(f.state_dir.path(), f.tv.addr.port());
+    tokio::time::timeout(WAIT, tvs.act(&f.name, &f.declared, Action::On))
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -241,9 +285,14 @@ async fn a_watching_page_sees_the_tv_turn_off_and_come_back() {
     f.pair().await;
     let mut watcher = f.tvs.watch(&f.name, &f.declared);
     assert!(matches!(watcher.state(), TvState::On { .. }));
-    f.tvs.turn_off(&f.name, &f.declared).await.unwrap();
+    f.act(Action::Off).await.unwrap();
     let state = tokio::time::timeout(WAIT, watcher.changed()).await.unwrap();
-    assert!(matches!(state, TvState::Off { .. }), "{state:?}");
+    assert_eq!(
+        *state,
+        TvState::Off {
+            why: "it was turned off".to_owned()
+        }
+    );
     // It comes back on, as Wake-on-LAN would have it.
     f.tv.screen().off = false;
     let state = tokio::time::timeout(WAIT, async {
@@ -264,10 +313,68 @@ async fn a_changed_address_gets_a_new_connection() {
     let f = fixture().await;
     f.pair().await;
     let moved = Tv {
-        address: "127.0.0.2".parse().unwrap(),
+        address: Ipv4Addr::new(127, 0, 0, 2),
     };
     let old = f.tvs.session(&f.name, &f.declared);
     let new = f.tvs.session(&f.name, &moved);
     assert!(!Arc::ptr_eq(&old, &new));
     assert!(Arc::ptr_eq(&new, &f.tvs.session(&f.name, &moved)));
+}
+
+#[tokio::test]
+async fn a_denied_prompt_isnt_shown_again_until_asked() {
+    let f = fixture().await;
+    f.tv.screen().deny = true;
+    let mut watcher = f.tvs.watch(&f.name, &f.declared);
+    let state = tokio::time::timeout(WAIT, async {
+        loop {
+            if let TvState::Off { why } = watcher.changed().await {
+                return why.clone();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(state.contains("turned down pairing"), "{state}");
+    // Longer than a retry would wait.
+    tokio::time::sleep(RETRY * 2).await;
+    assert_eq!(f.tv.screen().prompts, 1);
+    // A command asks again.
+    f.pair().await;
+    assert_eq!(f.tv.screen().prompts, 2);
+}
+
+#[tokio::test]
+async fn a_failed_command_tries_again_rather_than_repeat_its_reason() {
+    let f = fixture().await;
+    f.pair().await;
+    f.presses(1).await;
+    let mut watcher = f.tvs.watch(&f.name, &f.declared);
+    f.tv.turn_off();
+    // Off, the page's session keeps retrying.
+    tokio::time::timeout(WAIT, async {
+        while !matches!(watcher.changed().await, TvState::Off { .. }) {}
+    })
+    .await
+    .unwrap();
+    assert!(f.act(press(&[Button::Up])).await.is_err());
+    f.tv.screen().off = false;
+    f.act(press(&[Button::Down])).await.unwrap();
+    assert_eq!(f.presses(2).await, ["HOME", "DOWN"]);
+    drop(watcher);
+}
+
+#[test]
+fn pairings_saved_after_a_failed_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    // Missing, the directory can't take the file.
+    let pairings = Pairings::open(&state_dir);
+    let name = TvName::new("tv").unwrap();
+    pairings.update(&name, |pairing| pairing.key = Some("k".to_owned()));
+    std::fs::create_dir(&state_dir).unwrap();
+    // Unchanged, but not yet saved.
+    pairings.update(&name, |pairing| pairing.key = Some("k".to_owned()));
+    let reopened = Pairings::open(&state_dir);
+    assert_eq!(reopened.get(&name).key.as_deref(), Some("k"));
 }

@@ -2,8 +2,8 @@
 //!
 //! Daemons pull each other's records, and the states of each other's
 //! Replicas, ask each other for their Peripherals and to act on them
-//! (ADR-0006) and for their TVs (ADR-0009), and send edits of a Node's Replicas to that Node
-//! (ADR-0008). `GET /node/hello` says which major
+//! (ADR-0006) and for their TVs (ADR-0009), and send edits of a Node's
+//! Replicas to that Node (ADR-0008). `GET /node/hello` says which major
 //! version of the protocol a Node speaks; every version keeps its
 //! `protocol` and `heighliner` fields. Every other route sits under
 //! `/node/v<major>/`, and Nodes whose majors differ don't exchange records.

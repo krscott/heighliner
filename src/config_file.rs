@@ -273,7 +273,7 @@ impl ConfigFile {
                 TvName::new(key.clone()).map_err(|error| invalid(format!("tvs.{key}: {error}")))?;
             let address = declaration.address.parse().map_err(|_| {
                 invalid(format!(
-                    "tvs.{key}.address: {:?} isn't an IP address",
+                    "tvs.{key}.address: {:?} isn't an IPv4 address",
                     declaration.address
                 ))
             })?;

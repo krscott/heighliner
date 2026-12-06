@@ -23,7 +23,7 @@ use crate::api::{
 use crate::http::{self, BoxError};
 use crate::model::{Direction, NodeId, ReplicaState};
 use crate::tailscale::{self, LocalApi};
-use crate::tv::{Input, TvName};
+use crate::tv::{Action, Input, TvName};
 
 /// How long a request may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -203,7 +203,7 @@ impl Client {
 
     /// Carries out `action` on the daemon's TV `tv`, which can take a
     /// while, as when it waits for its pairing prompt to be accepted.
-    pub async fn act_on_tv(&self, tv: &TvName, action: &api::TvAction) -> Result<(), Error> {
+    pub async fn act_on_tv(&self, tv: &TvName, action: &Action) -> Result<(), Error> {
         self.call_for::<api::Done>(Method::POST, &api::tv(tv), Some(action), TV_TIMEOUT)
             .await
             .map(drop)

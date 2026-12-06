@@ -11,14 +11,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use self::webos::{Client, Transport};
@@ -31,6 +31,13 @@ const IDLE: Duration = Duration::from_secs(60);
 /// How long to wait before connecting again while a page is open, after
 /// the TV couldn't be reached.
 const RETRY: Duration = Duration::from_secs(2);
+
+/// How often a connection in use is pinged.
+const PING_EVERY: Duration = Duration::from_secs(5);
+
+/// How long a TV may send nothing, pongs included, before its connection is
+/// taken to be dead, as when it loses power without closing it.
+const SILENCE: Duration = Duration::from_secs(12);
 
 /// How long a TV may take to come on and answer after being woken.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -90,8 +97,56 @@ impl fmt::Display for TvName {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tv {
     /// Its address on the Node's LAN, which should be reserved for it:
-    /// pairing is tied to it.
-    pub address: IpAddr,
+    /// pairing is tied to it. IPv4, as Wake-on-LAN's broadcast is.
+    pub address: Ipv4Addr,
+}
+
+/// A network interface's MAC address, written as six hex bytes separated
+/// by colons or dashes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Mac([u8; 6]);
+
+impl std::str::FromStr for Mac {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let invalid = || format!("{text:?} isn't a MAC address");
+        let mut bytes = [0; 6];
+        let mut parts = text.split([':', '-']);
+        for byte in &mut bytes {
+            let part = parts
+                .next()
+                .filter(|part| part.len() == 2)
+                .ok_or_else(invalid)?;
+            *byte = u8::from_str_radix(part, 16).map_err(|_| invalid())?;
+        }
+        match parts.next() {
+            None => Ok(Self(bytes)),
+            Some(_) => Err(invalid()),
+        }
+    }
+}
+
+impl TryFrom<String> for Mac {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl From<Mac> for String {
+    fn from(mac: Mac) -> Self {
+        mac.to_string()
+    }
+}
+
+impl fmt::Display for Mac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d, e, g] = self.0;
+        write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")
+    }
 }
 
 /// A button on the TV's remote.
@@ -149,14 +204,32 @@ pub struct Input {
     pub connected: bool,
 }
 
-impl From<webos::Input> for Input {
-    fn from(input: webos::Input) -> Self {
-        Self {
-            id: input.id,
-            label: input.label,
-            connected: input.connected,
-        }
-    }
+/// What to do with a TV.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum Action {
+    /// Wake it with Wake-on-LAN, and wait for it to answer.
+    On,
+    Off,
+    /// Press these buttons, in order.
+    Press {
+        buttons: Vec<Button>,
+    },
+    /// Switch to the input with this ID.
+    Input {
+        id: String,
+    },
+    /// Edit the text field its system keyboard is open for: delete
+    /// `delete` characters before the cursor, type `text`, then press
+    /// Enter if `enter`.
+    Text {
+        #[serde(default)]
+        delete: u32,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        enter: bool,
+    },
 }
 
 /// How a TV's connection stands, as its page shows it.
@@ -215,14 +288,14 @@ impl std::error::Error for Error {}
 
 /// Why talking to the TV at `ip` failed, saying what to do when the
 /// daemon's sandbox stopped it.
-fn describe(ip: IpAddr, error: &webos::Error) -> String {
+fn describe(ip: Ipv4Addr, error: &webos::Error) -> String {
     match error.io() {
         Some(io) if io.kind() == io::ErrorKind::PermissionDenied => sandboxed(ip),
         _ => error.to_string(),
     }
 }
 
-fn sandboxed(ip: IpAddr) -> String {
+fn sandboxed(ip: Ipv4Addr) -> String {
     format!(
         "this Node's sandbox doesn't let heighliner reach {ip}; add its network to services.heighliner.tvNetworks"
     )
@@ -237,13 +310,19 @@ struct Pairing {
     key: Option<String>,
     /// Its network interfaces' MAC addresses.
     #[serde(default)]
-    macs: Vec<String>,
+    macs: Vec<Mac>,
 }
 
 /// Each TV's [`Pairing`], in a file only the daemon reads.
 struct Pairings {
     path: PathBuf,
-    saved: Mutex<BTreeMap<TvName, Pairing>>,
+    known: Mutex<Known>,
+}
+
+struct Known {
+    pairings: BTreeMap<TvName, Pairing>,
+    /// Whether `pairings` differ from the file, after a write failed.
+    unsaved: bool,
 }
 
 impl Pairings {
@@ -262,33 +341,41 @@ impl Pairings {
         };
         Self {
             path,
-            saved: Mutex::new(saved),
+            known: Mutex::new(Known {
+                pairings: saved,
+                unsaved: false,
+            }),
         }
     }
 
     fn get(&self, tv: &TvName) -> Pairing {
-        self.saved
+        self.known
             .lock()
             .unwrap()
+            .pairings
             .get(tv)
             .cloned()
             .unwrap_or_default()
     }
 
     /// Changes what is kept of `tv` with `change`, saving it if that
-    /// changed it.
+    /// changed it or an earlier save failed.
     fn update(&self, tv: &TvName, change: impl FnOnce(&mut Pairing)) {
-        let mut saved = self.saved.lock().unwrap();
-        let pairing = saved.entry(tv.clone()).or_default();
+        let mut known = self.known.lock().unwrap();
+        let pairing = known.pairings.entry(tv.clone()).or_default();
         let before = pairing.clone();
         change(pairing);
-        if *pairing == before {
+        if *pairing == before && !known.unsaved {
             return;
         }
-        let bytes = serde_json::to_vec_pretty(&*saved).expect("pairings serialize");
-        if let Err(error) = crate::atomic::write(&self.path, &bytes, 0o600) {
-            tracing::warn!(path = %self.path.display(), %error, "can't save the TVs' keys");
-        }
+        let bytes = serde_json::to_vec_pretty(&known.pairings).expect("pairings serialize");
+        known.unsaved = match crate::atomic::write(&self.path, &bytes, 0o600) {
+            Ok(()) => false,
+            Err(error) => {
+                tracing::warn!(path = %self.path.display(), %error, "can't save the TVs' keys");
+                true
+            }
+        };
     }
 }
 
@@ -339,6 +426,7 @@ impl Tvs {
             holders: AtomicUsize::new(0),
             last_used: Mutex::new(Instant::now()),
             running: AtomicBool::new(false),
+            retry_now: Notify::new(),
         });
         sessions.insert(name.clone(), session.clone());
         session
@@ -367,69 +455,68 @@ impl Tvs {
         Ok((hold, client))
     }
 
-    pub async fn press(&self, name: &TvName, tv: &Tv, buttons: &[Button]) -> Result<(), Error> {
-        let (_hold, client) = self.ready(name, tv).await?;
-        for button in buttons {
-            client.press(button.webos()).await.map_err(Error::Failed)?;
+    /// Carries out `action` on the TV.
+    pub async fn act(&self, name: &TvName, tv: &Tv, action: Action) -> Result<(), Error> {
+        match action {
+            Action::On => self.turn_on(name, tv).await,
+            Action::Off => {
+                let (_hold, client) = self.ready(name, tv).await?;
+                client.turn_off().await.map_err(Error::Failed)
+            }
+            Action::Press { buttons } => {
+                let (_hold, client) = self.ready(name, tv).await?;
+                for button in buttons {
+                    client.press(button.webos()).await.map_err(Error::Failed)?;
+                }
+                Ok(())
+            }
+            Action::Input { id } => {
+                let (_hold, client) = self.ready(name, tv).await?;
+                client.switch_input(&id).await.map_err(Error::Failed)
+            }
+            Action::Text {
+                delete,
+                text,
+                enter,
+            } => {
+                if text.chars().count() > MAX_TEXT {
+                    return Err(Error::TooLong);
+                }
+                let (_hold, client) = self.ready(name, tv).await?;
+                if delete > 0 {
+                    client
+                        .delete_characters(delete)
+                        .await
+                        .map_err(Error::Failed)?;
+                }
+                if !text.is_empty() {
+                    client.insert_text(&text).await.map_err(Error::Failed)?;
+                }
+                if enter {
+                    client.send_enter().await.map_err(Error::Failed)?;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     pub async fn inputs(&self, name: &TvName, tv: &Tv) -> Result<Vec<Input>, Error> {
         let (_hold, client) = self.ready(name, tv).await?;
-        let inputs = client.inputs().await.map_err(Error::Failed)?;
-        Ok(inputs.into_iter().map(Input::from).collect())
+        client.inputs().await.map_err(Error::Failed)
     }
 
-    pub async fn switch_input(&self, name: &TvName, tv: &Tv, id: &str) -> Result<(), Error> {
-        let (_hold, client) = self.ready(name, tv).await?;
-        client.switch_input(id).await.map_err(Error::Failed)
-    }
-
-    /// Edits the text field the TV's system keyboard is open for: deletes
-    /// `delete` characters before the cursor, types `text`, then presses
-    /// Enter if `enter`.
-    pub async fn edit_text(
-        &self,
-        name: &TvName,
-        tv: &Tv,
-        delete: u32,
-        text: &str,
-        enter: bool,
-    ) -> Result<(), Error> {
-        if text.chars().count() > MAX_TEXT {
-            return Err(Error::TooLong);
-        }
-        let (_hold, client) = self.ready(name, tv).await?;
-        if delete > 0 {
-            client
-                .delete_characters(delete)
-                .await
-                .map_err(Error::Failed)?;
-        }
-        if !text.is_empty() {
-            client.insert_text(text).await.map_err(Error::Failed)?;
-        }
-        if enter {
-            client.send_enter().await.map_err(Error::Failed)?;
-        }
-        Ok(())
-    }
-
-    pub async fn turn_off(&self, name: &TvName, tv: &Tv) -> Result<(), Error> {
-        let (_hold, client) = self.ready(name, tv).await?;
-        client.turn_off().await.map_err(Error::Failed)
-    }
-
-    /// Wakes the TV with Wake-on-LAN, then waits for it to answer.
-    pub async fn turn_on(&self, name: &TvName, tv: &Tv) -> Result<(), Error> {
+    /// Wakes the TV with Wake-on-LAN, then waits for it to answer. With its
+    /// MAC addresses not known yet, it can only be found already on.
+    async fn turn_on(&self, name: &TvName, tv: &Tv) -> Result<(), Error> {
         let session = self.session(name, tv);
-        if matches!(*session.state.borrow(), Link::On { .. }) {
-            return Ok(());
-        }
+        // Held, so the session keeps trying until the TV answers.
+        let _hold = Hold::new(&session);
         let macs = self.pairings.get(name).macs;
         if macs.is_empty() {
-            return Err(Error::NoMac);
+            return match session.client().await {
+                Ok(_) => Ok(()),
+                Err(_) => Err(Error::NoMac),
+            };
         }
         wake(tv.address, &macs).map_err(|error| {
             Error::Wake(if error.kind() == io::ErrorKind::PermissionDenied {
@@ -438,9 +525,8 @@ impl Tvs {
                 error.to_string()
             })
         })?;
-        // Held, so the session keeps trying until the TV answers.
-        let _hold = Hold::new(&session);
         session.start();
+        session.retry();
         let mut states = session.state.subscribe();
         let on = tokio::time::timeout(
             WAKE_TIMEOUT,
@@ -460,7 +546,7 @@ impl Tvs {
 /// Sends Wake-on-LAN packets for each of `macs` to the broadcast address,
 /// from the address this Node reaches `ip` from, so they leave on the
 /// TV's LAN.
-fn wake(ip: IpAddr, macs: &[String]) -> io::Result<()> {
+fn wake(ip: Ipv4Addr, macs: &[Mac]) -> io::Result<()> {
     let local = {
         let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         probe.connect((ip, 9))?;
@@ -469,36 +555,19 @@ fn wake(ip: IpAddr, macs: &[String]) -> io::Result<()> {
     let socket = UdpSocket::bind(SocketAddr::new(local, 0))?;
     socket.set_broadcast(true)?;
     for mac in macs {
-        let packet = magic_packet(mac).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{mac:?} isn't a MAC address"),
-            )
-        })?;
-        socket.send_to(&packet, (Ipv4Addr::BROADCAST, 9))?;
+        socket.send_to(&magic_packet(mac), (Ipv4Addr::BROADCAST, 9))?;
     }
     Ok(())
 }
 
-/// The Wake-on-LAN packet for `mac`, written as six hex bytes separated by
-/// colons or dashes.
-fn magic_packet(mac: &str) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = mac
-        .split([':', '-'])
-        .map(|byte| {
-            u8::from_str_radix(byte, 16)
-                .ok()
-                .filter(|_| byte.len() == 2)
-        })
-        .collect::<Option<_>>()?;
-    if bytes.len() != 6 {
-        return None;
-    }
+/// The Wake-on-LAN packet for `mac`: six 0xff bytes, then the address 16
+/// times.
+fn magic_packet(mac: &Mac) -> Vec<u8> {
     let mut packet = vec![0xff; 6];
     for _ in 0..16 {
-        packet.extend_from_slice(&bytes);
+        packet.extend_from_slice(&mac.0);
     }
-    Some(packet)
+    packet
 }
 
 /// How a session's connection stands.
@@ -533,7 +602,7 @@ impl Link {
 /// A TV in use, and the task that connects to it.
 struct Session {
     name: TvName,
-    ip: IpAddr,
+    ip: Ipv4Addr,
     transport: Transport,
     pairings: Arc<Pairings>,
     state: watch::Sender<Link>,
@@ -542,6 +611,9 @@ struct Session {
     last_used: Mutex<Instant>,
     /// Whether the task that connects is running.
     running: AtomicBool,
+    /// Has the task try again now, rather than after [`RETRY`] or, paused,
+    /// when asked.
+    retry_now: Notify,
 }
 
 impl Session {
@@ -565,9 +637,25 @@ impl Session {
         !self.in_use() && self.last_used.lock().unwrap().elapsed() >= IDLE
     }
 
-    /// The connection, once ready, connecting if needed.
+    /// Has the task, if it is waiting to connect again, try now.
+    fn retry(&self) {
+        let retrying = self.state.send_if_modified(|link| {
+            let off = matches!(link, Link::Off { .. });
+            if off {
+                *link = Link::Connecting;
+            }
+            off
+        });
+        if retrying {
+            self.retry_now.notify_one();
+        }
+    }
+
+    /// The connection, once ready, connecting if needed: if the last try
+    /// failed, it tries again rather than give its old reason.
     async fn client(self: &Arc<Self>) -> Result<Arc<Client>, Error> {
         self.start();
+        self.retry();
         let mut states = self.state.subscribe();
         let settled = states
             .wait_for(|link| matches!(link, Link::On { .. } | Link::Off { .. }))
@@ -594,42 +682,59 @@ impl Session {
     }
 
     async fn connect_while_used(&self) {
+        let mut ticks = tokio::time::interval(Duration::from_secs(1));
         loop {
-            match self.connect().await {
+            let paused = match self.connect().await {
                 Ok(client) => {
-                    let mut idle = tokio::time::interval(Duration::from_secs(1));
-                    loop {
+                    let mut pinged = Instant::now();
+                    let why = loop {
                         tokio::select! {
-                            () = client.closed() => break,
-                            _ = idle.tick() => if self.idle() {
-                                self.state.send_replace(Link::Idle);
-                                return;
-                            },
+                            why = client.closed() => break why,
+                            _ = ticks.tick() => {
+                                if self.idle() {
+                                    self.state.send_replace(Link::Idle);
+                                    return;
+                                }
+                                if client.silent_for() >= SILENCE {
+                                    client.close("the TV stopped answering");
+                                } else if pinged.elapsed() >= PING_EVERY {
+                                    pinged = Instant::now();
+                                    client.ping().await;
+                                }
+                            }
                         }
-                    }
-                    tracing::info!(tv = %self.name, "the TV closed the connection");
-                    self.state.send_replace(Link::Off {
-                        why: "it closed the connection".to_owned(),
-                    });
+                    };
+                    tracing::info!(tv = %self.name, %why, "the connection to the TV ended");
+                    self.state.send_replace(Link::Off { why });
+                    false
                 }
-                Err(why) => {
+                Err((why, paused)) => {
                     tracing::debug!(tv = %self.name, %why, "can't connect to the TV");
                     self.state.send_replace(Link::Off { why });
+                    paused
                 }
-            }
-            if !self.in_use() {
-                return;
-            }
-            tokio::time::sleep(RETRY).await;
-            if !self.in_use() {
-                return;
+            };
+            // Paused, it waits to be asked, as by a page's command.
+            let again = Instant::now() + RETRY;
+            loop {
+                if !self.in_use() {
+                    return;
+                }
+                tokio::select! {
+                    () = self.retry_now.notified() => break,
+                    _ = ticks.tick() => if !paused && Instant::now() >= again {
+                        break;
+                    },
+                }
             }
         }
     }
 
     /// Connects and pairs, saving what the TV gives, and makes the
     /// connection the session's.
-    async fn connect(&self) -> Result<Arc<Client>, String> {
+    /// Fails saying why, and whether to wait to be asked before trying
+    /// again.
+    async fn connect(&self) -> Result<Arc<Client>, (String, bool)> {
         let key = self.pairings.get(&self.name).key;
         if !matches!(*self.state.borrow(), Link::Off { .. }) {
             self.state.send_replace(Link::Connecting);
@@ -638,15 +743,13 @@ impl Session {
             tracing::info!(tv = %self.name, "the TV shows its pairing prompt");
             self.state.send_replace(Link::Pairing);
         };
-        let paired = webos::connect(&self.transport, self.ip, key.as_deref(), prompted)
+        let paired = webos::connect(&self.transport, self.ip.into(), key.as_deref(), prompted)
             .await
-            .map_err(|error| describe(self.ip, &error))?;
+            .map_err(|error| (describe(self.ip, &error), error.is_unanswered_prompt()))?;
         let client = Arc::new(paired.client);
         self.pairings
             .update(&self.name, |pairing| pairing.key = Some(paired.key));
-        if client.in_standby().await {
-            return Err("it's in standby".to_owned());
-        }
+        // Read even in standby, so that the TV can be woken from it.
         match client.macs().await {
             Ok(macs) if !macs.is_empty() => {
                 self.pairings
@@ -659,8 +762,11 @@ impl Session {
                 tracing::warn!(tv = %self.name, %error, "can't read the TV's MAC address, so it can't be turned on")
             }
         }
+        if client.in_standby().await {
+            return Err(("it's in standby".to_owned(), false));
+        }
         let inputs = match client.inputs().await {
-            Ok(inputs) => inputs.into_iter().map(Input::from).collect(),
+            Ok(inputs) => inputs,
             Err(error) => {
                 tracing::warn!(tv = %self.name, %error, "can't list the TV's inputs");
                 Vec::new()

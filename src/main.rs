@@ -8,7 +8,7 @@ use std::num::NonZeroU32;
 
 use heighliner::daemon::{self, DEFAULT_PORT};
 use heighliner::tailscale::{self, DEFAULT_SOCKET};
-use heighliner::tv::{Button, TvName};
+use heighliner::tv::{Action, Button, TvName};
 use heighliner::{api, cli};
 
 /// A control plane for a Tailscale fleet: keeps directories replicated with
@@ -141,7 +141,8 @@ enum Command {
         action: Option<PeripheralCommand>,
     },
     /// List the Fleet's TVs, or control one this Node's config file
-    /// declares, or another Node's with --on.
+    /// declares, or another Node's with --on; a TV named alone lists its
+    /// inputs. The first use of a TV has it ask to be paired.
     Tv {
         /// The TV, by its name in its Node's config file.
         name: Option<String>,
@@ -436,11 +437,11 @@ async fn run_command(
                         .map(|inputs| print!("{}", cli::format_inputs(&inputs)))
                         .map_err(|error| error.to_string());
                 }
-                Some(TvCommand::On) => api::TvAction::On,
-                Some(TvCommand::Off) => api::TvAction::Off,
-                Some(TvCommand::Press { buttons }) => api::TvAction::Press { buttons },
-                Some(TvCommand::Input { id: Some(id) }) => api::TvAction::Input { id },
-                Some(TvCommand::Type { text, enter }) => api::TvAction::Text {
+                Some(TvCommand::On) => Action::On,
+                Some(TvCommand::Off) => Action::Off,
+                Some(TvCommand::Press { buttons }) => Action::Press { buttons },
+                Some(TvCommand::Input { id: Some(id) }) => Action::Input { id },
+                Some(TvCommand::Type { text, enter }) => Action::Text {
                     delete: 0,
                     text,
                     enter,

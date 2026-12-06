@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,6 +30,8 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{self, ClientConfig, DigitallySignedStruct, SignatureScheme};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{self, Message, http::Uri};
+
+use super::{Input, Mac};
 
 /// The port TVs serve SSAP on over TLS.
 pub const PORT: u16 = 3001;
@@ -101,15 +103,11 @@ impl Transport {
         }
     }
 
-    /// Opens a websocket to `url` at `ip`, on the port `url` names or
-    /// this transport's.
-    async fn open(&self, ip: IpAddr, url: &str) -> Result<Ws, Error> {
-        let port = url
-            .parse::<Uri>()
-            .ok()
-            .and_then(|uri| uri.port_u16())
-            .unwrap_or(self.port);
-        let addr = SocketAddr::new(ip, port);
+    /// Opens a websocket to `path` at `ip`, on this transport's port.
+    async fn open(&self, ip: IpAddr, path: &str) -> Result<Ws, Error> {
+        let scheme = if self.tls.is_some() { "wss" } else { "ws" };
+        let addr = SocketAddr::new(ip, self.port);
+        let url = format!("{scheme}://{addr}{path}");
         let opening = async {
             let tcp = TcpStream::connect(addr)
                 .await
@@ -122,7 +120,7 @@ impl Transport {
                 ),
                 None => Box::new(tcp),
             };
-            let (ws, _) = tokio_tungstenite::client_async(url, stream)
+            let (ws, _) = tokio_tungstenite::client_async(url.as_str(), stream)
                 .await
                 .map_err(Error::Websocket)?;
             Ok(ws)
@@ -130,11 +128,6 @@ impl Transport {
         tokio::time::timeout(CONNECT_TIMEOUT, opening)
             .await
             .map_err(|_| Error::Timeout("connecting"))?
-    }
-
-    fn url(&self, ip: IpAddr) -> String {
-        let scheme = if self.tls.is_some() { "wss" } else { "ws" };
-        format!("{scheme}://{}/", SocketAddr::new(ip, self.port))
     }
 }
 
@@ -205,8 +198,10 @@ pub enum Error {
     Websocket(tungstenite::Error),
     /// It didn't answer in time, while doing what's named.
     Timeout(&'static str),
-    /// It closed the connection.
-    Closed,
+    /// No one accepted its pairing prompt in time.
+    PromptTimeout,
+    /// The connection ended, for the reason given.
+    Closed(String),
     /// It turned down pairing.
     Denied(String),
     /// It refused a request, saying why.
@@ -221,7 +216,8 @@ impl fmt::Display for Error {
             Self::Connect { addr, source } => write!(f, "can't connect to {addr}: {source}"),
             Self::Websocket(error) => write!(f, "the websocket failed: {error}"),
             Self::Timeout(what) => write!(f, "the TV didn't answer in time {what}"),
-            Self::Closed => f.write_str("the TV closed the connection"),
+            Self::PromptTimeout => f.write_str("no one accepted the TV's pairing prompt in time"),
+            Self::Closed(why) => write!(f, "the connection ended: {why}"),
             Self::Denied(why) => write!(f, "the TV turned down pairing: {why}"),
             Self::Refused(why) => write!(f, "the TV refused: {why}"),
             Self::Unexpected(what) => write!(f, "the TV answered something unexpected: {what}"),
@@ -232,6 +228,12 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Error {
+    /// Whether pairing waited on someone at the TV, who turned it down or
+    /// didn't answer, so asking again at once would only bother them.
+    pub fn is_unanswered_prompt(&self) -> bool {
+        matches!(self, Self::Denied(_) | Self::PromptTimeout)
+    }
+
     /// The I/O error connecting failed with, if it did.
     pub fn io(&self) -> Option<&io::Error> {
         match self {
@@ -291,6 +293,12 @@ impl Drop for Task {
 
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Frame>>>>;
 
+/// Why a connection ended after the TV was turned off.
+const TURNED_OFF: &str = "it was turned off";
+
+/// Why a connection ended, once it has.
+type Ended = Arc<watch::Sender<Option<String>>>;
+
 /// A paired connection to a TV.
 pub struct Client {
     ip: IpAddr,
@@ -298,8 +306,12 @@ pub struct Client {
     sink: tokio::sync::Mutex<SplitSink<Ws, Message>>,
     pending: Pending,
     next_id: AtomicU64,
-    /// True once the TV closed the connection.
-    closed: watch::Receiver<bool>,
+    ended: Ended,
+    /// When the TV last sent anything, a pong included.
+    heard: Arc<Mutex<Instant>>,
+    /// Set once the TV is asked to turn off, so that its closing the
+    /// connection is put down to that.
+    turning_off: Arc<AtomicBool>,
     _reader: Task,
     pointer: tokio::sync::Mutex<Option<Pointer>>,
 }
@@ -320,7 +332,7 @@ pub async fn connect(
     key: Option<&str>,
     prompted: impl FnOnce(),
 ) -> Result<Paired, Error> {
-    let mut ws = transport.open(ip, &transport.url(ip)).await?;
+    let mut ws = transport.open(ip, "/").await?;
     let mut register: Value = serde_json::from_str(MANIFEST).expect("the manifest is JSON");
     register["id"] = json!("register");
     if let Some(key) = key {
@@ -335,11 +347,11 @@ pub async fn connect(
         let frame = tokio::time::timeout_at(deadline, next_frame(&mut ws))
             .await
             .map_err(|_| {
-                Error::Timeout(if prompted.is_none() {
-                    "for its pairing prompt to be accepted"
+                if prompted.is_none() {
+                    Error::PromptTimeout
                 } else {
-                    "to the pairing request"
-                })
+                    Error::Timeout("to the pairing request")
+                }
             })??;
         if frame.id.as_deref() != Some("register") {
             continue;
@@ -365,8 +377,16 @@ pub async fn connect(
     };
     let (sink, stream) = ws.split();
     let pending = Pending::default();
-    let (closing, closed) = watch::channel(false);
-    let reader = tokio::spawn(read(stream, pending.clone(), closing));
+    let ended = Ended::new(watch::Sender::new(None));
+    let heard = Arc::new(Mutex::new(Instant::now()));
+    let turning_off = Arc::new(AtomicBool::new(false));
+    let reader = tokio::spawn(read(
+        stream,
+        pending.clone(),
+        ended.clone(),
+        heard.clone(),
+        turning_off.clone(),
+    ));
     Ok(Paired {
         client: Client {
             ip,
@@ -374,7 +394,9 @@ pub async fn connect(
             sink: tokio::sync::Mutex::new(sink),
             pending,
             next_id: AtomicU64::new(0),
-            closed,
+            ended,
+            heard,
+            turning_off,
             _reader: Task(reader),
             pointer: tokio::sync::Mutex::new(None),
         },
@@ -390,7 +412,9 @@ async fn next_frame(ws: &mut Ws) -> Result<Frame, Error> {
                 return serde_json::from_str(text.as_str())
                     .map_err(|error| Error::Unexpected(error.to_string()));
             }
-            Some(Ok(Message::Close(_))) | None => return Err(Error::Closed),
+            Some(Ok(Message::Close(_))) | None => {
+                return Err(Error::Closed("the TV closed it".to_owned()));
+            }
             Some(Ok(_)) => {}
             Some(Err(error)) => return Err(Error::Websocket(error)),
         }
@@ -398,8 +422,15 @@ async fn next_frame(ws: &mut Ws) -> Result<Frame, Error> {
 }
 
 /// Hands each answer on `stream` to its request, until the TV closes it.
-async fn read(mut stream: SplitStream<Ws>, pending: Pending, closing: watch::Sender<bool>) {
+async fn read(
+    mut stream: SplitStream<Ws>,
+    pending: Pending,
+    ended: Ended,
+    heard: Arc<Mutex<Instant>>,
+    turning_off: Arc<AtomicBool>,
+) {
     while let Some(Ok(message)) = stream.next().await {
+        *heard.lock().unwrap() = Instant::now();
         let Message::Text(text) = message else {
             continue;
         };
@@ -415,29 +446,64 @@ async fn read(mut stream: SplitStream<Ws>, pending: Pending, closing: watch::Sen
             let _ = waiting.send(frame);
         }
     }
-    closing.send_replace(true);
+    if turning_off.load(Ordering::SeqCst) {
+        end(&ended, TURNED_OFF);
+    } else {
+        end(&ended, "the TV closed it");
+    }
     // Their requests fail now rather than at their timeout.
     pending.lock().unwrap().clear();
 }
 
-/// One of the TV's inputs, such as an HDMI port.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Input {
-    pub id: String,
-    pub label: String,
-    pub connected: bool,
+/// Marks the connection ended for `why`, unless it already is.
+fn end(ended: &Ended, why: &str) {
+    ended.send_if_modified(|ended| {
+        let first = ended.is_none();
+        if first {
+            *ended = Some(why.to_owned());
+        }
+        first
+    });
 }
 
 impl Client {
-    /// Whether the TV closed the connection.
+    /// Whether the connection ended.
     pub fn is_closed(&self) -> bool {
-        *self.closed.borrow()
+        self.ended.borrow().is_some()
     }
 
-    /// Waits until the TV closes the connection.
-    pub async fn closed(&self) {
-        let mut closed = self.closed.clone();
-        let _ = closed.wait_for(|closed| *closed).await;
+    /// Waits until the connection ends, and says why it did.
+    pub async fn closed(&self) -> String {
+        let mut ended = self.ended.subscribe();
+        let why = ended
+            .wait_for(Option::is_some)
+            .await
+            .expect("the client holds the sender");
+        why.clone().expect("waited for it")
+    }
+
+    /// Ends the connection for `why`.
+    pub fn close(&self, why: &str) {
+        end(&self.ended, why);
+    }
+
+    /// Pings the TV, so that [`Client::silent_for`] tells whether it still
+    /// answers.
+    pub async fn ping(&self) {
+        let sent = self
+            .sink
+            .lock()
+            .await
+            .send(Message::Ping(Default::default()))
+            .await;
+        if let Err(error) = sent {
+            self.close(&format!("the websocket failed: {error}"));
+        }
+    }
+
+    /// How long since the TV last sent anything.
+    pub fn silent_for(&self) -> Duration {
+        self.heard.lock().unwrap().elapsed()
     }
 
     /// Sends a request for `uri` with `payload`, and returns the answer's
@@ -446,9 +512,9 @@ impl Client {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
         let (answer, answered) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), answer);
-        if self.is_closed() {
+        if let Some(why) = self.ended.borrow().clone() {
             self.pending.lock().unwrap().remove(&id);
-            return Err(Error::Closed);
+            return Err(Error::Closed(why));
         }
         let request = json!({ "type": "request", "id": id, "uri": uri, "payload": payload });
         let sent = self
@@ -459,21 +525,30 @@ impl Client {
             .await;
         if let Err(error) = sent {
             self.pending.lock().unwrap().remove(&id);
-            return Err(Error::Websocket(error));
+            let error = Error::Websocket(error);
+            self.close(&error.to_string());
+            return Err(error);
         }
         match tokio::time::timeout(REQUEST_TIMEOUT, answered).await {
             Ok(Ok(frame)) => frame.answer(),
-            Ok(Err(_)) => Err(Error::Closed),
+            Ok(Err(_)) => Err(Error::Closed(
+                self.ended
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| "the TV closed it".to_owned()),
+            )),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
+                // A TV that stops answering is taken to be gone.
+                self.close("the TV stopped answering");
                 Err(Error::Timeout("to a request"))
             }
         }
     }
 
     /// The TV's network interfaces' MAC addresses, which Wake-on-LAN
-    /// needs.
-    pub async fn macs(&self) -> Result<Vec<String>, Error> {
+    /// needs; an interface without a valid one is left out.
+    pub async fn macs(&self) -> Result<Vec<Mac>, Error> {
         let info = self
             .request(
                 "ssap://com.webos.service.connectionmanager/getinfo",
@@ -483,7 +558,7 @@ impl Client {
         Ok(["wiredInfo", "wifiInfo"]
             .iter()
             .filter_map(|interface| info.get(interface)?.get("macAddress")?.as_str())
-            .map(str::to_owned)
+            .filter_map(|mac| mac.parse().ok())
             .collect())
     }
 
@@ -571,15 +646,27 @@ impl Client {
             .map(drop)
     }
 
+    /// Turns the TV off, and ends the connection, which the TV may
+    /// otherwise keep a while.
     pub async fn turn_off(&self) -> Result<(), Error> {
-        self.request("ssap://system/turnOff", json!({}))
-            .await
-            .map(drop)
+        self.turning_off.store(true, Ordering::SeqCst);
+        let answer = self.request("ssap://system/turnOff", json!({})).await;
+        match answer {
+            Ok(_) | Err(Error::Closed(_)) => {
+                self.close(TURNED_OFF);
+                Ok(())
+            }
+            Err(error) => {
+                self.turning_off.store(false, Ordering::SeqCst);
+                Err(error)
+            }
+        }
     }
 
-    /// Presses the button the TV calls `name`, such as `ENTER`. The TV doesn't acknowledge presses, so one sent as
-    /// the pointer socket drops is lost; a press that can't be sent is sent
-    /// once more on a new pointer socket.
+    /// Presses the button the TV calls `name`, such as `ENTER`. The TV
+    /// doesn't acknowledge presses, so one sent as the pointer socket drops
+    /// is lost; a press that can't be sent is sent once more on a new
+    /// pointer socket.
     pub async fn press(&self, name: &str) -> Result<(), Error> {
         let frame = format!("type:button\nname:{name}\n\n");
         let mut pointer = self.pointer.lock().await;
@@ -609,7 +696,14 @@ impl Client {
             .get("socketPath")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Unexpected("no pointer socket's path".to_owned()))?;
-        let (sink, mut stream) = self.transport.open(self.ip, url).await?.split();
+        // Only its path is used: whatever scheme and port the TV names, the
+        // socket is reached as SSAP is (ADR-0009).
+        let path = url
+            .parse::<Uri>()
+            .ok()
+            .and_then(|uri| Some(uri.path_and_query()?.as_str().to_owned()))
+            .ok_or_else(|| Error::Unexpected(format!("the pointer socket's path {url:?}")))?;
+        let (sink, mut stream) = self.transport.open(self.ip, &path).await?.split();
         let (closing, closed) = watch::channel(false);
         // Reading answers the TV's pings and notices it closing.
         let reader = tokio::spawn(async move {

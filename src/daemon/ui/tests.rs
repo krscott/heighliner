@@ -926,9 +926,9 @@ async fn the_tv_remote_page_pairs_presses_and_types() {
         }
     }
     for message in [
-        r#"{"type":"press","button":"volume-up"}"#,
-        r#"{"type":"input","id":"HDMI_2"}"#,
-        r#"{"type":"text","text":"hi"}"#,
+        r#"{"action":"press","buttons":["volume-up"]}"#,
+        r#"{"action":"input","id":"HDMI_2"}"#,
+        r#"{"action":"text","text":"hi"}"#,
     ] {
         socket
             .send(tungstenite::Message::text(message))
@@ -949,11 +949,26 @@ async fn the_tv_remote_page_pairs_presses_and_types() {
     fake.turn_off();
     let said = next_said(&mut socket).await;
     assert_eq!(said["state"], "off", "{said}");
+
+    // Declared elsewhere now, the TV's page is closed.
+    std::fs::write(
+        dir.path().join(crate::config_file::DEFAULT_NAME),
+        "[tvs.living-room]\naddress = \"127.0.0.2\"\n",
+    )
+    .unwrap();
+    daemon.reload().unwrap();
+    daemon.reload().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(_)) = futures_util::StreamExt::next(&mut socket).await {}
+    })
+    .await
+    .expect("the page's socket closes");
 }
 
 #[tokio::test]
 async fn tvs_are_controlled_through_the_api() {
-    use crate::api::{FleetTvs, TvAction};
+    use crate::api::FleetTvs;
+    use crate::tv::Action as TvAction;
 
     let dir = tempfile::tempdir().unwrap();
     let fake = crate::tv::fake::FakeTv::start().await;

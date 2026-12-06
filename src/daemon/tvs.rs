@@ -16,10 +16,10 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 
 use super::api::{Api, Refusal, rejected};
-use crate::api::{self, FleetTv, FleetTvs, Reach, Status, TvAction, TvNode};
+use crate::api::{self, FleetTv, FleetTvs, Reach, Status, TvNode};
 use crate::protocol::{self, NodeTvs};
 use crate::tailscale::LocalApi;
-use crate::tv::{self, Input, Tv, TvName};
+use crate::tv::{self, Action, Input, Tv, TvName};
 
 /// How long another Node may take to list its TVs.
 const LIST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -133,25 +133,13 @@ impl<T: LocalApi + Clone> Api<T> {
 
     /// Carries out `action` on this Node's TV `name`, to the end even if
     /// the request is dropped.
-    pub(super) async fn act_on_tv(&self, name: &str, action: TvAction) -> Result<(), Refusal> {
+    pub(super) async fn act_on_tv(&self, name: &str, action: Action) -> Result<(), Refusal> {
         let (name, tv) = self.own_tv(name).await?;
         let tvs = self.tvs.clone();
-        tokio::spawn(async move {
-            match action {
-                TvAction::On => tvs.turn_on(&name, &tv).await,
-                TvAction::Off => tvs.turn_off(&name, &tv).await,
-                TvAction::Press { buttons } => tvs.press(&name, &tv, &buttons).await,
-                TvAction::Input { id } => tvs.switch_input(&name, &tv, &id).await,
-                TvAction::Text {
-                    delete,
-                    text,
-                    enter,
-                } => tvs.edit_text(&name, &tv, delete, &text, enter).await,
-            }
-        })
-        .await
-        .expect("TV actions don't panic")
-        .map_err(refusal)
+        tokio::spawn(async move { tvs.act(&name, &tv, action).await })
+            .await
+            .expect("TV actions don't panic")
+            .map_err(refusal)
     }
 }
 
@@ -162,7 +150,7 @@ async fn list<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Json<FleetTvs> 
 async fn act<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
     Path(tv): Path<String>,
-    action: Result<Json<TvAction>, JsonRejection>,
+    action: Result<Json<Action>, JsonRejection>,
 ) -> Result<Json<api::Done>, Refusal> {
     let Json(action) = action.map_err(rejected)?;
     api.act_on_tv(&tv, action).await?;

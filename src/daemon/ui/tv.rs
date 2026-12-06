@@ -11,7 +11,6 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use maud::{Markup, html};
-use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -24,7 +23,7 @@ use crate::auth::Recheck;
 use crate::daemon::api::Api;
 use crate::model::NodeId;
 use crate::tailscale::LocalApi;
-use crate::tv::{Button, MAX_TEXT, Tv, TvName, Tvs};
+use crate::tv::{Action, MAX_TEXT, Tv, TvName};
 
 /// The TV Remote app's page, of the Fleet's TVs.
 pub(super) const PAGE: &str = "/tv";
@@ -203,75 +202,36 @@ async fn socket<T: LocalApi + Clone>(
         Ok(found) => found,
         Err(refusal) => return refusal.into_response(),
     };
-    let tvs = api.tvs.clone();
     upgrade
         .max_message_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| serve(socket, tvs, name, tv, recheck))
-}
-
-/// What a page sends, one JSON object per WebSocket message.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
-enum Message {
-    Press {
-        button: Button,
-    },
-    Input {
-        id: String,
-    },
-    /// Deletes `delete` characters before the cursor, types `text`, then
-    /// presses Enter if `enter`.
-    Text {
-        #[serde(default)]
-        delete: u32,
-        #[serde(default)]
-        text: String,
-        #[serde(default)]
-        enter: bool,
-    },
-    Power {
-        on: bool,
-    },
-}
-
-/// Carries out `message` on the TV.
-async fn carry_out(tvs: &Tvs, name: &TvName, tv: &Tv, message: Message) -> Result<(), String> {
-    let done = match message {
-        Message::Press { button } => tvs.press(name, tv, &[button]).await,
-        Message::Input { id } => tvs.switch_input(name, tv, &id).await,
-        Message::Text {
-            delete,
-            text,
-            enter,
-        } => tvs.edit_text(name, tv, delete, &text, enter).await,
-        Message::Power { on: true } => tvs.turn_on(name, tv).await,
-        Message::Power { on: false } => tvs.turn_off(name, tv).await,
-    };
-    done.map_err(|error| error.to_string())
+        .on_upgrade(move |socket| serve(socket, api, name, tv, recheck))
 }
 
 /// Keeps the TV connected while the page is, telling the page how its
-/// connection stands, and carries out each message the page sends in turn,
-/// answering one it can't with `{"refused": "why"}`, until the page goes
-/// away or its caller may no longer send them.
-async fn serve<T: LocalApi>(
+/// connection stands, and carries out each [`Action`] the page sends, one
+/// JSON object per message, in turn, answering one it can't with
+/// `{"refused": "why"}`, until the page goes away, its caller may no
+/// longer send them, or this Node's config file no longer declares the TV
+/// as it did.
+async fn serve<T: LocalApi + Clone>(
     mut socket: WebSocket,
-    tvs: std::sync::Arc<Tvs>,
+    api: Api<T>,
     name: TvName,
     tv: Tv,
     recheck: Recheck<T>,
 ) {
-    let mut watcher = tvs.watch(&name, &tv);
-    // Messages are carried out in order, apart from the socket, so that it
+    let mut watcher = api.tvs.watch(&name, &tv);
+    let declared = || api.own_tvs().get(&name) == Some(&tv);
+    // Actions are carried out in order, apart from the socket, so that it
     // keeps answering while the TV takes its time, as when coming on.
-    let (queue, mut queued) = mpsc::channel::<Message>(QUEUE);
+    let (queue, mut queued) = mpsc::channel::<Action>(QUEUE);
     let (refuse, mut refusals) = mpsc::unbounded_channel::<String>();
     let worker = {
-        let (tvs, name, tv) = (tvs.clone(), name.clone(), tv.clone());
+        let (tvs, name, tv) = (api.tvs.clone(), name.clone(), tv.clone());
         tokio::spawn(async move {
-            while let Some(message) = queued.recv().await {
-                if let Err(refused) = carry_out(&tvs, &name, &tv, message).await {
-                    let _ = refuse.send(refused);
+            while let Some(action) = queued.recv().await {
+                if let Err(refused) = tvs.act(&name, &tv, action).await {
+                    let _ = refuse.send(refused.to_string());
                 }
             }
         })
@@ -312,7 +272,8 @@ async fn serve<T: LocalApi>(
                 continue;
             }
             _ = pings.tick() => {
-                if socket.send(ws::Message::Ping(Default::default())).await.is_err() {
+                // The page reconnects, and is told if the TV is gone.
+                if !declared() || socket.send(ws::Message::Ping(Default::default())).await.is_err() {
                     break;
                 }
                 continue;
@@ -325,9 +286,10 @@ async fn serve<T: LocalApi>(
         };
         deadline = Instant::now() + SILENCE;
         let refused = match message {
+            ws::Message::Text(_) if !declared() => break,
             ws::Message::Text(text) => match serde_json::from_str(text.as_str()) {
-                Ok(message) => queue
-                    .try_send(message)
+                Ok(action) => queue
+                    .try_send(action)
                     .err()
                     .map(|_| "the TV is busy; try again in a moment".to_owned()),
                 Err(error) => Some(format!("can't read the message: {error}")),

@@ -93,7 +93,8 @@ heighliner peripherals handoff headset desk   # Connect it on desk, off the othe
 heighliner peripherals pair headset tv        # Pair it with tv; in pairing mode
 heighliner tv                                 # The TVs the Nodes declare
 heighliner --on media tv den press home ok    # Press buttons on media's TV den
-heighliner tv den input HDMI_2                # Or on, off, input, type "text" --enter
+heighliner tv den                             # List its inputs
+heighliner tv den input HDMI_2                # Or on, off, type "text" --enter
 heighliner ui                                 # Open the web UI
 ```
 
@@ -130,7 +131,7 @@ session on the Node, the login screen included.
 The TV Remote controls a smart TV on a Node's LAN, through that Node: its
 buttons, its inputs, turning it on and off, and typing into its text fields.
 Only LG webOS TVs are supported. Declare each TV in the Node's
-[config file](#config-file), at an address reserved for it, and on NixOS
+[config file](#config-file), at an IPv4 address reserved for it, and on NixOS
 open its network to the daemon:
 
 ```toml
@@ -145,8 +146,8 @@ services.heighliner.tvNetworks = [ "192.168.1.0/24" ];
 The first time the TV is used, it shows a prompt to let heighliner control it;
 accept it within a minute. The key the TV gives is kept in the Node's state
 directory, `tvs.json`, which lets anything holding it control the TV. Turning
-the TV on sends Wake-on-LAN, so it works only once heighliner has talked to the
-TV while it was on, to learn its MAC address, and with the TV's "TV On With
+the TV on sends Wake-on-LAN, so it works only once heighliner has reached the
+TV, to learn its MAC address, and with the TV's "TV On With
 Mobile" setting on ("LG Connect Apps" on older TVs). Typing reaches the TV
 only while its own on-screen keyboard is open; apps that draw their own ignore
 it.

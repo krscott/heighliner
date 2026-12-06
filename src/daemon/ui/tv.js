@@ -1,6 +1,7 @@
 // A TV's remote: sends its buttons, power, input switches and typing to
-// this Node's daemon over a WebSocket, and shows how the daemon's
-// connection to the TV stands, which the daemon says whenever it changes.
+// this Node's daemon over a WebSocket, as actions like the API's, and shows
+// how the daemon's connection to the TV stands, which the daemon says
+// whenever it changes.
 "use strict";
 (() => {
   const remote = document.querySelector(".tv-remote[data-socket]");
@@ -39,6 +40,10 @@
 
   // Shows how the daemon's connection to the TV stands.
   function showTv(tv) {
+    // Text typed into a TV that isn't on never arrived.
+    if (tv.state !== "on") {
+      forget();
+    }
     remote.dataset.tv = tv.state;
     switch (tv.state) {
       case "connecting":
@@ -65,7 +70,7 @@
         button.textContent = input.label;
         button.title = input.connected ? input.id : `${input.id}, with nothing plugged in`;
         button.classList.toggle("unplugged", !input.connected);
-        button.addEventListener("click", () => send({ type: "input", id: input.id }));
+        button.addEventListener("click", () => send({ action: "input", id: input.id }));
         return button;
       }),
     );
@@ -91,6 +96,9 @@
       try {
         const answer = JSON.parse(event.data);
         if (answer.refused) {
+          // The refused action may have been typing, which the TV's field
+          // then lacks, so this one starts afresh.
+          forget();
           notice(`Refused: ${answer.refused}`);
         } else if (answer.state) {
           showTv(answer);
@@ -150,10 +158,11 @@
     }
   });
 
-  function send(message) {
+  function send(action) {
     if (socket?.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify(message));
+      socket.send(JSON.stringify(action));
     } else {
+      forget();
       notice("Not connected to this Node's daemon.");
     }
   }
@@ -161,10 +170,10 @@
   for (const button of remote.querySelectorAll("[data-press]")) {
     // Pressing a button keeps the phone's keyboard as it is.
     button.addEventListener("pointerdown", (event) => event.preventDefault());
-    button.addEventListener("click", () => send({ type: "press", button: button.dataset.press }));
+    button.addEventListener("click", () => send({ action: "press", buttons: [button.dataset.press] }));
   }
   for (const button of remote.querySelectorAll("[data-power]")) {
-    button.addEventListener("click", () => send({ type: "power", on: button.dataset.power === "on" }));
+    button.addEventListener("click", () => send({ action: button.dataset.power }));
   }
 
   // The field mirrors the TV's: each change is sent as characters to
@@ -182,16 +191,17 @@
     while (same < chars.length && same < typed.length && chars[same] === typed[same]) {
       same += 1;
     }
+    if (chars.length - same > MAX_TEXT) {
+      // Nothing was sent, so the field goes back to what the TV has.
+      typing.value = typed.join("");
+      notice(`Can't type more than ${MAX_TEXT} characters at once.`);
+      return;
+    }
     const erase = typed.length - same;
     const text = chars.slice(same).join("");
     typed = chars;
-    if (chars.length - same > MAX_TEXT) {
-      notice(`Can't type more than ${MAX_TEXT} characters at once.`);
-      forget();
-      return;
-    }
     if (erase > 0 || text.length > 0) {
-      send({ type: "text", delete: erase, text });
+      send({ action: "text", delete: erase, text });
     }
   });
 
@@ -199,12 +209,12 @@
     if (event.key === "Enter") {
       // The TV's field is done with, so this one starts afresh.
       event.preventDefault();
-      send({ type: "text", enter: true });
+      send({ action: "text", enter: true });
       forget();
     } else if (event.key === "Backspace" && typing.value === "") {
       // An empty field has nothing to delete, so Backspace makes no input.
       event.preventDefault();
-      send({ type: "text", delete: 1 });
+      send({ action: "text", delete: 1 });
     }
   });
 

@@ -2,8 +2,8 @@
 
 Heighliner is a control plane for the user's Tailscale fleet. It keeps data
 replicated between nodes, continuing to work while LANs are cut off from each
-other, moves Bluetooth peripherals between them, and lets the UI act as a
-node's keyboard and pointer.
+other, moves Bluetooth peripherals between them, lets the UI act as a node's
+keyboard and pointer, and controls TVs on the nodes' LANs.
 
 ## Fleet
 

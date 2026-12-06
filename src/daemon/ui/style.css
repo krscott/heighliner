@@ -652,23 +652,42 @@ form.stack button {
   }
 }
 
-/* A wide screen keeps the Apps sidebar open, under the bar, which spans
-   the screen, and the page beside it. bar.js counts the sidebar's alerts
-   from the same width. */
+/* The sidebar and the page's content. On a narrow screen, the sidebar
+   opens over the page, so this holds only the content. */
+.page {
+  display: contents;
+}
+
+/* A wide screen keeps the Apps sidebar open beside the page's content,
+   both between the bar's ends, and in view under the bar as the page
+   scrolls. bar.js counts the sidebar's alerts from the same width. */
 @media (min-width: 64rem) {
-  body {
-    padding-left: var(--sidebar-width);
+  .page {
+    display: flex;
+    width: 100%;
+    max-width: var(--page-width);
+    margin: 0 auto;
   }
 
-  header {
-    margin-left: calc(-1 * var(--sidebar-width));
+  [data-kind="controls"] .page {
+    flex: 1;
+    min-height: 0;
   }
 
   #apps {
     display: block;
-    inset: var(--bar-height) auto 0 0;
-    height: auto;
+    position: sticky;
+    inset: var(--bar-height) auto auto;
+    flex: none;
+    height: calc(100dvh - var(--bar-height));
+    background: none;
     box-shadow: none;
+  }
+
+  .page main {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
   }
 
   .bar [popovertarget="apps"] {

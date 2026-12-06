@@ -239,15 +239,21 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
             // Notices from the page's script.
             p.note.bar-note role="status" {}
         }
-        // Opened by Apps, or kept open beside the page on a wide screen.
-        div #apps .menu popover data-src=(APP_MENU) {
-            // Without the script, which counts the alerts.
-            (app_menu(Some(app), &[]))
-        }
         div #nodes .menu popover { (node_menu(status, port, place.path)) }
         div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {
             // Without the script, which fills it.
             p.note { a href=(PERIPHERALS) { "Peripherals" } }
+        }
+    }
+}
+
+/// The Apps sidebar of the page at `path`, which Apps opens, or which a
+/// wide screen keeps open beside the page.
+pub(super) fn sidebar(path: &str) -> Markup {
+    html! {
+        div #apps .menu popover data-src=(APP_MENU) {
+            // Without the script, which counts the alerts.
+            (app_menu(Some(App::of(path)), &[]))
         }
     }
 }

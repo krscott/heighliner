@@ -111,25 +111,32 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         bar.contains(&format!("href=\"http://100.64.0.2:7130/items/{ITEM}\"")),
         "{bar}"
     );
-    // Within an app, Back leads up, in place of Apps, and the sidebar, kept
-    // open on a wide screen, marks the app.
+    // Within an app, Back leads up, in place of Apps.
     assert!(bar.contains("href=\"/items\" title=\"Back\""), "{bar}");
     assert!(!bar.contains("popovertarget=\"apps\""), "{bar}");
-    assert!(
-        bar.contains("<a href=\"/items\" aria-current=\"page\">Data</a>"),
-        "{bar}"
-    );
 
     let bar = bar::bar(&status, 7130, Place::app(App::Home)).into_string();
     assert!(bar.contains("href=\"http://100.64.0.2:7130/\""), "{bar}");
     assert!(bar.contains("popovertarget=\"apps\""), "{bar}");
+}
+
+#[test]
+fn the_sidebar_marks_the_pages_app() {
+    let sidebar = bar::sidebar("/").into_string();
     assert!(
-        bar.contains("<a href=\"/\" aria-current=\"page\">Home</a>"),
-        "{bar}"
+        sidebar.contains("<a href=\"/\" aria-current=\"page\">Home</a>"),
+        "{sidebar}"
     );
     assert!(
-        bar.contains(&format!("data-src=\"{}\"", bar::APP_MENU)),
-        "{bar}"
+        sidebar.contains(&format!("data-src=\"{}\"", bar::APP_MENU)),
+        "{sidebar}"
+    );
+    // A page within an app, which has no Apps to open it on a narrow
+    // screen, still has it for a wide one.
+    let sidebar = bar::sidebar(&format!("/items/{ITEM}")).into_string();
+    assert!(
+        sidebar.contains("<a href=\"/items\" aria-current=\"page\">Data</a>"),
+        "{sidebar}"
     );
 }
 

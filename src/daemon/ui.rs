@@ -225,7 +225,10 @@ fn any_page(
             }
             body data-kind=(kind.name()) {
                 header { (bar::bar(status, port, place)) }
-                main { (content) }
+                div.page {
+                    (bar::sidebar(place.path))
+                    main { (content) }
+                }
             }
         }
     };

@@ -1,6 +1,6 @@
 //! The bar atop every page: the Apps sidebar, or Back on a page within an
-//! app, the app's name, the Node switcher, the connection's state, the
-//! Peripherals menu and Fullscreen. `ui/bar.js` works its buttons and
+//! app, the logo, the app's name, the Node switcher, the connection's
+//! state, the Peripherals menu and Fullscreen. `ui/bar.js` works its buttons and
 //! shows the state of the connection the page's own script keeps.
 
 use axum::Router;
@@ -211,7 +211,7 @@ pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
             }
             // Shown where the bar has room for it.
             a.logo.icon-button href=(App::Home.href()) title=(App::Home.name()) {
-                img src=(LOGO) alt=(App::Home.name());
+                img src=(LOGO) alt="";
             }
             span.app { (app.name()) }
             button.host type="button" popovertarget="nodes" title="Switch Node" {

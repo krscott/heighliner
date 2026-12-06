@@ -220,10 +220,10 @@ async fn pages_show_the_logo_the_daemon_serves() {
         "{home}"
     );
 
-    let request = Request::get(LOGO).body(Body::empty()).unwrap();
-    let response = router(daemon.api()).oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/svg+xml");
+    let (code, headers, logo) = get_page(&daemon, LOGO).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/svg+xml");
+    assert!(logo.starts_with("<svg"), "{logo}");
 }
 
 #[tokio::test]

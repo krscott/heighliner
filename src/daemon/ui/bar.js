@@ -2,7 +2,8 @@
 // script tells it in a "connection" event, Fullscreen, the Apps sidebar,
 // whose alerts are counted each time it opens, and the Peripherals menu,
 // which connects a Peripheral paired with this Node to it. On a live page,
-// the page's script fetches it again, and the bar takes its own part.
+// the page's script fetches the page again, and the bar takes its own
+// part.
 "use strict";
 (() => {
   const connection = document.querySelector(".bar .connection");
@@ -19,7 +20,6 @@
   const peripheralsButton = document.getElementById("peripherals-button");
   function nameConnected(from) {
     peripheralsButton.title = from.title;
-    peripheralsButton.setAttribute("aria-label", from.title);
     peripheralsButton.querySelector(".label").innerHTML = from.querySelector(".label").innerHTML;
   }
 
@@ -149,9 +149,8 @@
       peripherals.innerHTML = shown;
       // A live page's own updates name them, which a slow menu, one that
       // read them before waiting on the other Nodes, would undo.
-      const connected = peripherals.querySelector("#connected-here");
-      if (connected && document.body.dataset.kind !== "live") {
-        nameConnected(connected);
+      if (document.body.dataset.kind !== "live") {
+        nameConnected(peripherals.querySelector("#connected-here"));
       }
     }
     if (failed !== null) {

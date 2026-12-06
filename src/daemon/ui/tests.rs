@@ -152,10 +152,7 @@ fn the_bar_names_the_peripherals_connected() {
     // Each icon has a label, which only a wide screen shows.
     let none = bar(&[]);
     assert!(none.contains("<span class=\"label\">Back</span>"), "{none}");
-    assert!(
-        none.contains("title=\"Peripherals\" aria-label=\"Peripherals\"><svg"),
-        "{none}"
-    );
+    assert!(none.contains("title=\"Peripherals\"><svg"), "{none}");
     assert!(
         none.contains("<span class=\"label\">Peripherals</span>"),
         "{none}"

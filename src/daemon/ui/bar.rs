@@ -1,7 +1,8 @@
 //! The bar atop every page: the Apps sidebar, or Back on a page within an
 //! app, the logo, the app's name, the Node switcher, the connection's
-//! state, the Peripherals menu and Fullscreen. `ui/bar.js` works its buttons and
-//! shows the state of the connection the page's own script keeps.
+//! state, the Peripherals menu and Fullscreen. `ui/bar.js` works its
+//! buttons and shows the state of the connection the page's own script
+//! keeps.
 
 use axum::Router;
 use axum::extract::State;
@@ -243,7 +244,7 @@ fn icon(paths: &[&str]) -> Markup {
 }
 
 /// The bar of the page at `place`, served by `status.node`, and its menus.
-/// On a wide screen, each of its icons is labelled.
+/// On a wide screen, each of its buttons' icons is labelled.
 pub(super) fn bar(status: &Status, here: &Here, place: Place) -> Markup {
     let app = App::of(place.path);
     html! {
@@ -273,8 +274,7 @@ pub(super) fn bar(status: &Status, here: &Here, place: Place) -> Markup {
                 span.lost { (icon(CROSS)) span.label { "Lost" } }
             }
             button #peripherals-button .icon-button.peripherals type="button"
-                popovertarget="peripherals" title=(here.connected.title())
-                aria-label=(here.connected.title()) {
+                popovertarget="peripherals" title=(here.connected.title()) {
                 (icon(BLUETOOTH)) (here.connected.label())
             }
             // Shown where the browser can make the page fullscreen.
@@ -368,7 +368,7 @@ pub(super) fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Marku
         .iter()
         .find(|node| node.node == *me)
         .and_then(|node| node.bluetooth.problem());
-    // None if this Node couldn't list them, which the bar says as it does
+    // Empty if this Node couldn't list them, which the bar says as it does
     // when nothing is connected.
     let connected = Connected::new(
         here.iter()

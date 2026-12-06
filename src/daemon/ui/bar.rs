@@ -12,7 +12,7 @@ use maud::{Markup, html};
 
 use super::actions;
 use super::{CONFLICTS, ITEMS, PERIPHERALS, input, node_name, other_nodes, respond};
-use crate::api::{self, Peripherals, Status};
+use crate::api::{self, BluetoothState, Peripherals, Status};
 use crate::daemon::api::Api;
 use crate::model::NodeId;
 use crate::tailscale::LocalApi;
@@ -129,7 +129,7 @@ pub(super) struct Connected(Vec<String>);
 impl Connected {
     pub fn new(aliases: impl IntoIterator<Item = String>) -> Self {
         let mut aliases: Vec<String> = aliases.into_iter().collect();
-        aliases.sort_by_cached_key(|alias| alias.to_lowercase());
+        aliases.sort_by_cached_key(|alias| (alias.to_lowercase(), alias.clone()));
         Self(aliases)
     }
 
@@ -359,18 +359,28 @@ fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
             Some((peripheral, on))
         })
         .collect();
-    let problem = view
+    let state = view
         .nodes
         .iter()
         .find(|node| node.node == *me)
-        .and_then(|node| node.bluetooth.problem());
-    let connected = Connected::new(
-        here.iter()
-            .filter(|(_, on)| on.connected)
-            .map(|(_, on)| on.alias.clone()),
-    );
+        .map(|node| &node.bluetooth);
+    let problem = state.and_then(BluetoothState::problem);
+    // Only where it is known what is connected here.
+    let connected = matches!(
+        state,
+        Some(BluetoothState::Ready | BluetoothState::NoAdapter)
+    )
+    .then(|| {
+        Connected::new(
+            here.iter()
+                .filter(|(_, on)| on.connected)
+                .map(|(_, on)| on.alias.clone()),
+        )
+    });
     html! {
-        span #connected-here hidden title=(connected.title()) { (connected.label()) }
+        @if let Some(connected) = connected {
+            span #connected-here hidden title=(connected.title()) { (connected.label()) }
+        }
         @if let Some(problem) = problem {
             p.note { "This Node " (problem) "." }
         } @else if here.is_empty() {

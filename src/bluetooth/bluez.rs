@@ -37,6 +37,10 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(25);
 /// such as a scan's, before seeing what changed.
 const SETTLE: Duration = Duration::from_millis(500);
 
+/// How long after a failed read of the paired Peripherals to read them
+/// again, whether or not BlueZ signals a change.
+const REREAD: Duration = Duration::from_secs(5);
+
 /// How long connecting keeps trying while the Peripheral frees itself
 /// from the host it just left.
 const CONNECT_RETRIES: Duration = Duration::from_secs(15);
@@ -286,25 +290,29 @@ impl Bluez {
             }
         };
         let check = async {
-            // Read without starting BlueZ, so that one stopped stays so,
-            // and a read that fails counts as knowing of none.
-            let read = || async {
-                self.paired_with(MethodFlags::NO_AUTO_START)
-                    .await
-                    .unwrap_or(None)
-            };
-            let mut last = read().await;
-            self.see(last.clone());
+            let mut last = None;
             loop {
-                signalled.notified().await;
-                tokio::time::sleep(SETTLE).await;
-                let now = read().await;
+                // Read without starting BlueZ, so that one stopped stays
+                // so. A read that fails counts as knowing of none, and is
+                // tried again even if BlueZ signals nothing more.
+                let read = self.paired_with(MethodFlags::NO_AUTO_START).await;
+                let failed = read.is_err();
+                let now = read.unwrap_or(None);
                 if now != last {
                     // Kept before the pages are told, which read it.
                     self.see(now.clone());
                     last = now;
                     changed();
                 }
+                if failed {
+                    tokio::select! {
+                        () = signalled.notified() => {}
+                        () = tokio::time::sleep(REREAD) => {}
+                    }
+                } else {
+                    signalled.notified().await;
+                }
+                tokio::time::sleep(SETTLE).await;
             }
         };
         let watched = tokio::select! {
@@ -340,10 +348,14 @@ impl Bluez {
             .build()
             .await
             .map_err(Error::Bus)?;
-        let managed: ManagedObjects = manager
+        // Bounded here: unlike the proxy's own calls, a call with flags
+        // isn't held to the connection's method timeout.
+        let call = manager
             .inner()
-            .call_with_flags("GetManagedObjects", flags, &())
+            .call_with_flags("GetManagedObjects", flags, &());
+        let managed: ManagedObjects = tokio::time::timeout(CALL_TIMEOUT, call)
             .await
+            .map_err(|_| Error::Timeout)?
             .map_err(|error| fdo_error(error.into()))?
             .expect("a reply, which only NO_REPLY_EXPECTED goes without");
         let mut adapters = Vec::new();

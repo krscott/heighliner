@@ -98,7 +98,8 @@
 
   // The Peripherals menu, fetched afresh each time it opens. Connecting one
   // posts its form in the background, so the page stays as it is, then
-  // fetches the menu again, or on its next open if it's closed by then.
+  // fetches the menu again, open or not, which names the Peripherals
+  // connected on the bar.
   const peripherals = document.querySelector("#peripherals");
   // Only the latest fetch fills the menu.
   let fetches = 0;
@@ -127,8 +128,8 @@
 
   // Fills the menu with this Node's Peripherals, under what went wrong
   // connecting one, if anything did, and has the bar name the ones
-  // connected as the menu just read them. The menu covers the bar's
-  // notices.
+  // connected as the menu just read them, on a page without live updates.
+  // The menu covers the bar's notices.
   async function list() {
     const fetched = ++fetches;
     let shown;
@@ -146,8 +147,10 @@
       peripherals.replaceChildren(paragraph("note", "Couldn't list this Node's Peripherals."));
     } else {
       peripherals.innerHTML = shown;
+      // A live page's own updates name them, which a slow menu, one that
+      // read them before waiting on the other Nodes, would undo.
       const connected = peripherals.querySelector("#connected-here");
-      if (connected) {
+      if (connected && document.body.dataset.kind !== "live") {
         nameConnected(connected);
       }
     }
@@ -193,8 +196,8 @@
       failed = "Couldn't reach this Node's daemon.";
     }
     connecting = false;
-    // Even if closed by now, so the bar names what is connected, which
-    // pages without live updates, such as KB/M's, learn no other way.
+    // Even if closed by now, so the bar names what is connected on pages
+    // without live updates, such as KB/M's, which learn it no other way.
     list();
   });
 

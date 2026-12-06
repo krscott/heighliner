@@ -246,7 +246,8 @@ its schedule has come due since its last try there ended, so a Node that was off
 catches up when it starts. A Destination added later is tried at once. A
 Destination missed is tried again a minute later, then after twice as long each
 time, up to an hour. A run first asks each Destination's Receiver whether it
-answers; only those that do are tried, and the hook runs, and databases are
+answers, and fails at once at those that don't, or whose repository it found
+before is gone; only the others are tried, and the hook runs, and databases are
 copied, only if one does, so a retry at a Destination that is down doesn't redo
 them. If the hook fails or takes over an hour, no snapshot is taken. When the
 hook exits, takes over an hour, or its run is stopped, whatever it started in
@@ -304,15 +305,16 @@ database gone by the time it is copied, is passed over; a database is opened
 read-only, so one is never made where there is none. A database heighliner's
 user can't read, or a directory a pattern has to look in that it can't, is
 listed as missing from the snapshots, which are still taken, as with files
-restic can't read; give patterns that reach only directories it can look in. For
-a database in WAL mode, heighliner's user needs to be able to write its
-directory, where SQLite makes its `-wal` and `-shm` when the app hasn't. A
-database is copied once, however many patterns or symlinks lead to it, and
-SQLite's side files aren't copied. If a copy fails, as for a file that isn't a
-database, no snapshot is taken. A Backup's `excludes` apply to the copies too,
-so don't exclude the databases' names, such as with `*.db*`; a snapshot whose
-`excludes` leave out a copy is listed as missing that database. The copies are
-removed when the run ends.
+restic can't read, unless nothing else is left to snapshot, when the run fails,
+saying why; give patterns that reach only directories it can look in. For a
+database in WAL mode, heighliner's user needs to be able to write its directory,
+where SQLite makes its `-wal` and `-shm` when the app hasn't. A database is
+copied once, however many patterns or symlinks lead to it, and SQLite's side
+files aren't copied. If a copy fails, as for a file that isn't a database, no
+snapshot is taken. A Backup's `excludes` apply to the copies too, so don't
+exclude the databases' names, such as with `*.db*`; a snapshot whose `excludes`
+leave out a copy is listed as missing that database. The copies are removed when
+the run ends.
 
 restic and the hook run as heighliner's user, in its service's sandbox, which
 can only reach the tailnet. Files that user can't read are left out of a

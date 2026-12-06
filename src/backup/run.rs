@@ -459,20 +459,28 @@ impl Runner {
         for exclude in &live {
             args.extend(["--exclude", exclude]);
         }
-        args.push("--");
-        args.extend(
-            backup
-                .paths
-                .iter()
-                .map(AbsPath::as_str)
-                .filter(|path| !staged.is_some_and(|staged| staged.is_live_file(path))),
-        );
         // Not an empty directory, which would make a snapshot of nothing
         // where `paths` are all gone.
         let copies = staged
             .filter(|staged| !staged.copies.is_empty())
             .map(|staged| staged.dir.to_string_lossy());
-        args.extend(copies.as_deref());
+        let targets: Vec<&str> = backup
+            .paths
+            .iter()
+            .map(AbsPath::as_str)
+            .filter(|path| !staged.is_some_and(|staged| staged.is_live_file(path)))
+            .chain(copies.as_deref())
+            .collect();
+        // Its paths are only databases, none of which it copied.
+        if targets.is_empty() {
+            let unread = staged.map(|staged| staged.unread.join("; "));
+            return Err(match unread.filter(|unread| !unread.is_empty()) {
+                Some(unread) => format!("nothing to snapshot: {unread}"),
+                None => "nothing to snapshot: its databases are gone".to_owned(),
+            });
+        }
+        args.push("--");
+        args.extend(targets);
         let output = self.restic(&repository, &args).await?;
         let missing = match output.status.code() {
             Some(0) => None,
@@ -548,7 +556,7 @@ impl Runner {
             .collect();
         (!left_out.is_empty()).then(|| {
             format!(
-                "its excludes leave out the copies of its databases {}",
+                "it's missing the copies of its databases {}; do its excludes leave them out?",
                 left_out.join(", ")
             )
         })
@@ -1078,7 +1086,7 @@ mod tests {
         assert_eq!(taken[&nas].error, None);
         let missing = taken[&nas].missing.as_deref().unwrap();
         assert!(
-            missing.contains("excludes leave out") && missing.contains(app_db),
+            missing.contains("do its excludes leave them out") && missing.contains(app_db),
             "{missing}"
         );
         let locked = locked.to_str().unwrap();
@@ -1103,6 +1111,30 @@ mod tests {
             )
             .await;
         assert!(taken[&nas].error.is_some(), "{:?}", taken[&nas]);
+
+        // With only a database it can't read, it fails, saying why.
+        let only = dir.path().join("only.db");
+        fs::write(&only, "").unwrap();
+        fs::set_permissions(&only, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut unreadable = backup.clone();
+        unreadable.paths = vec![abs(&only)];
+        unreadable.sqlite = vec![abs(&only)];
+        let taken = runner
+            .run(
+                &name,
+                &unreadable,
+                std::slice::from_ref(&nas),
+                &alpha,
+                &tailnet,
+            )
+            .await;
+        fs::set_permissions(&only, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = taken[&nas].error.as_deref().unwrap_or_default();
+        assert!(
+            error.contains("can't read the database") && error.contains("only.db"),
+            "{:?}",
+            taken[&nas]
+        );
 
         // A repository it found, gone, isn't made again, as on a disk that
         // isn't mounted.

@@ -17,8 +17,9 @@ use rusqlite::{Connection, OpenFlags};
 use crate::model::AbsPath;
 
 /// How long a copy waits for a database that another connection has locked
-/// to write.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(60);
+/// to write: well under how often runs are checked, so that a stopped run's
+/// wait ends before the next run of its Backup can start.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How many pages a copy takes between checks for being stopped.
 const PAGES_PER_STEP: i32 = 4096;
@@ -82,7 +83,7 @@ impl Drop for Staged {
 }
 
 /// Copies each SQLite database matching `patterns`, with SQLite's online
-/// backup, into `dir`, emptied first. A pattern matching nothing, or a
+/// backup, into `dir`, removed first and made again only by a copy. A pattern matching nothing, or a
 /// database gone by the time it's copied, is passed over; a database is
 /// never made where there is none. A database it can't read, or where it
 /// can't look, it notes in [`Staged::unread`].

@@ -194,7 +194,7 @@ impl fmt::Display for Error {
             }
             Self::DefaultConfigFile { path, source } => write!(
                 f,
-                "can't set up the config file at {}: {source}; give --config-file (services.heighliner.configFile on NixOS) to keep it elsewhere",
+                "can't set up the default config file {}: {source}; give --config-file (services.heighliner.configFile on NixOS) to keep it elsewhere",
                 path.display()
             ),
             Self::ApiKey { path, reason } => write!(
@@ -575,7 +575,8 @@ impl<T: LocalApi + Clone> Daemon<T> {
             }
             Err(fs::TryLockError::Error(source)) => return Err(state_error(&lock_file)(source)),
         }
-        // Under the lock, so the file isn't moved from under another daemon.
+        // Under the lock, so another daemon of this state directory isn't
+        // using the file at its earlier default place.
         if let config_file::Location::Default(path) = &config_file {
             config_file::prepare_default(path, &config_file::old_default(state_dir)).map_err(
                 |source| Error::DefaultConfigFile {

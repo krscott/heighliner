@@ -46,7 +46,7 @@ enum Command {
         /// ~/.config/heighliner/config.toml if XDG_CONFIG_HOME isn't an
         /// absolute path; the daemon makes its directory, and moves
         /// config.toml from the state directory, the earlier default,
-        /// there if nothing is there yet. Written from the Node's records
+        /// there if nothing is there yet, leaving a symlink to it. Written from the Node's records
         /// after the first pull round if it doesn't exist.
         #[arg(long)]
         config_file: Option<PathBuf>,

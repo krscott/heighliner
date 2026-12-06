@@ -139,8 +139,10 @@ pkgs.testers.runNixOSTest {
     for machine in [alpha, beta]:
         machine.wait_until_succeeds("journalctl -u heighliner.service | grep -q 'serving the Node protocol'")
     # Moved before the daemon starts serving, keeping its comments, into a
-    # directory made for it.
-    alpha.succeed("test ! -e /var/lib/heighliner/config.toml")
+    # directory made for it, leaving a symlink to it.
+    alpha.succeed(
+        "test \"$(readlink /var/lib/heighliner/config.toml)\" = /home/alice/.config/heighliner/config.toml"
+    )
     alpha.succeed("grep -qx \"# alpha's own\" /home/alice/.config/heighliner/config.toml")
     alpha.succeed("test \"$(stat -c '%U %a' /home/alice/.config/heighliner)\" = 'alice 700'")
     # Written after the first pull round, before which a Node started

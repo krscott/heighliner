@@ -541,12 +541,20 @@ fn the_old_default_is_moved_to_the_new() {
     let dir = tempfile::tempdir().unwrap();
     let (old, new) = old_and_new(dir.path());
     prepare_default(&new, &old).unwrap();
-    assert!(!old.exists());
+    assert!(new.is_file() && !new.is_symlink());
     assert_eq!(fs::read_to_string(&new).unwrap(), "# mine\n");
     assert_eq!(
         fs::metadata(&new).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    // A symlink to it is left, for an earlier version run again.
+    assert_eq!(fs::read_link(&old).unwrap(), new);
+    // Which is the file already moved, as is the symlink once the file is
+    // gone.
+    prepare_default(&new, &old).unwrap();
+    fs::remove_file(&new).unwrap();
+    prepare_default(&new, &old).unwrap();
+    assert!(!new.exists());
 }
 
 #[test]
@@ -558,12 +566,12 @@ fn the_old_default_moves_through_a_dangling_symlink() {
     fs::create_dir_all(new.parent().unwrap()).unwrap();
     symlink(checkout.join("node.toml"), &new).unwrap();
     prepare_default(&new, &old).unwrap();
-    assert!(!old.exists());
     assert!(new.is_symlink());
     assert_eq!(
         fs::read_to_string(checkout.join("node.toml")).unwrap(),
         "# mine\n"
     );
+    assert_eq!(fs::read_link(&old).unwrap(), new);
 }
 
 #[test]
@@ -576,11 +584,13 @@ fn the_old_default_stays_if_the_new_exists() {
     assert_eq!(fs::read_to_string(&old).unwrap(), "# mine\n");
     assert_eq!(fs::read_to_string(&new).unwrap(), "# new\n");
 
-    // Nor if the new is a link to it.
-    fs::remove_file(&new).unwrap();
-    symlink(&old, &new).unwrap();
+    // Even a symlink there, to some other file.
+    let mine = dir.path().join("mine.toml");
+    fs::rename(&old, &mine).unwrap();
+    symlink(&mine, &old).unwrap();
     prepare_default(&new, &old).unwrap();
-    assert_eq!(fs::read_to_string(&new).unwrap(), "# mine\n");
+    assert!(old.is_symlink());
+    assert_eq!(fs::read_to_string(&new).unwrap(), "# new\n");
 }
 
 #[test]
@@ -594,4 +604,21 @@ fn an_old_default_symlink_isnt_moved() {
     assert!(error.to_string().contains("is a symlink"), "{error}");
     assert!(old.is_symlink());
     assert!(!new.exists());
+}
+
+#[test]
+fn a_failed_move_names_the_path_it_failed_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = old_and_new(dir.path());
+    let missing = dir.path().join("checkout/node.toml");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    symlink(&missing, &new).unwrap();
+    let error = prepare_default(&new, &old).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with(&format!("{}: ", missing.display())),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&old).unwrap(), "# mine\n");
 }

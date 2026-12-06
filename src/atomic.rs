@@ -25,21 +25,20 @@ pub(crate) fn create(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     File::open(dir(path))?.sync_all()
 }
 
+/// Replaces the file at `path` with a symlink to `target`, atomically.
+pub(crate) fn symlink(target: &Path, path: &Path) -> io::Result<()> {
+    let tmp = temporary_path(path)?;
+    remove_stale(&tmp)?;
+    std::os::unix::fs::symlink(target, &tmp)?;
+    fs::rename(&tmp, path)?;
+    File::open(dir(path))?.sync_all()
+}
+
 /// A file beside `path` holding `bytes`, with permissions `mode`, synced.
 fn temporary(path: &Path, bytes: &[u8], mode: u32) -> io::Result<PathBuf> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("the path has no file name"))?;
-    let mut tmp_name = OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(".heighliner-tmp");
-    let tmp = path.with_file_name(tmp_name);
+    let tmp = temporary_path(path)?;
     // A file left by a crash may have other permissions, so start afresh.
-    match fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
+    remove_stale(&tmp)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -50,6 +49,26 @@ fn temporary(path: &Path, bytes: &[u8], mode: u32) -> io::Result<PathBuf> {
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(tmp)
+}
+
+/// Where a temporary file for `path` goes, beside it.
+fn temporary_path(path: &Path) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("the path has no file name"))?;
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(".heighliner-tmp");
+    Ok(path.with_file_name(tmp_name))
+}
+
+/// Removes `tmp`, a temporary file a crash may have left.
+fn remove_stale(tmp: &Path) -> io::Result<()> {
+    match fs::remove_file(tmp) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// The directory `path` is in.
@@ -97,6 +116,16 @@ mod tests {
         let error = create(&path, b"other", 0o600).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_file_is_replaced_by_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "old").unwrap();
+        symlink(Path::new("/elsewhere"), &path).unwrap();
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("/elsewhere"));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

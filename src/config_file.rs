@@ -59,7 +59,7 @@ use crate::tv::{Tv, TvName};
 
 /// The file's name in its default directory, heighliner's XDG config
 /// directory.
-pub const DEFAULT_NAME: &str = "config.toml";
+pub(crate) const DEFAULT_NAME: &str = "config.toml";
 
 /// Where a daemon's config file is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,34 +98,33 @@ pub fn old_default(state_dir: &Path) -> PathBuf {
 }
 
 /// Makes the directory of `path`, the default config file, private to the
-/// user as the XDG Base Directory spec asks, if it's missing. Then moves
-/// the file at `old`, the earlier default, to `path`, or to what `path`
-/// links to, unless something is already there.
+/// user as the XDG Base Directory spec asks, if it's missing. Then, unless
+/// something is already there, moves the file at `old`, the earlier
+/// default, to `path`, or to what `path` links to, leaving a symlink to
+/// `path` at `old` so that an earlier version run again still finds it.
+/// Errors name the path they're about.
 pub fn prepare_default(path: &Path, old: &Path) -> io::Result<()> {
+    let at = |path: &Path| {
+        let path = path.to_owned();
+        move |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+    };
     if let Some(dir) = path.parent() {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(dir)?;
+            .create(dir)
+            .map_err(at(dir))?;
     }
-    let metadata = match fs::symlink_metadata(old) {
+    // Following a symlink, which is left by an earlier move when it leads
+    // to the config file.
+    let metadata = match fs::metadata(old) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+        Err(error) => return Err(at(old)(error)),
     };
-    if metadata.is_symlink() {
-        return Err(io::Error::other(format!(
-            "{} is a symlink; move it to {} by hand",
-            old.display(),
-            path.display()
-        )));
-    }
-    let target = resolve(path)?;
-    let mode = metadata.permissions().mode() & 0o7777;
-    match crate::atomic::create(&target, &fs::read(old)?, mode) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let current = fs::metadata(&target)?;
+    let target = resolve(path).map_err(at(path))?;
+    match fs::metadata(&target) {
+        Ok(current) => {
             if (current.dev(), current.ino()) != (metadata.dev(), metadata.ino()) {
                 tracing::warn!(
                     old = %old.display(),
@@ -135,13 +134,29 @@ pub fn prepare_default(path: &Path, old: &Path) -> io::Result<()> {
             }
             return Ok(());
         }
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(at(&target)(error)),
     }
-    fs::remove_file(old)?;
+    if fs::symlink_metadata(old).map_err(at(old))?.is_symlink() {
+        return Err(io::Error::other(format!(
+            "{} is a symlink; move what it links to to {} by hand",
+            old.display(),
+            path.display()
+        )));
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    let text = fs::read(old).map_err(at(old))?;
+    match crate::atomic::create(&target, &text, mode) {
+        Ok(()) => {}
+        // Made since it was looked for.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(at(&target)(error)),
+    }
+    crate::atomic::symlink(path, old).map_err(at(old))?;
     tracing::info!(
         old = %old.display(),
         path = %path.display(),
-        "moved the config file from its earlier default place"
+        "moved the config file from its earlier default place, leaving a symlink to it"
     );
     Ok(())
 }

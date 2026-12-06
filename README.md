@@ -175,7 +175,8 @@ rereads it when it changes, and the CLI and web UI edit it, on any Node, by
 asking the Node that owns the Replica to edit its own file. Edits keep the
 file's comments and order. A file at the earlier default,
 `/var/lib/heighliner/config.toml`, is moved to the default path, or to what a
-symlink there points to, if nothing is there yet.
+symlink there points to, if nothing is there yet, and a symlink to it is left in
+its place.
 
 ```toml
 [replicas.0f8fad5b-d9cb-469f-a165-70867728950e]  # the Item's ID

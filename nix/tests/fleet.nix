@@ -36,7 +36,6 @@ let
     };
     environment.systemPackages = [
       pkgs.curl
-      pkgs.restic
       pkgs.websocat
     ];
   };

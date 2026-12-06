@@ -236,7 +236,11 @@ in
       }
     ];
 
-    environment.systemPackages = [ cfg.package ];
+    environment.systemPackages = [
+      cfg.package
+      # For restoring Backups, with the restic that takes them.
+      pkgs.restic
+    ];
 
     hardware.uinput.enable = lib.mkIf cfg.remoteInput.enable true;
 

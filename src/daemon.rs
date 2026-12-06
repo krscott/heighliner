@@ -475,8 +475,8 @@ struct Reconciled {
 /// What the rounds learned of the other Nodes.
 #[derive(Clone, Debug, Default)]
 struct Remote {
-    /// Each Node's Replicas' states, as last read, and when.
-    states: BTreeMap<NodeId, (Timestamp, BTreeMap<ItemId, protocol::NodeState>)>,
+    /// Each Node's Replicas' states and Backups', as last read, and when.
+    states: BTreeMap<NodeId, (Timestamp, protocol::NodeStates)>,
     /// The Nodes whose states the latest round read.
     live: BTreeSet<NodeId>,
     /// The Nodes that spoke another major version of the Node protocol in
@@ -680,6 +680,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             changes: self.changes.clone(),
             bluetooth: self.bluetooth.clone(),
             remote_input: self.remote_input.clone(),
+            backups: self.backups.clone(),
         }
     }
 
@@ -759,7 +760,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
                         let read = protocol::states(addr, PULL_TIMEOUT)
                             .await
                             .ok()
-                            .map(|read| (Timestamp::now(), read.states));
+                            .map(|read| (Timestamp::now(), read));
                         (device, pulled, read)
                     });
                 }
@@ -1283,8 +1284,10 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
     if let Some(backups) = daemon.backups.clone() {
         let (runner, api, db) = (backups.clone(), daemon.api.clone(), daemon.db.clone());
         tasks.spawn(async move { runner.run(&api, &db).await });
+        let (receiver, api, db) = (backups.clone(), daemon.api.clone(), daemon.db.clone());
+        tasks.spawn(async move { receiver.receive(&api, &db).await });
         let (api, db) = (daemon.api.clone(), daemon.db.clone());
-        tasks.spawn(async move { backups.receive(&api, &db).await });
+        tasks.spawn(async move { backups.retain(&api, &db).await });
     }
     let mut last_sweep: Option<Instant> = None;
     let edited = daemon.edited.clone();
@@ -1345,7 +1348,13 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 }
                 Err(error @ Error::IdentityChanged) => return Err(error),
                 Err(error) => tracing::warn!(%error, "pulling records failed"),
-                Ok(_) => {}
+                Ok(round) => {
+                    if let Some(backups) = &daemon.backups
+                        && !round.pulled.is_empty()
+                    {
+                        backups.pulled();
+                    }
+                }
                 }
                 if last_sweep.is_none_or(|at| at.elapsed() >= conflicts::SWEEP_EVERY) {
                     queue.sweep();

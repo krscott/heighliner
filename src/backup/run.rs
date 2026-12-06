@@ -50,11 +50,18 @@ pub struct DestinationRun {
     pub at: Timestamp,
     /// Why no snapshot was taken there, if none was.
     pub error: Option<String>,
-    /// What the snapshot taken there is missing, if anything.
+    /// What the latest snapshot there is missing, if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<String>,
     /// How many tries in a row, this one included, took no snapshot there.
     pub failures: u32,
+    /// When the try that took the latest snapshot there ended, if one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_at: Option<Timestamp>,
+    /// When the next snapshot after that one is due by the schedule as it
+    /// was last checked, if it ever is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_due: Option<Timestamp>,
 }
 
 impl DestinationRun {
@@ -156,7 +163,8 @@ impl Runner {
     /// The destinations `backup`, named `name`, is due to take snapshots
     /// at, at `now`: those never tried, those its schedule has elapsed at
     /// since they last were, and those last missed, once they are to be
-    /// tried again.
+    /// tried again. Each one's next snapshot is kept as due by the schedule
+    /// as it is now.
     pub async fn due(
         &self,
         name: &BackupName,
@@ -167,10 +175,26 @@ impl Runner {
         let runs = runs.unwrap_or_default();
         let mut due = Vec::new();
         for destination in &backup.destinations {
-            let is_due = match runs.get(destination) {
-                None => true,
-                Some(run) if run.retry_at().is_some_and(|at| at <= now) => true,
-                Some(run) => schedule::next_after(&backup.schedule, run.at)
+            let Some(run) = runs.get(destination) else {
+                due.push(destination.clone());
+                continue;
+            };
+            // A success kept by an older version has no snapshot_at.
+            let snapshot_at = run
+                .snapshot_at
+                .or_else(|| run.error.is_none().then_some(run.at));
+            let next_due = match snapshot_at {
+                Some(at) => schedule::next_after(&backup.schedule, at).await?,
+                None => None,
+            };
+            if (snapshot_at, next_due) != (run.snapshot_at, run.next_due) {
+                self.set_next_due(name, destination, snapshot_at, next_due);
+            }
+            let is_due = match &run.error {
+                _ if run.retry_at().is_some_and(|at| at <= now) => true,
+                // The latest try took the latest snapshot.
+                None => next_due.is_some_and(|next| next <= now),
+                Some(_) => schedule::next_after(&backup.schedule, run.at)
                     .await?
                     .is_some_and(|next| next <= now),
             };
@@ -179,6 +203,28 @@ impl Runner {
             }
         }
         Ok(due)
+    }
+
+    /// Keeps that the snapshot after `name`'s latest at `destination`,
+    /// taken at `snapshot_at`, is due at `next_due`.
+    fn set_next_due(
+        &self,
+        name: &BackupName,
+        destination: &Destination,
+        snapshot_at: Option<Timestamp>,
+        next_due: Option<Timestamp>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        let Some(run) = state
+            .runs
+            .get_mut(name)
+            .and_then(|runs| runs.get_mut(destination))
+        else {
+            return;
+        };
+        run.snapshot_at = snapshot_at;
+        run.next_due = next_due;
+        self.save(&state);
     }
 
     /// Runs `backup`, named `name`, from this Node, `me`, at `destinations`,
@@ -209,19 +255,28 @@ impl Runner {
                     Err(error) => Err(error),
                 },
             };
-            let run = self.keep(name, destination, taken);
+            let next_due = match taken {
+                Ok(_) => schedule::next_after(&backup.schedule, Timestamp::now())
+                    .await
+                    .ok()
+                    .flatten(),
+                Err(_) => None,
+            };
+            let run = self.keep(name, destination, taken, next_due);
             tried.insert(destination.clone(), run);
         }
         tried
     }
 
     /// Keeps that `name`'s try at `destination` just took a snapshot,
-    /// missing what it says, if anything, or why it didn't.
+    /// missing what it says, if anything, after which the next is due at
+    /// `next_due`, or why it didn't.
     fn keep(
         &self,
         name: &BackupName,
         destination: &Destination,
         taken: Result<Option<String>, String>,
+        next_due: Option<Timestamp>,
     ) -> DestinationRun {
         match &taken {
             Ok(None) => tracing::info!(backup = %name, %destination, "took a snapshot"),
@@ -235,21 +290,23 @@ impl Runner {
         let mut state = self.state.lock().unwrap();
         let runs = state.runs.entry(name.clone()).or_default();
         let at = Timestamp::now();
+        let last = runs.get(destination);
         let run = match taken {
             Ok(missing) => DestinationRun {
                 at,
                 error: None,
                 missing,
                 failures: 0,
+                snapshot_at: Some(at),
+                next_due,
             },
             Err(error) => DestinationRun {
                 at,
                 error: Some(error),
-                missing: None,
-                failures: runs
-                    .get(destination)
-                    .map_or(0, |run| run.failures)
-                    .saturating_add(1),
+                missing: last.and_then(|run| run.missing.clone()),
+                failures: last.map_or(0, |run| run.failures).saturating_add(1),
+                snapshot_at: last.and_then(|run| run.snapshot_at),
+                next_due: last.and_then(|run| run.next_due),
             },
         };
         runs.insert(destination.clone(), run.clone());
@@ -330,7 +387,16 @@ impl Runner {
             }
         }
         let tag = snapshot_tag(name);
-        let mut args = vec!["backup", "--host", me.as_str(), "--tag", &tag];
+        // Waiting for the receiver's retention, which locks the repository.
+        let mut args = vec![
+            "backup",
+            "--retry-lock",
+            "1h",
+            "--host",
+            me.as_str(),
+            "--tag",
+            &tag,
+        ];
         args.extend(["--exclude-if-present", REPOSITORY_MARKER]);
         for exclude in &backup.excludes {
             args.extend(["--exclude", exclude]);
@@ -350,24 +416,37 @@ impl Runner {
     }
 
     fn restic_command(&self, repository: &str, args: &[&str]) -> Command {
-        let mut command = Command::new("restic");
-        command
-            .arg("--quiet")
-            .args(args)
-            .env("RESTIC_REPOSITORY", repository)
-            .envs(
-                self.password_file
-                    .iter()
-                    .map(|path| ("RESTIC_PASSWORD_FILE", path)),
-            )
-            .env("RESTIC_CACHE_DIR", &self.cache_dir)
-            .kill_on_drop(true);
-        command
+        restic_command(
+            repository,
+            args,
+            self.password_file.as_deref(),
+            &self.cache_dir,
+        )
     }
 }
 
+/// restic, run with `args` on `repository`, with the password in
+/// `password_file`, if given, and its cache in `cache_dir`. It is killed if
+/// dropped.
+pub(super) fn restic_command(
+    repository: &str,
+    args: &[&str],
+    password_file: Option<&Path>,
+    cache_dir: &Path,
+) -> Command {
+    let mut command = Command::new("restic");
+    command
+        .arg("--quiet")
+        .args(args)
+        .env("RESTIC_REPOSITORY", repository)
+        .envs(password_file.map(|path| ("RESTIC_PASSWORD_FILE", path)))
+        .env("RESTIC_CACHE_DIR", cache_dir)
+        .kill_on_drop(true);
+    command
+}
+
 /// What restic, run as `command`, said.
-async fn restic_output(mut command: Command) -> Result<Output, String> {
+pub(super) async fn restic_output(mut command: Command) -> Result<Output, String> {
     command
         .output()
         .await
@@ -509,7 +588,7 @@ async fn probe(addr: SocketAddr, path: &str) -> Result<bool, String> {
 }
 
 /// The end of what a command wrote, errors last.
-fn tail(output: &Output) -> String {
+pub(super) fn tail(output: &Output) -> String {
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -765,6 +844,54 @@ mod tests {
         // A directory no Backup sends to any more is no longer served.
         receiver.serve(BTreeMap::new());
         assert_eq!(status(as_alpha, &config).await, 403);
+    }
+
+    #[tokio::test]
+    async fn the_next_snapshot_is_due_by_the_schedule_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner::open(dir.path(), None, 0).unwrap();
+        let name = BackupName::new("docs").unwrap();
+        let nas: Destination = "nas:/b".parse().unwrap();
+        let mut backup = Backup::new(vec![AbsPath::new("/a").unwrap()], vec![nas.clone()]);
+        // 2026-01-01T10:00:00Z, kept by an older version, which kept no
+        // snapshot_at.
+        let at = Timestamp::from_millis(1_767_261_600_000);
+        let kept = DestinationRun {
+            at,
+            error: None,
+            missing: None,
+            failures: 0,
+            snapshot_at: None,
+            next_due: None,
+        };
+        runner
+            .state
+            .lock()
+            .unwrap()
+            .runs
+            .insert(name.clone(), BTreeMap::from([(nas.clone(), kept)]));
+        assert_eq!(runner.due(&name, &backup, at).await.unwrap(), []);
+        let run = runner.last_runs()[&name][&nas].clone();
+        assert_eq!(run.snapshot_at, Some(at));
+        let daily = run.next_due.unwrap();
+        assert!(daily > at && daily <= at.saturating_add(Duration::from_secs(24 * 60 * 60)));
+        backup.schedule = "monthly".into();
+        runner.due(&name, &backup, at).await.unwrap();
+        assert!(runner.last_runs()[&name][&nas].next_due.unwrap() > daily);
+    }
+
+    #[test]
+    fn a_failed_try_keeps_what_the_latest_snapshot_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner::open(dir.path(), None, 0).unwrap();
+        let name = BackupName::new("docs").unwrap();
+        let nas: Destination = "nas:/b".parse().unwrap();
+        let taken = runner.keep(&name, &nas, Ok(Some("/a/secret".into())), None);
+        let failed = runner.keep(&name, &nas, Err("refused".into()), None);
+        assert_eq!(failed.snapshot_at, taken.snapshot_at);
+        assert_eq!(failed.missing.as_deref(), Some("/a/secret"));
+        let complete = runner.keep(&name, &nas, Ok(None), None);
+        assert_eq!(complete.missing, None);
     }
 
     #[tokio::test]

@@ -15,9 +15,10 @@ use tokio::sync::Notify;
 use super::conflicts::{ActionError, Conflicts};
 use super::{Changes, Declarations, Remote, Replicas, StateFile, signal};
 use crate::api::{
-    self, AddReplica, Conflict, ItemStatus, NodeStatus, Reach, Refused, ReplicaStatus, Replication,
-    Resolve, SetPaused, Status, Track, Tracked,
+    self, AddReplica, BackupStatus, Conflict, DestinationStatus, ItemStatus, NodeStatus, Reach,
+    Refused, ReplicaStatus, Replication, Resolve, SetPaused, Status, Track, Tracked,
 };
+use crate::backup::{BackupStates, Backups};
 use crate::bluetooth::Bluetooth;
 use crate::config::{Change, Config, ConfigDb, Edit, EditError, Problem};
 use crate::config_file;
@@ -49,6 +50,8 @@ pub(super) struct Api<T> {
     pub(super) changes: Changes,
     pub(super) bluetooth: Option<Bluetooth>,
     pub(super) remote_input: RemoteInput,
+    /// This Node's part in Backups, if it takes part.
+    pub(super) backups: Option<Arc<Backups>>,
 }
 
 impl<T: Clone> Clone for Api<T> {
@@ -67,6 +70,7 @@ impl<T: Clone> Clone for Api<T> {
             changes: self.changes.clone(),
             bluetooth: self.bluetooth.clone(),
             remote_input: self.remote_input.clone(),
+            backups: self.backups.clone(),
         }
     }
 }
@@ -94,6 +98,155 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
         .route(protocol::STATES_PATH, get(node_states::<T>))
         .route(protocol::REPLICAS_PATH, post(node_edit::<T>))
         .with_state(api)
+}
+
+/// How long after the snapshot following a Backup's latest one was due its
+/// latest is no longer recent, so that a slow run isn't a problem.
+const SNAPSHOT_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Every Node's Backups, as their Nodes and receivers last said, by their
+/// Nodes' `names` on the tailnet, and the problems that shows. `mine` is
+/// how this Node, `me`, takes part, at `now`; another Node's Backups are
+/// judged as of when its states were read, so one that is off isn't a
+/// problem for it.
+pub(super) fn backup_status(
+    config: &Config,
+    me: &NodeId,
+    mine: Option<&BackupStates>,
+    remote: &Remote,
+    names: &BTreeMap<NodeId, String>,
+    now: Timestamp,
+) -> (Vec<BackupStatus>, Vec<String>) {
+    // Each Node's states, and when they were read: never for this Node's.
+    let mut states: BTreeMap<&NodeId, (Option<Timestamp>, &BackupStates)> = remote
+        .states
+        .iter()
+        .filter_map(|(node, (read_at, read))| {
+            Some((node, (Some(*read_at), read.backups.as_ref()?)))
+        })
+        .collect();
+    if let Some(mine) = mine {
+        states.insert(me, (None, mine));
+    }
+    let by_name: BTreeMap<&str, &NodeId> = names
+        .iter()
+        .map(|(node, name)| (name.as_str(), node))
+        .collect();
+    let shown = |node: &NodeId| names.get(node).cloned().unwrap_or_else(|| node.to_string());
+    let mut backups = Vec::new();
+    let mut problems = Vec::new();
+    for (node, declared) in &config.backups {
+        let departed = config.departed.contains(node);
+        let read = states.get(node);
+        let node_name = names.get(node).cloned();
+        for (name, backup) in declared {
+            let runs = read.and_then(|(_, read)| read.runs.get(name));
+            let unscheduled = read.and_then(|(_, read)| read.unscheduled.get(name).cloned());
+            let destinations: Vec<DestinationStatus> = backup
+                .destinations
+                .iter()
+                .map(|destination| {
+                    let repository = AbsPath::new(destination.repository(node)).ok();
+                    let retention = by_name
+                        .get(destination.node.as_str())
+                        .and_then(|receiver| states.get(*receiver))
+                        .zip(repository)
+                        .and_then(|((_, read), repository)| read.retention.get(&repository))
+                        .cloned();
+                    DestinationStatus {
+                        destination: destination.to_string(),
+                        // Unless its name is known, a destination is taken
+                        // to be elsewhere, so no problem is made up.
+                        off_node: node_name.as_deref() != Some(destination.node.as_str()),
+                        run: runs.and_then(|runs| runs.get(destination)).cloned(),
+                        retention,
+                    }
+                })
+                .collect();
+            // Only what its Node said is a problem, as it last said it.
+            if let Some((read_at, _)) = read.filter(|_| !departed) {
+                let as_of = read_at.unwrap_or(now);
+                let backup = format!("backup {name} on {}", shown(node));
+                if let Some(error) = &unscheduled {
+                    problems.push(format!("{backup} can't run: {error}"));
+                }
+                for shown in &destinations {
+                    let Some(run) = &shown.run else { continue };
+                    // A first try often comes before the receiver has heard
+                    // of the Backup, and is tried again a minute later.
+                    if let Some(error) = run.error.as_ref().filter(|_| run.failures > 1) {
+                        problems.push(format!(
+                            "{backup} couldn't take a snapshot at {} ({} tries in a row): {error}",
+                            shown.destination, run.failures
+                        ));
+                    }
+                    if let Some(missing) = &run.missing {
+                        problems.push(format!(
+                            "{backup}'s latest snapshot at {} is missing files it couldn't read: {missing}",
+                            shown.destination
+                        ));
+                    }
+                }
+                if !destinations.iter().any(|shown| shown.off_node) {
+                    problems.push(format!(
+                        "{backup} keeps its snapshots only on {}, so they'd be lost with it; add a destination on another Node",
+                        shown(node)
+                    ));
+                } else if !destinations.iter().any(|shown| {
+                    shown.off_node
+                        && match &shown.run {
+                            // Not tried yet, or its first snapshot is being
+                            // taken.
+                            None => true,
+                            Some(run) => match run.snapshot_at {
+                                Some(_) => run
+                                    .next_due
+                                    .is_none_or(|due| as_of <= due.saturating_add(SNAPSHOT_GRACE)),
+                                None => run.failures < 2,
+                            },
+                        }
+                }) {
+                    problems.push(format!("{backup} has no recent snapshot on another Node"));
+                }
+            }
+            backups.push(BackupStatus {
+                node: node.clone(),
+                node_name: node_name.clone(),
+                name: name.clone(),
+                paths: backup
+                    .paths
+                    .iter()
+                    .map(|path| path.as_str().to_owned())
+                    .collect(),
+                schedule: backup.schedule.clone(),
+                keep: backup.keep.to_string(),
+                departed,
+                read_at: remote.states.get(node).map(|(read_at, _)| *read_at),
+                reported: read.is_some(),
+                unscheduled,
+                destinations,
+            });
+        }
+    }
+    for (node, (_, read)) in &states {
+        if config.departed.contains(*node) {
+            continue;
+        }
+        for (repository, run) in &read.retention {
+            if let Some(error) = &run.error {
+                problems.push(format!(
+                    "{} couldn't apply retention in {repository}{}: {error}",
+                    shown(node),
+                    match run.failures {
+                        0 | 1 => String::new(),
+                        failures => format!(" ({failures} tries in a row)"),
+                    }
+                ));
+            }
+        }
+    }
+    backups.sort_by(|a, b| (&a.node_name, &a.node, &a.name).cmp(&(&b.node_name, &b.node, &b.name)));
+    (backups, problems)
 }
 
 /// A refused request: its status, and why, as a sentence.
@@ -204,6 +357,7 @@ impl<T: LocalApi + Clone> Api<T> {
                                 match remote.states.get(node) {
                                     Some((read_at, states)) => {
                                         let read = states
+                                            .states
                                             .get(id)
                                             .filter(|state| state.path == path.as_str());
                                         (
@@ -325,13 +479,29 @@ impl<T: LocalApi + Clone> Api<T> {
             };
             key(a).cmp(&key(b))
         });
+        let names: BTreeMap<NodeId, String> = devices
+            .iter()
+            .flatten()
+            .map(|(node, (name, _))| (node.clone(), name.clone()))
+            .collect();
+        let mine = self.backups.as_ref().map(|backups| backups.states());
+        let (backups, backup_problems) = backup_status(
+            &config,
+            &me,
+            mine.as_ref(),
+            &remote,
+            &names,
+            Timestamp::now(),
+        );
         Status {
             node: me,
             nodes,
             items,
+            backups,
             problems: file_error
                 .into_iter()
                 .chain(config.problems.iter().map(ToString::to_string))
+                .chain(backup_problems)
                 .collect(),
         }
     }
@@ -955,8 +1125,10 @@ async fn node_edit<T: LocalApi + Clone>(
     Ok(Json(api.edit_for_another(&edits)?))
 }
 
-/// This Node's Replicas' states, for the other Nodes (Node protocol).
+/// This Node's Replicas' states, and how its part in Backups goes, for
+/// the other Nodes (Node protocol).
 async fn node_states<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Json<NodeStates> {
+    let backups = api.backups.as_ref().map(|backups| backups.states());
     let replicas = api.replicas.lock().unwrap();
     let states = replicas
         .states
@@ -972,7 +1144,7 @@ async fn node_states<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Json<Nod
             Some((*item, read))
         })
         .collect();
-    Json(NodeStates { states })
+    Json(NodeStates { states, backups })
 }
 
 async fn conflicts<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Json<api::Conflicts> {

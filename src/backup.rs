@@ -3,7 +3,8 @@
 //!
 //! A Backup's source Node runs restic on its schedule ([`run`]); a Node
 //! named as a destination serves an append-only restic REST server for it
-//! ([`receiver`]), so a source can add snapshots but not delete them.
+//! ([`receiver`]), so a source can add snapshots but not delete them, and
+//! deletes those the Backup's retention doesn't keep ([`retention`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -23,6 +24,7 @@ use crate::model::{AbsPath, NodeId, UnknownFields};
 use crate::tailscale::LocalApi;
 
 pub mod receiver;
+pub mod retention;
 pub mod run;
 pub mod schedule;
 
@@ -42,6 +44,30 @@ const RUN_CHECK_EVERY: Duration = Duration::from_secs(60);
 /// for new Backups that send there and for REST servers to start again.
 const RECEIVE_CHECK_EVERY: Duration = Duration::from_secs(15);
 
+/// How often the repositories this Node keeps are checked for retention
+/// being due.
+const RETENTION_CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// How long retention waits to pull another Node's records before it
+/// starts without them.
+const FIRST_PULL_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// How this Node's part in Backups goes, as the Node protocol gives it to
+/// other Nodes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupStates {
+    /// How each of this Node's Backups last went at each destination.
+    #[serde(default)]
+    pub runs: BTreeMap<BackupName, run::Runs>,
+    /// Why this Node can't tell when some of its Backups are due.
+    #[serde(default)]
+    pub unscheduled: BTreeMap<BackupName, String>,
+    /// How retention was last applied in each repository this Node keeps,
+    /// by its path.
+    #[serde(default)]
+    pub retention: BTreeMap<AbsPath, retention::RetentionRun>,
+}
+
 /// This Node's part in Backups: taking its own Backups' snapshots, and
 /// receiving those of the Backups that name it, its own included.
 pub struct Backups {
@@ -49,6 +75,12 @@ pub struct Backups {
     pub port: u16,
     runner: run::Runner,
     receiver: Arc<receiver::Receiver>,
+    retention: retention::Retention,
+    /// Why this Node can't tell when some of its Backups are due.
+    unscheduled: Mutex<BTreeMap<BackupName, String>>,
+    /// Whether this Node has pulled another Node's records, so that it
+    /// knows a `keep` changed while it was down.
+    pulled: tokio::sync::watch::Sender<bool>,
 }
 
 impl Backups {
@@ -58,9 +90,26 @@ impl Backups {
     pub fn open(state_dir: &Path, port: u16, password_file: Option<PathBuf>) -> io::Result<Self> {
         Ok(Self {
             port,
-            runner: run::Runner::open(state_dir, password_file, port)?,
+            runner: run::Runner::open(state_dir, password_file.clone(), port)?,
             receiver: Arc::new(receiver::Receiver::new(state_dir.to_owned())),
+            retention: retention::Retention::open(state_dir, password_file)?,
+            unscheduled: Mutex::default(),
+            pulled: tokio::sync::watch::Sender::new(false),
         })
+    }
+
+    /// Says that this Node has pulled another Node's records.
+    pub fn pulled(&self) {
+        self.pulled.send_replace(true);
+    }
+
+    /// How this Node's part in Backups goes.
+    pub fn states(&self) -> BackupStates {
+        BackupStates {
+            runs: self.runner.last_runs(),
+            unscheduled: self.unscheduled.lock().unwrap().clone(),
+            retention: self.retention.runs(),
+        }
     }
 
     /// Serves the repositories this Node receives, to the Nodes that send
@@ -80,8 +129,6 @@ impl Backups {
         // Each running Backup, as it was when its run started.
         let mut running: BTreeMap<tokio::task::Id, (BackupName, Backup, AbortHandle)> =
             BTreeMap::new();
-        // Each Backup's schedule's error, logged when it first appears.
-        let mut invalid: BTreeMap<BackupName, String> = BTreeMap::new();
         loop {
             tokio::select! {
                 _ = checks.tick() => {}
@@ -103,29 +150,42 @@ impl Backups {
                 false => config.backups.get(&me).cloned().unwrap_or_default(),
             };
             for (name, backup, run) in running.values() {
-                if backups.get(name) != Some(backup) {
+                if !backups
+                    .get(name)
+                    .is_some_and(|declared| declared.snapshots_alike(backup))
+                {
                     tracing::info!(backup = %name, "stopping a backup's run, since the backup changed");
                     run.abort();
                 }
             }
             self.runner.forget_others(&backups, &me);
-            invalid.retain(|name, _| backups.contains_key(name));
+            self.unscheduled
+                .lock()
+                .unwrap()
+                .retain(|name, _| backups.contains_key(name));
             let mut tailnet = None;
             for (name, backup) in backups {
                 if running.values().any(|(running, ..)| *running == name) {
                     continue;
                 }
-                let destinations = match self.runner.due(&name, &backup, Timestamp::now()).await {
-                    Ok(destinations) => destinations,
-                    Err(error) => {
-                        if invalid.get(&name) != Some(&error) {
-                            tracing::warn!(backup = %name, %error, "can't tell when a backup is due");
-                            invalid.insert(name.clone(), error);
+                let due = self.runner.due(&name, &backup, Timestamp::now()).await;
+                let destinations = {
+                    let mut unscheduled = self.unscheduled.lock().unwrap();
+                    match due {
+                        Ok(destinations) => {
+                            unscheduled.remove(&name);
+                            destinations
                         }
-                        continue;
+                        Err(error) => {
+                            // Logged when it first appears.
+                            if unscheduled.get(&name) != Some(&error) {
+                                tracing::warn!(backup = %name, %error, "can't tell when a backup is due");
+                                unscheduled.insert(name.clone(), error);
+                            }
+                            continue;
+                        }
                     }
                 };
-                invalid.remove(&name);
                 if destinations.is_empty() {
                     continue;
                 }
@@ -171,6 +231,54 @@ impl Backups {
                 receiver::served(&db.config(), db.node(), &me.name)
             };
             self.receiver.serve(served);
+        }
+    }
+
+    /// Applies Backups' retention in the repositories this Node keeps, as
+    /// it comes due, until dropped. It starts once this Node has pulled
+    /// another Node's records, so that a `keep` changed while it was down
+    /// isn't applied as it was, or after [`FIRST_PULL_WAIT`] if it can
+    /// reach none, as when they are all off. It waits while a
+    /// Backup's record can't be read, since that Backup's `keep` may keep
+    /// more than the last one seen, and it can't be told where it sends.
+    pub async fn retain<T: LocalApi>(&self, api: &T, db: &Mutex<ConfigDb>) {
+        let mut pulled = self.pulled.subscribe();
+        let _ = tokio::time::timeout(FIRST_PULL_WAIT, pulled.wait_for(|pulled| *pulled)).await;
+        let mut checks = tokio::time::interval(RETENTION_CHECK_EVERY);
+        checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut waiting = false;
+        loop {
+            checks.tick().await;
+            let unreadable = db.lock().unwrap().config().has_unreadable_backups();
+            if unreadable != waiting {
+                waiting = unreadable;
+                match waiting {
+                    true => tracing::warn!(
+                        "a backup's record can't be read; applying no retention until it can"
+                    ),
+                    false => tracing::info!(
+                        "every backup's record can be read; applying retention again"
+                    ),
+                }
+            }
+            if waiting {
+                continue;
+            }
+            // Destinations name Nodes by machine name, which can change.
+            let me = match api.this_device().await {
+                Ok(me) => me,
+                Err(error) => {
+                    tracing::debug!(%error, "can't ask Tailscale this Node's name");
+                    continue;
+                }
+            };
+            let declared = || {
+                let db = db.lock().unwrap();
+                let config = db.config();
+                (!config.has_unreadable_backups())
+                    .then(|| receiver::kept(&config, db.node(), &me.name))
+            };
+            self.retention.apply_due(Timestamp::now(), declared).await;
         }
     }
 }
@@ -310,6 +418,135 @@ impl fmt::Display for Destination {
 /// The schedule a Backup has unless it gives one.
 pub const DEFAULT_SCHEDULE: &str = "daily";
 
+/// How many snapshots of a level to keep: a number, or all of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "CountForm", into = "CountForm")]
+pub enum Count {
+    Last(std::num::NonZeroU32),
+    Forever,
+}
+
+/// A [`Count`] as written: a number, or `"forever"`.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum CountForm {
+    Number(i64),
+    Word(String),
+}
+
+impl TryFrom<CountForm> for Count {
+    type Error = String;
+
+    fn try_from(form: CountForm) -> Result<Self, Self::Error> {
+        let fix = "give a number of snapshots, or \"forever\" to keep all; leave a level out to keep none of it";
+        match form {
+            CountForm::Number(n) => u32::try_from(n)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .map(Self::Last)
+                .ok_or_else(|| format!("{n} isn't a count: {fix}")),
+            CountForm::Word(word) if word == "forever" => Ok(Self::Forever),
+            CountForm::Word(word) => Err(format!("{word:?} isn't a count: {fix}")),
+        }
+    }
+}
+
+impl From<Count> for CountForm {
+    fn from(count: Count) -> Self {
+        match count {
+            Count::Last(n) => Self::Number(n.get().into()),
+            Count::Forever => Self::Word("forever".to_owned()),
+        }
+    }
+}
+
+/// Which of a Backup's snapshots its receivers keep, as restic's
+/// `forget --keep-*` options: for each level, the latest snapshot of each
+/// of that many hours, days and so on that have one. A snapshot any level
+/// keeps is kept.
+// A level this version doesn't know is refused, not ignored: a receiver
+// ignoring it would delete what it keeps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Keep {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<Count>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hourly: Option<Count>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily: Option<Count>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly: Option<Count>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly: Option<Count>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yearly: Option<Count>,
+}
+
+impl Default for Keep {
+    /// 30 daily and 12 monthly snapshots.
+    fn default() -> Self {
+        let count = |n| Some(Count::Last(std::num::NonZeroU32::new(n).expect("not 0")));
+        Self {
+            last: None,
+            hourly: None,
+            daily: count(30),
+            weekly: None,
+            monthly: count(12),
+            yearly: None,
+        }
+    }
+}
+
+impl Keep {
+    /// Each level kept, by its name, as restic's `--keep-<name>` option
+    /// takes it.
+    pub fn levels(&self) -> Vec<(&'static str, Count)> {
+        [
+            ("last", self.last),
+            ("hourly", self.hourly),
+            ("daily", self.daily),
+            ("weekly", self.weekly),
+            ("monthly", self.monthly),
+            ("yearly", self.yearly),
+        ]
+        .into_iter()
+        .filter_map(|(level, count)| Some((level, count?)))
+        .collect()
+    }
+
+    /// restic's `forget` options for it.
+    pub fn options(&self) -> Vec<String> {
+        self.levels()
+            .into_iter()
+            .flat_map(|(level, count)| {
+                let count = match count {
+                    Count::Last(n) => n.to_string(),
+                    Count::Forever => "unlimited".to_owned(),
+                };
+                [format!("--keep-{level}"), count]
+            })
+            .collect()
+    }
+}
+
+impl fmt::Display for Keep {
+    /// As "the last 3, 30 daily, all yearly".
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let levels: Vec<String> = self
+            .levels()
+            .into_iter()
+            .map(|level| match level {
+                ("last", Count::Last(n)) => format!("the last {n}"),
+                ("last", Count::Forever) => "all".to_owned(),
+                (level, Count::Last(n)) => format!("{n} {level}"),
+                (level, Count::Forever) => format!("all {level}"),
+            })
+            .collect();
+        f.write_str(&levels.join(", "))
+    }
+}
+
 /// What a Backup snapshots, where to, and when.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backup {
@@ -327,6 +564,9 @@ pub struct Backup {
     /// When to take a snapshot, as a systemd calendar event.
     #[serde(default = "default_schedule")]
     pub schedule: String,
+    /// Which snapshots its receivers keep.
+    #[serde(default)]
+    pub keep: Keep,
     #[serde(flatten)]
     unknown_fields: UnknownFields,
 }
@@ -344,8 +584,19 @@ impl Backup {
             hook: None,
             destinations,
             schedule: default_schedule(),
+            keep: Keep::default(),
             unknown_fields: UnknownFields::new(),
         }
+    }
+
+    /// Whether it takes the same snapshots as `other`, whatever each
+    /// keeps, which only receivers use.
+    pub fn snapshots_alike(&self, other: &Backup) -> bool {
+        let keep = |backup: &Backup| Backup {
+            keep: Keep::default(),
+            ..backup.clone()
+        };
+        keep(self) == keep(other)
     }
 
     /// Why the Backup can't be run as it stands, if it can't.
@@ -378,6 +629,12 @@ impl Backup {
         }
         if self.schedule.trim().is_empty() {
             return Err("schedule: it can't be blank".into());
+        }
+        if self.keep.levels().is_empty() {
+            return Err(
+                "keep: it needs at least one level; to keep every snapshot, give last = \"forever\""
+                    .into(),
+            );
         }
         Ok(())
     }

@@ -76,6 +76,9 @@ fn a_backup_needs_paths_and_destinations() {
             .unwrap_err()
             .starts_with("sqlite: /a/[x.db")
     );
+    let mut split = backup.clone();
+    split.sqlite = vec![path("/a/[/]x.db")];
+    assert!(split.check().unwrap_err().contains("isn't a pattern"));
     let mut deep = backup.clone();
     deep.sqlite = vec![path("/a/**/x.db")];
     assert!(deep.check().unwrap_err().contains("** isn't supported"));

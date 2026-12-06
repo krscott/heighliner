@@ -479,10 +479,13 @@ impl Runner {
             Some(staged) => self.copies_left_out(&repository, &output, staged).await,
             None => None,
         };
-        Ok(match (missing, left_out) {
-            (Some(missing), Some(left_out)) => Some(format!("{left_out}; {missing}")),
-            (missing, left_out) => missing.or(left_out),
-        })
+        let unsearched = staged.into_iter().flat_map(|staged| &staged.unsearched);
+        let missing: Vec<&str> = unsearched
+            .map(String::as_str)
+            .chain(left_out.as_deref())
+            .chain(missing.as_deref())
+            .collect();
+        Ok((!missing.is_empty()).then(|| missing.join("; ")))
     }
 
     /// What of `staged`'s copies the snapshot in `repository` that
@@ -520,7 +523,7 @@ impl Runner {
         ];
         let listed = match self.restic(repository, &args).await {
             Ok(listed) if listed.status.success() => listed,
-            Ok(listed) => return unchecked(tail(&listed)),
+            Ok(listed) => return unchecked(restic_tail(&listed)),
             Err(error) => return unchecked(error),
         };
         let taken: BTreeSet<String> = String::from_utf8_lossy(&listed.stdout)

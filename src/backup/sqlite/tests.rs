@@ -170,21 +170,38 @@ async fn only_databases_found_are_copied_each_once() {
     // A link it matched is taken as the link it is.
     assert!(!staged.is_live_file(app.join("link.db").to_str().unwrap()));
 
-    // Where it can't look, it says so, rather than finding nothing.
+    // Where it can't look, it says so, rather than finding nothing, and
+    // copies what it can find.
     let locked = dir.path().join("locked");
     fs::create_dir(&locked).unwrap();
     drop(database(&locked.join("d.db"), 1));
+    drop(database(&app.join("d.db"), 1));
     fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
     // Whether before a wildcard or after one.
-    let mut errors = Vec::new();
+    let mut unsearched = Vec::new();
     for pattern in [locked.join("d.db"), dir.path().join("*/d.db")] {
-        let staged = stage(&[abs(&pattern)], staged_dir.clone()).await;
-        errors.push(staged.unwrap_err());
+        let staged = stage(&[abs(&pattern)], staged_dir.clone()).await.unwrap();
+        unsearched.push((staged.copies.clone(), staged.unsearched.clone()));
     }
     fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    for error in errors {
-        assert!(error.contains("can't look for databases"), "{error}");
+    let [(none, first), (found, second)] = &unsearched[..] else {
+        unreachable!()
+    };
+    assert!(none.is_empty(), "{none:?}");
+    assert_eq!(
+        found,
+        &[staged_dir.join(app.join("d.db").strip_prefix("/").unwrap())]
+    );
+    for unsearched in [first, second] {
+        assert!(
+            unsearched.len() == 1 && unsearched[0].contains("can't look for databases"),
+            "{unsearched:?}"
+        );
     }
+    // A `]` alone is a name, looked up as one.
+    fs::write(app.join("a]b.db"), "not a database").unwrap();
+    let staged = stage(&[abs(&app.join("a]b.db"))], staged_dir.clone()).await;
+    assert!(staged.unwrap_err().contains("a]b.db"));
 
     // Something else matched fails, naming it.
     fs::write(app.join("notes.db"), "not a database").unwrap();

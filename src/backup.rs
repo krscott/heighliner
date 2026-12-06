@@ -634,13 +634,16 @@ impl Backup {
         {
             return Err(format!("hook: {hook:?} isn't a command"));
         }
+        // As they are matched: a name at a time.
         for pattern in &self.sqlite {
-            glob::Pattern::new(pattern.as_str())
-                .map_err(|error| format!("sqlite: {pattern} isn't a pattern: {error}"))?;
-            if pattern.as_str().contains("**") {
-                return Err(format!(
-                    "sqlite: {pattern}: ** isn't supported; give a pattern for each level of directories"
-                ));
+            for name in pattern.as_str().split('/') {
+                if name.contains("**") {
+                    return Err(format!(
+                        "sqlite: {pattern}: ** isn't supported; give a pattern for each level of directories"
+                    ));
+                }
+                glob::Pattern::new(name)
+                    .map_err(|error| format!("sqlite: {pattern} isn't a pattern: {error}"))?;
             }
         }
         if self.schedule.trim().is_empty() {

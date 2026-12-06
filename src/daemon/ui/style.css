@@ -13,6 +13,8 @@
   --idle: #5d636e;
   --page-width: 60rem;
   --sidebar-width: 18rem;
+  /* The bar's padding, 2.75rem buttons and border. */
+  --bar-height: calc(3.75rem + 1px);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -450,8 +452,7 @@ form.stack button {
   display: none;
 }
 
-/* The bar's menus hang from its ends, just under it: its padding,
-   2.75rem buttons and border take 3.75rem and a pixel. */
+/* The bar's menus hang from its ends, just under it. */
 .menu {
   inset: 4rem auto auto auto;
   /* At the ends of the bar, however wide the screen. */
@@ -652,8 +653,8 @@ form.stack button {
 }
 
 /* A wide screen keeps the Apps sidebar open, under the bar, which spans
-   the screen, and the page beside it. The bar's padding, 2.75rem buttons
-   and border take 3.75rem and a pixel. */
+   the screen, and the page beside it. bar.js counts the sidebar's alerts
+   from the same width. */
 @media (min-width: 64rem) {
   body {
     padding-left: var(--sidebar-width);
@@ -665,8 +666,7 @@ form.stack button {
 
   #apps {
     display: block;
-    inset: calc(3.75rem + 1px) auto 0 0;
-    width: var(--sidebar-width);
+    inset: var(--bar-height) auto 0 0;
     height: auto;
     box-shadow: none;
   }

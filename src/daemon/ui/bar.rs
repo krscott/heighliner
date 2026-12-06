@@ -1,7 +1,8 @@
 //! The bar atop every page: Apps, which opens the Apps sidebar, or Back on
-//! a page within an app, the logo, the app's name, the Node switcher, the connection's
-//! state, the Peripherals menu and Fullscreen. `ui/bar.js` works its buttons and
-//! shows the state of the connection the page's own script keeps.
+//! a page within an app, the logo, the app's name, the Node switcher, the
+//! connection's state, the Peripherals menu and Fullscreen. `ui/bar.js`
+//! works its buttons and shows the state of the connection the page's own
+//! script keeps.
 
 use axum::Router;
 use axum::extract::State;
@@ -22,8 +23,8 @@ use crate::tailscale::LocalApi;
 pub(super) const PERIPHERAL_MENU: &str = "/ui/peripheral-menu";
 
 /// The Apps sidebar's contents with each app's alerts counted, fetched
-/// each time it opens, or once a page kept beside it loads, since reading
-/// the Data Conflicts can take seconds.
+/// each time it opens, or once per page where a wide screen keeps it open,
+/// since reading the Data Conflicts can take seconds.
 pub(super) const APP_MENU: &str = "/ui/app-menu";
 
 pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {

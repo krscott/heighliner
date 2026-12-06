@@ -1,7 +1,8 @@
 // The bar atop every page: the connection's state, which the page's own
 // script tells it in a "connection" event, Fullscreen, the Apps sidebar,
-// whose alerts are counted each time it opens, and the Peripherals menu,
-// which connects a Peripheral paired with this Node to it.
+// whose alerts are counted each time it opens, or once per page where a wide
+// screen keeps it open, and the Peripherals menu, which connects a
+// Peripheral paired with this Node to it.
 "use strict";
 (() => {
   const connection = document.querySelector(".bar .connection");
@@ -66,16 +67,17 @@
       countAlerts();
     }
   });
-  // As wide as style.css keeps the sidebar open from.
+  // As wide as style.css keeps the sidebar open from. Opened by Apps before
+  // the screen widened, it would stay over the page, dimming it.
   const kept = matchMedia("(min-width: 64rem)");
-  if (kept.matches) {
-    countAlerts();
-  }
-  kept.addEventListener("change", () => {
+  function keep() {
     if (kept.matches) {
+      apps.hidePopover();
       countAlerts();
     }
-  });
+  }
+  keep();
+  kept.addEventListener("change", keep);
 
   // The Peripherals menu, fetched afresh each time it opens. Connecting one
   // posts its form in the background, so the page stays as it is, then

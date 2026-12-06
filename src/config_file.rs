@@ -91,8 +91,9 @@ pub fn default_path(xdg_config_home: Option<OsString>, home: Option<OsString>) -
 
 /// Where earlier versions kept the config file by default: config.toml in
 /// the state directory.
-// TODO: remove, with the move in `prepare_default`, once no Node still
-// has a config file there.
+// TODO: remove, with the move in `prepare_default`, once every Node has
+// started with a version that moves it, so that only the symlink the move
+// leaves, if any, is there.
 pub fn old_default(state_dir: &Path) -> PathBuf {
     state_dir.join("config.toml")
 }
@@ -115,9 +116,7 @@ pub fn prepare_default(path: &Path, old: &Path) -> io::Result<()> {
             .create(dir)
             .map_err(at(dir))?;
     }
-    // Following a symlink, which is left by an earlier move when it leads
-    // to the config file.
-    let metadata = match fs::metadata(old) {
+    let metadata = match fs::symlink_metadata(old) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(at(old)(error)),
@@ -125,11 +124,13 @@ pub fn prepare_default(path: &Path, old: &Path) -> io::Result<()> {
     let target = resolve(path).map_err(at(path))?;
     match fs::metadata(&target) {
         Ok(current) => {
-            if (current.dev(), current.ino()) != (metadata.dev(), metadata.ino()) {
+            let same = fs::metadata(old)
+                .is_ok_and(|old| (old.dev(), old.ino()) == (current.dev(), current.ino()));
+            if !same {
                 tracing::warn!(
                     old = %old.display(),
                     path = %path.display(),
-                    "heighliner no longer reads its config file's earlier default place, which still holds one; move anything it declares that the config file lacks, such as TVs, then delete it"
+                    "heighliner no longer reads its config file's earlier default place, which still holds one; move anything it declares that the config file lacks, such as TVs, then replace it with a symlink to the config file, which earlier versions then use"
                 );
             }
             return Ok(());
@@ -137,7 +138,11 @@ pub fn prepare_default(path: &Path, old: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(at(&target)(error)),
     }
-    if fs::symlink_metadata(old).map_err(at(old))?.is_symlink() {
+    if metadata.is_symlink() {
+        // The one an earlier move left, now that the file it led to is gone.
+        if fs::read_link(old).map_err(at(old))? == path {
+            return Ok(());
+        }
         return Err(io::Error::other(format!(
             "{} is a symlink; move what it links to to {} by hand",
             old.display(),

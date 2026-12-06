@@ -584,13 +584,23 @@ fn the_old_default_stays_if_the_new_exists() {
     assert_eq!(fs::read_to_string(&old).unwrap(), "# mine\n");
     assert_eq!(fs::read_to_string(&new).unwrap(), "# new\n");
 
-    // Even a symlink there, to some other file.
-    let mine = dir.path().join("mine.toml");
-    fs::rename(&old, &mine).unwrap();
-    symlink(&mine, &old).unwrap();
+    // Nor if the new is a link to it.
+    fs::remove_file(&new).unwrap();
+    symlink(&old, &new).unwrap();
     prepare_default(&new, &old).unwrap();
-    assert!(old.is_symlink());
-    assert_eq!(fs::read_to_string(&new).unwrap(), "# new\n");
+    assert!(!old.is_symlink());
+    assert_eq!(fs::read_to_string(&new).unwrap(), "# mine\n");
+
+    // Nor if it's a symlink to some other file, or one that leads nowhere.
+    fs::remove_file(&new).unwrap();
+    fs::write(&new, "# new\n").unwrap();
+    for link in [dir.path().join("mine.toml"), old.clone()] {
+        fs::remove_file(&old).unwrap();
+        symlink(&link, &old).unwrap();
+        prepare_default(&new, &old).unwrap();
+        assert_eq!(fs::read_link(&old).unwrap(), link);
+        assert_eq!(fs::read_to_string(&new).unwrap(), "# new\n");
+    }
 }
 
 #[test]
@@ -599,11 +609,15 @@ fn an_old_default_symlink_isnt_moved() {
     let (old, new) = old_and_new(dir.path());
     let mine = dir.path().join("mine.toml");
     fs::rename(&old, &mine).unwrap();
-    symlink(&mine, &old).unwrap();
-    let error = prepare_default(&new, &old).unwrap_err();
-    assert!(error.to_string().contains("is a symlink"), "{error}");
-    assert!(old.is_symlink());
-    assert!(!new.exists());
+    // Leading to a file or, as to a disk not mounted, nowhere.
+    for link in [mine.clone(), dir.path().join("unmounted/mine.toml")] {
+        fs::remove_file(&old).unwrap_or_default();
+        symlink(&link, &old).unwrap();
+        let error = prepare_default(&new, &old).unwrap_err();
+        assert!(error.to_string().contains("is a symlink"), "{error}");
+        assert_eq!(fs::read_link(&old).unwrap(), link);
+        assert!(!new.exists());
+    }
 }
 
 #[test]

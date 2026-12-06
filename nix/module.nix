@@ -19,8 +19,6 @@ let
   syncthingPort = 22000;
 
   syncthing = lib.getExe cfg.syncthingPackage;
-  # Installed too, so a restore runs the restic that wrote the snapshots.
-  restic = pkgs.restic;
 
   # Creates the API key and Syncthing's first configuration, hardened
   # before Syncthing ever starts, so it never contacts the internet.
@@ -240,7 +238,8 @@ in
 
     environment.systemPackages = [
       cfg.package
-      restic
+      # For restoring Backups, with the restic that takes them.
+      pkgs.restic
     ];
 
     hardware.uinput.enable = lib.mkIf cfg.remoteInput.enable true;
@@ -278,7 +277,7 @@ in
       # restic takes Backups' snapshots, rest-server receives them, and
       # systemd-analyze reads their schedules.
       path = [
-        restic
+        pkgs.restic
         pkgs.restic-rest-server
         config.systemd.package
       ];

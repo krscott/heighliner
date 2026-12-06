@@ -48,7 +48,8 @@ enum Command {
         /// config.toml from the state directory, the earlier default,
         /// there if nothing is there yet, leaving a symlink to it. Written
         /// from the Node's records after the first pull round if it
-        /// doesn't exist.
+        /// doesn't exist. Daemons run as the same user each need their
+        /// own.
         #[arg(long)]
         config_file: Option<PathBuf>,
         /// Seconds between pulls of the other Nodes' records.

@@ -575,8 +575,11 @@ impl<T: LocalApi + Clone> Daemon<T> {
             }
             Err(fs::TryLockError::Error(source)) => return Err(state_error(&lock_file)(source)),
         }
+        let state_file = state_dir.join(STATE_FILE);
+        let (mut db, last_current) = load(&state_file, tailnet.me().id.clone(), tailnet.owner())?;
         // Under the lock, so another daemon of this state directory isn't
-        // using the file at its earlier default place.
+        // using the file at its earlier default place, and once the state
+        // is known to be this Node's, as that file is.
         if let config_file::Location::Default(path) = &config_file {
             config_file::prepare_default(path, &config_file::old_default(state_dir)).map_err(
                 |source| Error::DefaultConfigFile {
@@ -585,8 +588,6 @@ impl<T: LocalApi + Clone> Daemon<T> {
                 },
             )?;
         }
-        let state_file = state_dir.join(STATE_FILE);
-        let (mut db, last_current) = load(&state_file, tailnet.me().id.clone(), tailnet.owner())?;
         // Count the state as it was opened as saved, so nothing is written
         // until it changes; a daemon that changed nothing writes no file.
         let saved = Mutex::new(snapshot(&db, tailnet.owner(), &last_current));

@@ -591,7 +591,8 @@ fn the_old_default_stays_if_the_new_exists() {
     assert!(!old.is_symlink());
     assert_eq!(fs::read_to_string(&new).unwrap(), "# mine\n");
 
-    // Nor if it's a symlink to some other file, or one that leads nowhere.
+    // Nor if it's a symlink to some other file, or to itself.
+    fs::write(dir.path().join("mine.toml"), "# other\n").unwrap();
     fs::remove_file(&new).unwrap();
     fs::write(&new, "# new\n").unwrap();
     for link in [dir.path().join("mine.toml"), old.clone()] {

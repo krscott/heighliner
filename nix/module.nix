@@ -266,6 +266,8 @@ in
     systemd.services.heighliner = {
       description = "heighliner";
       wantedBy = [ "multi-user.target" ];
+      # The default config file is in the user's home, which may be a mount.
+      unitConfig.RequiresMountsFor = [ config.users.users.${cfg.user}.home ];
       wants = [
         "heighliner-syncthing.service"
         "tailscaled.service"

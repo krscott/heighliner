@@ -103,7 +103,9 @@ pub fn old_default(state_dir: &Path) -> PathBuf {
 /// something is already there, moves the file at `old`, the earlier
 /// default, to `path`, or to what `path` links to, leaving a symlink to
 /// `path` at `old` so that an earlier version run again still finds it.
-/// Errors name the path they're about.
+/// A symlink at `old` counts as already moved if it leads to `path`; any
+/// other symlink there is an error unless something is at `path`. Errors
+/// name the path they're about.
 pub fn prepare_default(path: &Path, old: &Path) -> io::Result<()> {
     let at = |path: &Path| {
         let path = path.to_owned();
@@ -130,7 +132,7 @@ pub fn prepare_default(path: &Path, old: &Path) -> io::Result<()> {
                 tracing::warn!(
                     old = %old.display(),
                     path = %path.display(),
-                    "heighliner no longer reads its config file's earlier default place, which still holds one; move anything it declares that the config file lacks, such as TVs, then replace it with a symlink to the config file, which earlier versions then use"
+                    "heighliner no longer reads its config file's earlier default place, which still has something at it; move anything it declares that the config file lacks, such as TVs, then replace it with a symlink to the config file, which earlier versions then use"
                 );
             }
             return Ok(());

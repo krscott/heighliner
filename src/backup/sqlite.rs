@@ -27,21 +27,25 @@ const PAGES_PER_STEP: i32 = 4096;
 const SIDE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// A Backup's databases, copied into a directory of their own, each at its
-/// database's path under it. The directory is removed, and a copy still
-/// being made stopped, when this is dropped.
+/// database's real path under it. The directory is removed, and a copy
+/// still being made stopped, when this is dropped.
 #[derive(Debug)]
 pub struct Staged {
     /// Where the copies are.
     pub dir: PathBuf,
-    /// The databases matched, whether or not each was still there to copy.
-    pub databases: Vec<PathBuf>,
+    /// Each copy made, by its path.
+    pub copies: Vec<PathBuf>,
+    /// The paths the databases were found at, their real paths among them,
+    /// whether or not each was still there to copy.
+    live: BTreeSet<PathBuf>,
     stop: Arc<AtomicBool>,
 }
 
 impl Staged {
-    /// The databases' live files: each database, and its side files.
+    /// The databases' live files: each database, by each path it was found
+    /// at, and its side files.
     fn live_files(&self) -> impl Iterator<Item = String> + '_ {
-        self.databases.iter().flat_map(|database| {
+        self.live.iter().flat_map(|database| {
             let database = database.to_string_lossy();
             std::iter::once(database.to_string()).chain(
                 SIDE_FILES
@@ -63,29 +67,6 @@ impl Staged {
     pub fn is_live_file(&self, path: &str) -> bool {
         self.live_files().any(|live| live == path)
     }
-
-    /// Why `excludes`, a Backup's restic exclude patterns, would leave out
-    /// a copy, if one would. Only patterns without a `/`, which restic
-    /// matches against each name in a path, are checked.
-    pub fn check_excludes(&self, excludes: &[String]) -> Result<(), String> {
-        for exclude in excludes.iter().filter(|exclude| !exclude.contains('/')) {
-            let Ok(pattern) = glob::Pattern::new(exclude) else {
-                continue;
-            };
-            let matched = self.databases.iter().find(|database| {
-                database
-                    .iter()
-                    .any(|name| pattern.matches(&name.to_string_lossy()))
-            });
-            if let Some(database) = matched {
-                return Err(format!(
-                    "its exclude {exclude:?} would leave out the copy of {}; take it out of excludes, since the database's live files are left out without it",
-                    database.display()
-                ));
-            }
-        }
-        Ok(())
-    }
 }
 
 impl Drop for Staged {
@@ -104,38 +85,51 @@ impl Drop for Staged {
 pub async fn stage(patterns: &[AbsPath], dir: PathBuf) -> Result<Staged, String> {
     let mut staged = Staged {
         dir,
-        databases: Vec::new(),
+        copies: Vec::new(),
+        live: BTreeSet::new(),
         stop: Arc::default(),
     };
     let dir = staged.dir.clone();
     let made = remove(&dir).and_then(|()| fs::create_dir_all(&dir));
     made.map_err(|error| format!("can't make {} for database copies: {error}", dir.display()))?;
     let (patterns, stop) = (patterns.to_vec(), staged.stop.clone());
-    staged.databases = tokio::task::spawn_blocking(move || copy_all(&patterns, &dir, &stop))
-        .await
-        .map_err(|error| format!("can't copy its databases: {error}"))??;
+    (staged.copies, staged.live) =
+        tokio::task::spawn_blocking(move || copy_all(&patterns, &dir, &stop))
+            .await
+            .map_err(|error| format!("can't copy its databases: {error}"))??;
     Ok(staged)
 }
 
-fn copy_all(patterns: &[AbsPath], dir: &Path, stop: &AtomicBool) -> Result<Vec<PathBuf>, String> {
-    let databases = find(patterns)?;
+/// The copies made into `dir` of the databases matching `patterns`, and
+/// the paths the databases were found at.
+fn copy_all(
+    patterns: &[AbsPath],
+    dir: &Path,
+    stop: &AtomicBool,
+) -> Result<(Vec<PathBuf>, BTreeSet<PathBuf>), String> {
+    let (databases, live) = find(patterns)?;
+    let mut copies = Vec::new();
     for database in &databases {
-        let relative = database.strip_prefix("/").expect("patterns are absolute");
-        copy(database, &dir.join(relative), stop)?;
+        let relative = database.strip_prefix("/").expect("real paths are absolute");
+        let to = dir.join(relative);
+        if copy(database, &to, stop)? {
+            copies.push(to);
+        }
     }
-    Ok(databases)
+    Ok((copies, live))
 }
 
-/// The files matching `patterns`, each once, by its real path, so that
-/// its live files are left out wherever a snapshot meets them, leaving out
-/// SQLite's side files, which go with their database.
-fn find(patterns: &[AbsPath]) -> Result<Vec<PathBuf>, String> {
+/// The files matching `patterns`, each once, by its real path, leaving out
+/// SQLite's side files, which go with their database; and every path they
+/// were found at, real paths included, where a snapshot may meet them.
+fn find(patterns: &[AbsPath]) -> Result<(Vec<PathBuf>, BTreeSet<PathBuf>), String> {
     let options = glob::MatchOptions {
         require_literal_separator: true,
         ..glob::MatchOptions::new()
     };
     let mut seen = BTreeSet::new();
     let mut found = Vec::new();
+    let mut live = BTreeSet::new();
     for pattern in patterns {
         let paths = glob::glob_with(pattern.as_str(), options)
             .map_err(|error| format!("{pattern} isn't a pattern: {error}"))?;
@@ -146,32 +140,40 @@ fn find(patterns: &[AbsPath]) -> Result<Vec<PathBuf>, String> {
             if path.components().any(|part| part == Component::ParentDir) {
                 continue;
             }
-            // Gone since it was listed, or a dangling link, it is passed
-            // over.
-            let (Ok(path), Ok(metadata)) = (fs::canonicalize(&path), fs::metadata(&path)) else {
-                continue;
+            let looked_up =
+                fs::canonicalize(&path).and_then(|real| Ok((real, fs::metadata(&path)?)));
+            let (real, metadata) = match looked_up {
+                Ok(found) => found,
+                // Gone since it was listed, or a dangling link.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(format!("can't look at {}: {error}", path.display()));
+                }
             };
-            let is_side_file = path.file_name().is_some_and(|name| {
+            let is_side_file = real.file_name().is_some_and(|name| {
                 let name = name.to_string_lossy();
                 SIDE_FILES.iter().any(|side| name.ends_with(side))
             });
-            if metadata.is_file() && !is_side_file && seen.insert((metadata.dev(), metadata.ino()))
-            {
-                found.push(path);
+            if !metadata.is_file() || is_side_file {
+                continue;
             }
+            if seen.insert((metadata.dev(), metadata.ino())) {
+                found.push(real.clone());
+            }
+            live.extend([path, real]);
         }
     }
-    Ok(found)
+    Ok((found, live))
 }
 
 /// Copies the database at `database` to `to`, as it was at one moment,
-/// unless it's gone. One read transaction is held for the whole copy, so
+/// and says whether it did: it doesn't if the database is gone. One read transaction is held for the whole copy, so
 /// the copy doesn't start over each time the database's app writes to it.
-fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<(), String> {
+fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<bool, String> {
     let shown = database.display();
     let gone = || {
         tracing::info!(database = %shown, "a backup's database is gone, so it isn't copied");
-        Ok(())
+        Ok(false)
     };
     let source_metadata = match fs::metadata(database) {
         Ok(metadata) => metadata,
@@ -228,7 +230,8 @@ fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<(), String> {
     copy.close().map_err(|(_, error)| write(&error))?;
     // Restored, it is as private as the database was.
     let mode = source_metadata.permissions();
-    fs::set_permissions(to, mode).map_err(|error| write(&error))
+    fs::set_permissions(to, mode).map_err(|error| write(&error))?;
+    Ok(true)
 }
 
 /// `path` as a restic pattern matching only it.

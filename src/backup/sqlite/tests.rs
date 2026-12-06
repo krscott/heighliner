@@ -93,7 +93,7 @@ async fn a_database_is_copied_whole_while_its_app_writes() {
     stop.store(true, Ordering::Relaxed);
     app.join().unwrap();
     assert!(during > 1, "the app wrote only {during} times");
-    assert_eq!(staged.databases, std::slice::from_ref(&live));
+    assert_eq!(staged.copies, [copy_of(&staged, &live)]);
     let rows = rows_if_whole(&copy_of(&staged, &live)).expect("the copy is whole");
     assert!(rows >= 3 * i64::from(PAGES_PER_STEP), "{rows}");
     // Its live files are left out, matched exactly.
@@ -144,7 +144,13 @@ async fn only_databases_found_are_copied_each_once() {
         abs(&app.join("gone.db")),
     ];
     let staged = stage(&patterns, staged_dir.clone()).await.unwrap();
-    assert_eq!(staged.databases, [app.join("a.db"), real.join("c.db")]);
+    assert_eq!(
+        staged.copies,
+        [
+            copy_of(&staged, &app.join("a.db")),
+            copy_of(&staged, &real.join("c.db"))
+        ]
+    );
     assert_eq!(
         rows_if_whole(&copy_of(&staged, &real.join("c.db"))),
         Some(2)
@@ -156,17 +162,14 @@ async fn only_databases_found_are_copied_each_once() {
     assert!(staged.is_live_file(live));
     assert!(staged.is_live_file(&format!("{live}-wal")));
     assert!(!staged.is_live_file(app.to_str().unwrap()));
-    // Excludes that would leave out a copy are refused.
-    let excludes = |excludes: &[&str]| {
-        staged.check_excludes(&excludes.iter().map(|e| e.to_string()).collect::<Vec<_>>())
-    };
-    assert_eq!(excludes(&["*.tmp", "/elsewhere/*.db", "*.db-wal"]), Ok(()));
-    for exclude in ["*.db*", "a.db", "app"] {
-        let error = excludes(&[exclude]).unwrap_err();
-        assert!(
-            error.contains(&format!("{exclude:?}")) && error.contains("a.db"),
-            "{error}"
-        );
+    // Its live files are left out by every path it was found at, which a
+    // snapshot may meet it by.
+    for alias in [
+        app.join("link.db"),
+        app.join("linked/c.db"),
+        real.join("c.db"),
+    ] {
+        assert!(staged.is_live_file(alias.to_str().unwrap()), "{alias:?}");
     }
 
     // Something else matched fails, naming it.

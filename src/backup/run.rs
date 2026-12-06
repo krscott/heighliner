@@ -317,9 +317,7 @@ impl Runner {
             return Ok(None);
         }
         let dir = self.copies_dir.join(name.as_str());
-        let staged = sqlite::stage(&backup.sqlite, dir).await?;
-        staged.check_excludes(&backup.excludes)?;
-        Ok(Some(staged))
+        sqlite::stage(&backup.sqlite, dir).await.map(Some)
     }
 
     /// Keeps that `name`'s try at `destination` just took a snapshot,
@@ -470,11 +468,79 @@ impl Runner {
         let copies = staged.map(|staged| staged.dir.to_string_lossy());
         args.extend(copies.as_deref());
         let output = self.restic(&repository, &args).await?;
-        match output.status.code() {
-            Some(0) => Ok(None),
-            Some(INCOMPLETE) => Ok(Some(tail(&output))),
-            _ => Err(tail(&output)),
+        let missing = match output.status.code() {
+            Some(0) => None,
+            Some(INCOMPLETE) => Some(tail(&output)),
+            _ => return Err(tail(&output)),
+        };
+        let left_out = match staged {
+            Some(staged) => self.copies_left_out(&repository, me, &tag, staged).await,
+            None => None,
+        };
+        Ok(match (missing, left_out) {
+            (Some(missing), Some(left_out)) => Some(format!("{left_out}; {missing}")),
+            (missing, left_out) => missing.or(left_out),
+        })
+    }
+
+    /// What of `staged`'s copies the snapshot just taken in `repository`,
+    /// by `me` with `tag`, left out, as its excludes may, if anything.
+    async fn copies_left_out(
+        &self,
+        repository: &str,
+        me: &NodeId,
+        tag: &str,
+        staged: &Staged,
+    ) -> Option<String> {
+        if staged.copies.is_empty() {
+            return None;
         }
+        let dir = staged.dir.to_string_lossy();
+        let args = [
+            "ls",
+            "--json",
+            "latest",
+            "--host",
+            me.as_str(),
+            "--tag",
+            tag,
+            "--",
+            &dir,
+        ];
+        let listed = match self.restic(repository, &args).await {
+            Ok(listed) if listed.status.success() => listed,
+            Ok(listed) => {
+                return Some(format!(
+                    "can't check its database copies are in it: {}",
+                    tail(&listed)
+                ));
+            }
+            Err(error) => {
+                return Some(format!(
+                    "can't check its database copies are in it: {error}"
+                ));
+            }
+        };
+        let taken: BTreeSet<String> = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .filter_map(|line| {
+                let node: serde_json::Value = serde_json::from_str(line).ok()?;
+                Some(node.get("path")?.as_str()?.to_owned())
+            })
+            .collect();
+        let left_out: Vec<String> = staged
+            .copies
+            .iter()
+            .filter(|copy| !taken.contains(copy.to_string_lossy().as_ref()))
+            .filter_map(|copy| copy.strip_prefix(&staged.dir).ok())
+            .map(|database| format!("/{}", database.display()))
+            .collect();
+        (!left_out.is_empty()).then(|| {
+            format!(
+                "its excludes leave out the copies of its databases {}",
+                left_out.join(", ")
+            )
+        })
     }
 
     async fn restic(&self, repository: &str, args: &[&str]) -> Result<Output, String> {
@@ -931,6 +997,26 @@ mod tests {
         assert_eq!(
             status(as_alpha, &format!("/elsewhere/{alpha}/config")).await,
             403
+        );
+
+        // Excludes leaving out a copy take a snapshot that says it's
+        // missing the database.
+        let mut excluding = backup.clone();
+        excluding.excludes = vec!["**/*.db".into()];
+        let taken = runner
+            .run(
+                &name,
+                &excluding,
+                std::slice::from_ref(&nas),
+                &alpha,
+                &tailnet,
+            )
+            .await;
+        assert_eq!(taken[&nas].error, None);
+        let missing = taken[&nas].missing.as_deref().unwrap();
+        assert!(
+            missing.contains("excludes leave out") && missing.contains(app_db),
+            "{missing}"
         );
 
         // A repository it found, gone, isn't made again, as on a disk that

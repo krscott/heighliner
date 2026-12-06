@@ -39,8 +39,7 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ./Cargo.lock;
 
-  # Nixpkgs' cargo setup links rusqlite to its SQLite rather than the bundled
-  # one.
+  # rusqlite links SQLite, found through pkg-config.
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ sqlite ];
 

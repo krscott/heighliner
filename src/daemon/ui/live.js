@@ -1,6 +1,7 @@
 // Keeps a page current: whenever the daemon says something changed, the
-// page is fetched again and its main content swapped in. Without this
-// script, pages refresh on a timer instead.
+// page is fetched again and its main content, the bar's Back and its menu
+// of Nodes swapped in, and the bar shows whether the daemon can be heard.
+// Without this script, pages refresh on a timer instead.
 "use strict";
 (() => {
   let fetching = false;
@@ -16,6 +17,30 @@
   }
 
   let shownValues = values(document.querySelector("main"));
+
+  // Has the bar show the connection's `state`, which `text` says.
+  function show(state, text) {
+    document.dispatchEvent(new CustomEvent("connection", { detail: { state, text } }));
+  }
+
+  function lost() {
+    show("lost", "Lost touch with this Node's daemon; this is what it last showed");
+  }
+
+  // The bar's Back, which keeps focus, and its menu of Nodes, unless that
+  // is open. A page's Back never turns into Apps, nor Apps into Back.
+  function swapBar(page) {
+    const up = document.getElementById("up");
+    const href = page.getElementById("up")?.getAttribute("href");
+    if (href && href !== up.getAttribute("href")) {
+      up.setAttribute("href", href);
+    }
+    const nodes = document.getElementById("nodes");
+    const next = page.getElementById("nodes");
+    if (next && next.innerHTML !== nodes.innerHTML && !nodes.matches(":popover-open")) {
+      nodes.innerHTML = next.innerHTML;
+    }
+  }
 
   // Whether the user is selecting in the page, typing in it, or has a form
   // open or filled in, which a swap would undo; the page is updated at the
@@ -50,6 +75,12 @@
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       const next = page.querySelector("main");
       const main = document.querySelector("main");
+      // The page became another kind, such as KB/M's controls once Remote
+      // Input is on, which is loaded afresh.
+      if (response.ok && page.body.dataset.kind !== document.body.dataset.kind) {
+        location.reload();
+        return;
+      }
       if (next && main) {
         shown = true;
         if (next.innerHTML !== main.innerHTML && !inUse(main)) {
@@ -57,13 +88,19 @@
           document.title = page.title;
           shownValues = values(next);
         }
+        swapBar(page);
       }
     } catch {
       // Shown as lost below; the next change, or reconnecting, tries again.
     } finally {
       fetching = false;
     }
-    document.body.classList.toggle("disconnected", !shown);
+    // Whether the daemon is heard is the events' to say, once they are.
+    if (!shown) {
+      lost();
+    } else if (events.readyState === EventSource.OPEN) {
+      show("connected", "Live");
+    }
     if (again) {
       again = false;
       update();
@@ -78,9 +115,10 @@
     if (opened) {
       update();
     } else {
-      document.body.classList.remove("disconnected");
+      show("connected", "Live");
     }
     opened = true;
   });
-  events.addEventListener("error", () => document.body.classList.add("disconnected"));
+  events.addEventListener("error", lost);
+  show("connecting", "Connecting");
 })();

@@ -43,26 +43,96 @@ async fn get_page(daemon: &Daemon<Fake>, path: &str) -> (StatusCode, header::Hea
 }
 
 #[tokio::test]
-async fn the_fleet_page_shows_items_and_nodes() {
+async fn home_shows_the_nodes_and_data_the_items() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
     track(&daemon, "<b>docs</b>");
-    let (code, headers, body) = get_page(&daemon, "/").await;
+    let (code, headers, home) = get_page(&daemon, "/").await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_SECURITY_POLICY], POLICY);
+    assert!(home.contains("this Node"), "{home}");
+    assert!(home.contains("<script src=\"/ui/live.js\" defer>"));
+    assert!(home.contains("<script src=\"/ui/bar.js\" defer>"));
+    assert!(home.contains("<body data-kind=\"live\">"), "{home}");
+    assert!(!home.contains("docs"), "{home}");
+
+    let (code, _, data) = get_page(&daemon, ITEMS).await;
+    assert_eq!(code, StatusCode::OK);
     // Names are escaped.
-    assert!(body.contains("&lt;b&gt;docs&lt;/b&gt;"), "{body}");
-    assert!(body.contains(&format!("href=\"/items/{ITEM}\"")));
-    assert!(body.contains("this Node"));
-    assert!(body.contains("not confirmed fully replicated"));
-    assert!(body.contains("<script src=\"/ui/live.js\" defer>"));
+    assert!(data.contains("&lt;b&gt;docs&lt;/b&gt;"), "{data}");
+    assert!(data.contains(&format!("href=\"/items/{ITEM}\"")));
+    assert!(data.contains("not confirmed fully replicated"));
+    assert!(data.contains("<script src=\"/ui/live.js\" defer>"));
+}
+
+#[test]
+fn each_page_is_in_an_app() {
+    for (path, app) in [
+        ("/", App::Home),
+        ("/items", App::Data),
+        ("/items/x/replicas/n-a", App::Data),
+        ("/conflicts", App::Data),
+        ("/peripherals", App::Peripherals),
+        ("/input", App::Kbm),
+        ("/inputs", App::Home),
+        ("/nowhere", App::Home),
+    ] {
+        assert_eq!(App::of(path), app, "{path}");
+    }
+}
+
+#[test]
+fn the_bar_switches_to_the_same_page_on_another_node() {
+    let node = |id: &str, name: &str, ip: Option<&str>, reach| crate::api::NodeStatus {
+        node: crate::model::NodeId::new(id).unwrap(),
+        name: Some(name.to_owned()),
+        ip: ip.map(|ip| ip.parse().unwrap()),
+        departed: false,
+        reach,
+    };
+    let status = Status {
+        node: crate::model::NodeId::new("n-laptop").unwrap(),
+        nodes: vec![
+            node("n-laptop", "laptop", Some("100.64.0.1"), Reach::Here),
+            node(
+                "n-nas",
+                "nas",
+                Some("100.64.0.2"),
+                Reach::Unreachable { read_at: None },
+            ),
+        ],
+        items: Vec::new(),
+        backups: Vec::new(),
+        problems: Vec::new(),
+    };
+    let item = format!("/items/{ITEM}");
+    let bar = bar::bar(&status, 7130, Place::within(&item, ITEMS)).into_string();
+    assert!(
+        bar.contains(&format!("href=\"http://100.64.0.2:7130/items/{ITEM}\"")),
+        "{bar}"
+    );
+    // Within an app, Back leads up, in place of the Apps sidebar.
+    assert!(bar.contains("href=\"/items\" title=\"Back\""), "{bar}");
+    assert!(!bar.contains("id=\"apps\""), "{bar}");
+
+    let bar = bar::bar(&status, 7130, Place::app(App::Home)).into_string();
+    assert!(bar.contains("href=\"http://100.64.0.2:7130/\""), "{bar}");
+    assert!(bar.contains("popovertarget=\"apps\""), "{bar}");
+    assert!(
+        bar.contains("<a href=\"/\" aria-current=\"page\">Home</a>"),
+        "{bar}"
+    );
+    assert!(
+        bar.contains(&format!("data-src=\"{}\"", bar::APP_MENU)),
+        "{bar}"
+    );
 }
 
 #[tokio::test]
-async fn the_fleet_page_shows_backups() {
+async fn data_shows_the_backups() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
-    let (_, _, body) = get_page(&daemon, "/").await;
+    let (_, _, body) = get_page(&daemon, ITEMS).await;
     assert!(!body.contains("<h2>Backups</h2>"), "{body}");
     let backup = crate::backup::Backup::new(
         vec![AbsPath::new("/srv/docs").unwrap()],
@@ -77,7 +147,9 @@ async fn the_fleet_page_shows_backups() {
         .lock()
         .unwrap()
         .declare(Timestamp::now(), &declared);
-    let (_, _, body) = get_page(&daemon, "/").await;
+    let (_, _, home) = get_page(&daemon, "/").await;
+    assert!(!home.contains("<h2>Backups</h2>"), "{home}");
+    let (_, _, body) = get_page(&daemon, ITEMS).await;
     assert!(body.contains("<h2>Backups</h2>"), "{body}");
     assert!(body.contains("on laptop"), "{body}");
     assert!(body.contains("daily; keeps 30 daily, 12 monthly"), "{body}");
@@ -103,15 +175,22 @@ async fn item_and_replica_pages_show_their_details() {
     assert!(body.contains("docs on laptop"), "{body}");
     assert!(body.contains("Last confirmed current</dt><dd>never"));
 
-    // Gone, or never there.
-    for path in [
-        "/items/nonsense".to_owned(),
-        format!("/items/{}", ItemId::from_u128(2)),
-        format!("/items/{ITEM}/replicas/n-elsewhere"),
+    // Gone, or never there: Back leads to what is still there.
+    for (path, back) in [
+        ("/items/nonsense".to_owned(), ITEMS.to_owned()),
+        (format!("/items/{}", ItemId::from_u128(2)), ITEMS.to_owned()),
+        (
+            format!("/items/{ITEM}/replicas/n-elsewhere"),
+            format!("/items/{ITEM}"),
+        ),
     ] {
         let (code, _, body) = get_page(&daemon, &path).await;
         assert_eq!(code, StatusCode::NOT_FOUND, "{path}");
         assert!(body.contains("<main>"), "{body}");
+        assert!(
+            body.contains(&format!("href=\"{back}\" title=\"Back\"")),
+            "{path}: {body}"
+        );
     }
 }
 
@@ -170,7 +249,7 @@ fn ages_and_sizes_read_at_a_glance() {
 }
 
 #[tokio::test]
-async fn the_fleet_page_says_when_conflicts_cant_be_read() {
+async fn alerts_say_when_conflicts_cant_be_read() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
     track(&daemon, "docs");
@@ -182,11 +261,25 @@ async fn the_fleet_page_says_when_conflicts_cant_be_read() {
             config,
             outcomes: Ok(outcomes),
         }));
-    let (_, _, body) = get_page(&daemon, "/").await;
+    // Home's alerts say so, and Data's.
+    for path in ["/", ITEMS] {
+        let (_, _, body) = get_page(&daemon, path).await;
+        assert!(
+            body.contains("Some of this Node's data conflicts can't be read"),
+            "{body}"
+        );
+        // The sidebar counts them only when it is fetched.
+        assert!(!body.contains("Data, 1 alert"), "{body}");
+    }
+    let (code, _, menu) = get_page(&daemon, bar::APP_MENU).await;
+    assert_eq!(code, StatusCode::OK);
     assert!(
-        body.contains("Some of this Node's data conflicts can't be read"),
-        "{body}"
+        menu.contains(
+            "<a href=\"/items\" aria-label=\"Data, 1 alert\">Data <span class=\"badge warn\">1</span></a>"
+        ),
+        "{menu}"
     );
+    assert!(!menu.contains("<html"), "{menu}");
 }
 
 /// Posts `form` to `path` from `origin`, if any, as a browser would, and
@@ -327,7 +420,7 @@ async fn a_directory_is_tracked_and_edited_through_forms() {
     let (code, location, _) = post_form(&daemon, &actions::untrack(id), "", OURS).await;
     assert_eq!(
         (code, location.as_deref()),
-        (StatusCode::SEE_OTHER, Some("/"))
+        (StatusCode::SEE_OTHER, Some(ITEMS))
     );
     assert!(daemon.db().lock().unwrap().config().items.is_empty());
 }
@@ -378,12 +471,13 @@ async fn pages_offer_their_actions() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
     track(&daemon, "docs");
-    let (_, _, fleet) = get_page(&daemon, "/").await;
+    let (_, _, data) = get_page(&daemon, ITEMS).await;
     assert!(
-        fleet.contains(&format!("action=\"{}\"", actions::TRACK)),
-        "{fleet}"
+        data.contains(&format!("action=\"{}\"", actions::TRACK)),
+        "{data}"
     );
-    assert!(fleet.contains(&format!("action=\"{}\"", actions::LEAVE)));
+    let (_, _, home) = get_page(&daemon, "/").await;
+    assert!(home.contains(&format!("action=\"{}\"", actions::LEAVE)));
     let (_, _, item) = get_page(&daemon, &format!("/items/{ITEM}")).await;
     for action in [
         actions::item_paused(ITEM),
@@ -538,12 +632,12 @@ async fn the_peripherals_page_moves_and_names_them() {
 }
 
 #[tokio::test]
-async fn the_remote_input_page_says_why_a_node_takes_none() {
+async fn the_kbm_page_says_why_a_node_takes_none() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
     let (code, _, body) = get_page(&daemon, input::PAGE).await;
     assert_eq!(code, StatusCode::OK);
-    assert!(body.contains("href=\"/input\""), "{body}");
+    assert!(body.contains("<span class=\"app\">KB/M</span>"), "{body}");
     assert!(body.contains("Remote Input is off on this Node"), "{body}");
     assert!(body.contains("services.heighliner.remoteInput.enable"));
     assert!(!body.contains("input.js"), "{body}");
@@ -552,16 +646,11 @@ async fn the_remote_input_page_says_why_a_node_takes_none() {
     let (_, _, body) = get_page(&daemon, input::PAGE).await;
     assert!(body.contains("can't open /dev/uinput"), "{body}");
     assert!(!body.contains("input.js"), "{body}");
-    assert!(!body.contains("/input/controls"), "{body}");
-
-    // The controls send there instead.
-    let (code, headers, _) = get_page(&daemon, "/input/controls").await;
-    assert_eq!(code, StatusCode::SEE_OTHER);
-    assert_eq!(headers[header::LOCATION], input::PAGE);
+    assert!(!body.contains("touchpad"), "{body}");
 }
 
 #[tokio::test]
-async fn the_remote_input_page_opens_the_controls_whose_bar_has_peripherals() {
+async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
     use crate::bluetooth::fake::{Fake as FakeBluetooth, paired};
     const WORK: &str = "98:47:44:A5:A9:3B";
     let dir = tempfile::tempdir().unwrap();
@@ -570,36 +659,35 @@ async fn the_remote_input_page_opens_the_controls_whose_bar_has_peripherals() {
         .await
         .with_bluetooth(bluetooth.bluetooth())
         .with_remote_input(RemoteInput::Ready(Arc::new(VirtualInput::recorded())));
-    let (code, _, body) = get_page(&daemon, input::PAGE).await;
-    assert_eq!(code, StatusCode::OK);
-    assert!(body.contains("href=\"/input/controls\""), "{body}");
-    assert!(body.contains("<script src=\"/ui/live.js\" defer>"));
-    assert!(!body.contains("input.js"), "{body}");
-    // Only the button, as the controls' bar has the rest.
-    assert!(!body.contains("<h1>"), "{body}");
-    assert!(!body.contains("Q20 Work"), "{body}");
 
-    // The controls have a page to themselves, with nothing else on it but
-    // their bar.
-    let (code, headers, controls) = get_page(&daemon, "/input/controls").await;
+    // The controls have the page to themselves, with nothing else on it but
+    // the bar.
+    let (code, headers, controls) = get_page(&daemon, input::PAGE).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_SECURITY_POLICY], POLICY);
     assert!(controls.contains("data-socket=\"/ui/input\""), "{controls}");
     assert!(controls.contains("<script src=\"/ui/input.js\" defer>"));
+    assert!(controls.contains("<script src=\"/ui/bar.js\" defer>"));
     assert!(controls.contains("class=\"touchpad\""), "{controls}");
     assert!(controls.contains("interactive-widget=resizes-content"));
-    assert!(controls.contains("href=\"/input\""), "{controls}");
-    assert!(controls.contains("popovertarget=\"nodes\""), "{controls}");
+    // Its kind, which tells live.js to load it afresh in place of the page
+    // saying Remote Input is off.
     assert!(
-        controls.contains("data-src=\"/input/peripherals\""),
+        controls.contains("<body data-kind=\"controls\">"),
         "{controls}"
     );
-    for cruft in ["live.js", "<nav>", "<main>", "Lost touch", "Q20 Work"] {
+    assert!(controls.contains("popovertarget=\"apps\""), "{controls}");
+    assert!(controls.contains("popovertarget=\"nodes\""), "{controls}");
+    assert!(
+        controls.contains(&format!("data-src=\"{}\"", bar::PERIPHERAL_MENU)),
+        "{controls}"
+    );
+    for cruft in ["live.js", "Q20 Work"] {
         assert!(!controls.contains(cruft), "{cruft}: {controls}");
     }
 
     // The Peripherals menu, fetched when it opens, connects one here.
-    let (code, headers, menu) = get_page(&daemon, "/input/peripherals").await;
+    let (code, headers, menu) = get_page(&daemon, bar::PERIPHERAL_MENU).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_SECURITY_POLICY], POLICY);
     assert!(menu.contains("Q20 Work"), "{menu}");
@@ -613,7 +701,7 @@ async fn the_remote_input_page_opens_the_controls_whose_bar_has_peripherals() {
     let (code, _, body) = post_form(&daemon, actions::PERIPHERAL, &form, OURS).await;
     assert_eq!(code, StatusCode::SEE_OTHER, "{body}");
     assert!(bluetooth.get(WORK).unwrap().connected);
-    let (_, _, menu) = get_page(&daemon, "/input/peripherals").await;
+    let (_, _, menu) = get_page(&daemon, bar::PERIPHERAL_MENU).await;
     assert!(menu.contains("connected"), "{menu}");
     assert!(!menu.contains("Connect<"), "{menu}");
 }

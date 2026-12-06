@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::{StatusCode, Uri, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use futures_util::Stream;
 use maud::{DOCTYPE, Markup, html};
 
+use self::bar::{App, Place};
 use super::api::Api;
 use crate::api::{
     self, BackupStatus, DestinationStatus, ItemStatus, NodeStatus, Peripheral, Peripherals, Reach,
@@ -28,7 +29,13 @@ use crate::model::{Direction, ItemId, ReplicaState, Role};
 use crate::protocol;
 use crate::tailscale::LocalApi;
 
-/// The Peripherals page.
+/// The Data app's own page, of Items.
+const ITEMS: &str = "/items";
+
+/// This Node's Data Conflicts, in the Data app.
+const CONFLICTS: &str = "/conflicts";
+
+/// The Peripherals app's page.
 const PERIPHERALS: &str = "/peripherals";
 
 /// Where pages listen for changes; `ui/live.js` names it too.
@@ -50,15 +57,17 @@ const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
 
 pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
     Router::new()
-        .route("/", get(fleet::<T>))
+        .route("/", get(home::<T>))
+        .route(ITEMS, get(items::<T>))
         .route("/items/{item}", get(item::<T>))
         .route("/items/{item}/replicas/{node}", get(replica::<T>))
-        .route("/conflicts", get(conflicts::<T>))
+        .route(CONFLICTS, get(conflicts::<T>))
         .route(PERIPHERALS, get(peripherals::<T>))
         .route(EVENTS, get(events::<T>))
         .route("/ui/style.css", get(style))
         .route("/ui/live.js", get(script))
         .with_state(api.clone())
+        .merge(bar::router(api.clone()))
         .merge(input::router(api.clone()))
         .merge(actions::router(api))
 }
@@ -114,46 +123,97 @@ async fn events<T: LocalApi + Clone>(
     Sse::new(stream)
 }
 
-/// A page titled `title`, served by `status.node`, which keeps itself
-/// current.
-fn page(status: &Status, title: &str, code: StatusCode, main: Markup) -> Response {
-    any_page(status, title, code, main, true)
+/// What a page is, which decides what its head loads and how its
+/// content sits under the bar. Its body names it, so that a page's script
+/// can tell when the page at its address has become another kind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// It keeps itself current.
+    Live,
+    /// A form's post answers with it, and it stays as it is: fetching its
+    /// address again would ask for a form's action.
+    Outcome,
+    /// Remote Input's controls, which fill the screen.
+    Controls,
 }
 
-/// The page a form's post answers with, which stays as it is: fetching
-/// its address again would ask for a form's action.
-fn outcome_page(status: &Status, title: &str, code: StatusCode, main: Markup) -> Response {
-    any_page(status, title, code, main, false)
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Live => "live",
+            Kind::Outcome => "outcome",
+            Kind::Controls => "controls",
+        }
+    }
 }
 
-/// A page showing `main`, which, if it is `live`, is kept current.
-fn any_page(status: &Status, title: &str, code: StatusCode, main: Markup, live: bool) -> Response {
+/// A page titled `title`, at `place`, which keeps itself current.
+fn page(
+    status: &Status,
+    port: u16,
+    place: Place,
+    title: &str,
+    code: StatusCode,
+    main: Markup,
+) -> Response {
+    any_page(status, port, place, title, code, Kind::Live, main)
+}
+
+/// The page a form's post answers with, whose bar leads `back`.
+fn outcome_page(
+    status: &Status,
+    port: u16,
+    back: &str,
+    title: &str,
+    code: StatusCode,
+    main: Markup,
+) -> Response {
+    let place = Place::within(back, back);
+    any_page(status, port, place, title, code, Kind::Outcome, main)
+}
+
+/// A page of `kind` showing `content` under the bar, served by
+/// `status.node`.
+fn any_page(
+    status: &Status,
+    port: u16,
+    place: Place,
+    title: &str,
+    code: StatusCode,
+    kind: Kind,
+    content: Markup,
+) -> Response {
     let me = node_name(status, &status.node);
+    let controls = kind == Kind::Controls;
     let markup = html! {
         (DOCTYPE)
         html lang="en" {
             head {
                 meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
+                @if controls {
+                    // The phone's keyboard shrinks the page rather than
+                    // covering it, so the touchpad shrinks and the keys stay
+                    // in view.
+                    meta name="viewport"
+                        content="width=device-width, initial-scale=1, interactive-widget=resizes-content";
+                } @else {
+                    meta name="viewport" content="width=device-width, initial-scale=1";
+                }
                 title { (title) " · heighliner on " (me) }
                 link rel="stylesheet" href="/ui/style.css";
-                @if live {
-                    script src="/ui/live.js" defer {}
-                    noscript { meta http-equiv="refresh" content=(TICK.as_secs()); }
+                script src="/ui/bar.js" defer {}
+                @match kind {
+                    Kind::Live => {
+                        script src="/ui/live.js" defer {}
+                        noscript { meta http-equiv="refresh" content=(TICK.as_secs()); }
+                    }
+                    Kind::Outcome => {}
+                    Kind::Controls => { script src="/ui/input.js" defer {} }
                 }
             }
-            body {
-                header {
-                    nav {
-                        a.home href="/" { "heighliner" }
-                        span.here { "on " (me) }
-                        a href="/conflicts" { "Conflicts" }
-                        a href=(PERIPHERALS) { "Peripherals" }
-                        a href=(input::PAGE) { "Input" }
-                    }
-                    p.lost { "Lost touch with this Node's daemon; this is what it last showed." }
-                }
-                main { (main) }
+            body data-kind=(kind.name()) {
+                header { (bar::bar(status, port, place)) }
+                main { (content) }
             }
         }
     };
@@ -173,12 +233,19 @@ fn respond(code: StatusCode, markup: Markup) -> Response {
         .into_response()
 }
 
-fn not_found(status: &Status, what: &str) -> Response {
+fn not_found(status: &Status, port: u16, place: Place, what: &str) -> Response {
     let main = html! {
         h1 { "Not found" }
-        p { (what) " " a href="/" { "Back to the Fleet" } }
+        p { (what) }
     };
-    page(status, "Not found", StatusCode::NOT_FOUND, main)
+    page(
+        status,
+        port,
+        place,
+        "Not found",
+        StatusCode::NOT_FOUND,
+        main,
+    )
 }
 
 /// A Node's machine name, or its node ID if it isn't on the tailnet.
@@ -518,70 +585,17 @@ fn track_form(status: &Status) -> Markup {
     }
 }
 
-async fn fleet<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
-    let status = api.status().await;
-    let conflicts = api.list_conflicts().await;
+async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
+    let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
+    let status = &status;
+    let alerts = bar::alerts(status, &conflicts);
     let now = Timestamp::now();
     let main = html! {
         h1 { "Fleet" }
-        @if !status.problems.is_empty() {
-            section.problems {
-                h2 { "Problems" }
-                ul { @for problem in &status.problems { li { (problem) } } }
-            }
-        }
-        @if !conflicts.conflicts.is_empty() {
-            p.callout {
-                a href="/conflicts" {
-                    @match conflicts.conflicts.len() {
-                        1 => "1 data conflict on this Node to review",
-                        count => { (count) " data conflicts on this Node to review" },
-                    }
-                }
-            }
-        }
-        @if !conflicts.errors.is_empty() {
-            p.callout {
-                a href="/conflicts" {
-                    "Some of this Node's data conflicts can't be read"
-                }
-            }
-        }
-        section {
-            h2 { "Items" }
-            @if status.items.is_empty() {
-                p.note { "No items are tracked." }
-            }
-            (track_form(&status))
-            ul.cards {
-                @for item in &status.items {
-                    li.card {
-                        p.title {
-                            a href=(item_href(item.id)) { (item.name) }
-                            (flags(item))
-                        }
-                        p.note { (direction(&status, item)) }
-                        p { (replication(now, &item.replication)) }
-                        ul.replicas {
-                            @for replica in &item.replicas {
-                                li {
-                                    a href=(replica_href(item.id, replica)) {
-                                        (node_name(&status, &replica.node))
-                                    }
-                                    " " (state(now, &status, replica))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        @if !status.backups.is_empty() {
-            section {
-                h2 { "Backups" }
-                ul.cards {
-                    @for backup in &status.backups { (backup_card(now, &status, backup)) }
-                }
+        @if !alerts.is_empty() {
+            section.alerts {
+                h2 { "Alerts" }
+                ul { @for alert in &alerts { li { (bar::alert(alert)) } } }
             }
         }
         section {
@@ -591,8 +605,8 @@ async fn fleet<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                     li.card {
                         p.title {
                             @match (&node.reach, node_url(node, api.port)) {
-                                (Reach::Here, _) | (_, None) => { (node_name(&status, &node.node)) }
-                                (_, Some(url)) => a href=(url) { (node_name(&status, &node.node)) },
+                                (Reach::Here, _) | (_, None) => { (node_name(status, &node.node)) }
+                                (_, Some(url)) => a href=(url) { (node_name(status, &node.node)) },
                             }
                         }
                         p { (reach(now, node)) }
@@ -617,7 +631,60 @@ async fn fleet<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
             }
         }
     };
-    page(&status, "Fleet", StatusCode::OK, main)
+    let place = Place::app(App::Home);
+    page(status, api.port, place, "Fleet", StatusCode::OK, main)
+}
+
+/// The Data app's page: its alerts, the Items and the Backups.
+async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
+    let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
+    let status = &status;
+    let now = Timestamp::now();
+    let main = html! {
+        h1 { "Data" }
+        @for alert in &bar::data_alerts(&conflicts) {
+            p.callout { (bar::alert(alert)) }
+        }
+        section {
+            h2 { "Items" }
+            @if status.items.is_empty() {
+                p.note { "No items are tracked." }
+            }
+            (track_form(status))
+            ul.cards {
+                @for item in &status.items {
+                    li.card {
+                        p.title {
+                            a href=(item_href(item.id)) { (item.name) }
+                            (flags(item))
+                        }
+                        p.note { (direction(status, item)) }
+                        p { (replication(now, &item.replication)) }
+                        ul.replicas {
+                            @for replica in &item.replicas {
+                                li {
+                                    a href=(replica_href(item.id, replica)) {
+                                        (node_name(status, &replica.node))
+                                    }
+                                    " " (state(now, status, replica))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        @if !status.backups.is_empty() {
+            section {
+                h2 { "Backups" }
+                ul.cards {
+                    @for backup in &status.backups { (backup_card(now, status, backup)) }
+                }
+            }
+        }
+    };
+    let place = Place::app(App::Data);
+    page(status, api.port, place, "Data", StatusCode::OK, main)
 }
 
 /// Pausing, resuming and removing `replica` of `item`, coming `back`.
@@ -644,18 +711,25 @@ fn find_item<'a>(status: &'a Status, id: &str) -> Option<&'a ItemStatus> {
     status.items.iter().find(|item| item.id == id)
 }
 
-async fn item<T: LocalApi + Clone>(State(api): State<Api<T>>, Path(id): Path<String>) -> Response {
-    let status = api.status().await;
-    let Some(item) = find_item(&status, &id) else {
-        return not_found(&status, "No item has that ID; it may have been untracked.");
+async fn item<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Response {
+    let status = &api.status().await;
+    let place = Place::within(uri.path(), ITEMS);
+    let Some(item) = find_item(status, &id) else {
+        let what = "No item has that ID; it may have been untracked.";
+        return not_found(status, api.port, place, what);
     };
+    let href = item_href(item.id);
     let now = Timestamp::now();
     let main = html! {
         h1 { (item.name) (flags(item)) }
         @if item.inconsistent {
             p.callout {
                 "Its replicas give it different settings, or roles that don't fit together; "
-                a href="/" { "the Fleet page" } " lists how. Each Node uses its own settings."
+                a href="/" { "Home's alerts" } " say how. Each Node uses its own settings."
             }
         }
         @if item.duplicate_name {
@@ -671,7 +745,7 @@ async fn item<T: LocalApi + Clone>(State(api): State<Api<T>>, Path(id): Path<Str
             // paused.
             @for paused in [false, true] {
                 @if item.replicas.iter().any(|replica| !replica.departed && replica.paused == paused) {
-                    (pause_button(&actions::item_paused(item.id), paused, &item_href(item.id)))
+                    (pause_button(&actions::item_paused(item.id), paused, &href))
                 }
             }
             (confirmed(
@@ -682,7 +756,7 @@ async fn item<T: LocalApi + Clone>(State(api): State<Api<T>>, Path(id): Path<Str
         }
         dl {
             dt { "ID" } dd { code { (item.id) } }
-            dt { "Direction" } dd { (direction(&status, item)) }
+            dt { "Direction" } dd { (direction(status, item)) }
             dt { "Excludes" }
             dd {
                 @if item.excludes.is_empty() { "none" }
@@ -702,21 +776,21 @@ async fn item<T: LocalApi + Clone>(State(api): State<Api<T>>, Path(id): Path<Str
             @for replica in &item.replicas {
                 li.card {
                     p.title {
-                        a href=(replica_href(item.id, replica)) { (node_name(&status, &replica.node)) }
+                        a href=(replica_href(item.id, replica)) { (node_name(status, &replica.node)) }
                         " " span.note { (role(replica.role)) }
                         @if replica.paused { " " span.badge.idle { "paused" } }
                         @if replica.departed { " " span.badge.idle { "departed" } }
                     }
                     p.path { code { (replica.path) } }
-                    p { (state(now, &status, replica)) }
-                    (replica_actions(item, replica, &item_href(item.id)))
+                    p { (state(now, status, replica)) }
+                    (replica_actions(item, replica, &href))
                 }
             }
         }
         details.form {
             summary { "Add a replica" }
             form.stack method="post" action=(actions::replicas(item.id)) {
-                label { "Node " (node_select(&status)) }
+                label { "Node " (node_select(status)) }
                 label {
                     "Path "
                     input name="path" required placeholder="/srv/photos or ~/docs";
@@ -731,42 +805,45 @@ async fn item<T: LocalApi + Clone>(State(api): State<Api<T>>, Path(id): Path<Str
             }
         }
     };
-    page(&status, &item.name, StatusCode::OK, main)
+    page(status, api.port, place, &item.name, StatusCode::OK, main)
 }
 
 async fn replica<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
     Path((id, node)): Path<(String, String)>,
+    uri: Uri,
 ) -> Response {
-    let status = api.status().await;
-    let found = find_item(&status, &id).and_then(|item| {
-        let replica = item
-            .replicas
-            .iter()
-            .find(|replica| replica.node.as_str() == node)?;
-        Some((item, replica))
-    });
-    let Some((item, replica)) = found else {
-        return not_found(
-            &status,
-            "That item has no replica there; it may have been removed.",
-        );
+    let status = &api.status().await;
+    let Some(item) = find_item(status, &id) else {
+        let place = Place::within(uri.path(), ITEMS);
+        let what = "No item has that ID; it may have been untracked.";
+        return not_found(status, api.port, place, what);
     };
-    let here = replica.node == status.node;
-    let conflicts = if here {
+    let item_page = item_href(item.id);
+    let place = Place::within(uri.path(), &item_page);
+    let Some(replica) = item
+        .replicas
+        .iter()
+        .find(|replica| replica.node.as_str() == node)
+    else {
+        let what = "That item has no replica there; it may have been removed.";
+        return not_found(status, api.port, place, what);
+    };
+    let conflicts = if replica.node == status.node {
         let mut listed = api.list_conflicts().await;
         listed.conflicts.retain(|conflict| conflict.item == item.id);
         Some(listed)
     } else {
         None
     };
+    let href = replica_href(item.id, replica);
     let now = Timestamp::now();
     let node = status.nodes.iter().find(|known| known.node == replica.node);
-    let name = node_name(&status, &replica.node);
+    let name = node_name(status, &replica.node);
     let main = html! {
-        h1 { a href=(item_href(item.id)) { (item.name) } " on " (name) }
-        p { (state(now, &status, replica)) }
-        (replica_actions(item, replica, &replica_href(item.id, replica)))
+        h1 { a href=(item_page) { (item.name) } " on " (name) }
+        p { (state(now, status, replica)) }
+        (replica_actions(item, replica, &href))
         dl {
             dt { "Node" }
             dd {
@@ -789,7 +866,7 @@ async fn replica<T: LocalApi + Clone>(
         }
         h2 { "Data conflicts" }
         @match &conflicts {
-            Some(listed) => (conflict_list(now, listed, &replica_href(item.id, replica))),
+            Some(listed) => (conflict_list(now, listed, &href)),
             None => p.note {
                 "Its data conflicts are kept on its Node. "
                 @if let Some(url) = node.and_then(|node| node_url(node, api.port)) {
@@ -799,7 +876,7 @@ async fn replica<T: LocalApi + Clone>(
         }
     };
     let title = format!("{} on {name}", item.name);
-    page(&status, &title, StatusCode::OK, main)
+    page(status, api.port, place, &title, StatusCode::OK, main)
 }
 
 /// This Node's Data Conflicts, to keep or swap, coming `back`.
@@ -840,12 +917,11 @@ fn conflict_list(now: Timestamp, listed: &api::Conflicts, back: &str) -> Markup 
 }
 
 async fn conflicts<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
-    let status = api.status().await;
-    let listed = api.list_conflicts().await;
+    let (status, listed) = tokio::join!(api.status(), api.list_conflicts());
+    let status = &status;
     let now = Timestamp::now();
-    let others = other_nodes(&status, api.port);
     let main = html! {
-        h1 { "Data conflicts on " (node_name(&status, &status.node)) }
+        h1 { "Data conflicts on " (node_name(status, &status.node)) }
         p.note {
             "When two replicas change a file at once, Syncthing keeps one change as the file. "
             "The other is kept here, out of the item, until it expires."
@@ -855,17 +931,17 @@ async fn conflicts<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
             "content again, and Syncthing sends it to the other replicas. Either way, the "
             "side that isn't the file is kept until it expires."
         }
-        (conflict_list(now, &listed, "/conflicts"))
-        @if !others.is_empty() {
-            h2 { "On other Nodes" }
-            ul {
-                @for (node, url) in &others {
-                    li { a href={ (url) "conflicts" } { (node_name(&status, &node.node)) } }
-                }
-            }
-        }
+        (conflict_list(now, &listed, CONFLICTS))
     };
-    page(&status, "Data conflicts", StatusCode::OK, main)
+    let place = Place::within(CONFLICTS, ITEMS);
+    page(
+        status,
+        api.port,
+        place,
+        "Data conflicts",
+        StatusCode::OK,
+        main,
+    )
 }
 
 /// `peripheral`'s card: each Node it is paired with, with connecting,
@@ -976,10 +1052,19 @@ async fn peripherals<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response
             }
         }
     };
-    page(&status, "Peripherals", StatusCode::OK, main)
+    let place = Place::app(App::Peripherals);
+    page(
+        &status,
+        api.port,
+        place,
+        "Peripherals",
+        StatusCode::OK,
+        main,
+    )
 }
 
 mod actions;
+mod bar;
 mod input;
 
 #[cfg(test)]

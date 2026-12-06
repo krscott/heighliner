@@ -184,11 +184,11 @@ pkgs.testers.runNixOSTest {
 
     with subtest("The web UI answers at the Node's MagicDNS name, from another Node"):
         beta.wait_until_succeeds(
-            "curl -sf http://alpha.tailnet:7130/"
+            "curl -sf http://alpha.tailnet:7130/items"
             " | grep -qF '<span class=\"badge good\">fully replicated</span>'",
             timeout=60,
         )
-        page = beta.succeed("curl -sf http://alpha.tailnet:7130/")
+        page = beta.succeed("curl -sf http://alpha.tailnet:7130/items")
         assert ">docs</a>" in page, page
 
     with subtest("Remote Input sent from another Node reaches the kernel"):
@@ -234,9 +234,9 @@ pkgs.testers.runNixOSTest {
 
         page = beta.succeed("curl -sf http://beta.tailnet:7130/input")
         assert "Remote Input is off on this Node" in page, page
-        page = beta.succeed("curl -sf http://alpha.tailnet:7130/input/controls")
+        page = beta.succeed("curl -sf http://alpha.tailnet:7130/input")
         assert 'data-socket="/ui/input"' in page, page
-        menu = beta.succeed("curl -sf http://alpha.tailnet:7130/input/peripherals")
+        menu = beta.succeed("curl -sf http://alpha.tailnet:7130/ui/peripheral-menu")
         assert "Pair, forget or rename them" in menu, menu
 
     with subtest("A Backup keeps snapshots on the Node it names, which only adds to them"):

@@ -1,0 +1,352 @@
+//! The bar atop every page: the Apps sidebar, or Back on a page within an
+//! app, the app's name, the Node switcher, the connection's state, the
+//! Peripherals menu and Fullscreen. `ui/bar.js` works its buttons and
+//! shows the state of the connection the page's own script keeps.
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use maud::{Markup, html};
+
+use super::actions;
+use super::{CONFLICTS, ITEMS, PERIPHERALS, input, node_name, other_nodes, respond};
+use crate::api::{self, Peripherals, Status};
+use crate::daemon::api::Api;
+use crate::model::NodeId;
+use crate::tailscale::LocalApi;
+
+/// The Peripherals menu's contents, fetched each time it opens, since
+/// asking the other Nodes for theirs can take seconds.
+pub(super) const PERIPHERAL_MENU: &str = "/ui/peripheral-menu";
+
+/// The Apps sidebar's contents with each app's alerts counted, fetched
+/// each time it opens, since reading the Data Conflicts can take seconds.
+pub(super) const APP_MENU: &str = "/ui/app-menu";
+
+pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
+    Router::new()
+        .route(PERIPHERAL_MENU, get(peripheral_menu::<T>))
+        .route(APP_MENU, get(app_menu_contents::<T>))
+        .route("/ui/bar.js", get(script))
+        .with_state(api)
+}
+
+async fn script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("bar.js"),
+    )
+}
+
+/// The UI's apps, in the sidebar's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum App {
+    Home,
+    Data,
+    Peripherals,
+    Kbm,
+}
+
+impl App {
+    const ALL: [App; 4] = [App::Home, App::Data, App::Peripherals, App::Kbm];
+
+    fn name(self) -> &'static str {
+        match self {
+            App::Home => "Home",
+            App::Data => "Data",
+            App::Peripherals => "Peripherals",
+            App::Kbm => "KB/M",
+        }
+    }
+
+    /// The app's own page.
+    fn href(self) -> &'static str {
+        match self {
+            App::Home => "/",
+            App::Data => ITEMS,
+            App::Peripherals => PERIPHERALS,
+            App::Kbm => input::PAGE,
+        }
+    }
+
+    /// The app the page at `path` is in.
+    pub(super) fn of(path: &str) -> App {
+        let within = |root: &str| {
+            path.strip_prefix(root)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        if within(ITEMS) || within(CONFLICTS) {
+            App::Data
+        } else if within(PERIPHERALS) {
+            App::Peripherals
+        } else if within(input::PAGE) {
+            App::Kbm
+        } else {
+            App::Home
+        }
+    }
+}
+
+/// Where a page is: its path, and, unless it is an app's own page, the
+/// page its Back button leads to.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Place<'a> {
+    pub path: &'a str,
+    pub back: Option<&'a str>,
+}
+
+impl<'a> Place<'a> {
+    /// An app's own page.
+    pub fn app(app: App) -> Place<'static> {
+        Place {
+            path: app.href(),
+            back: None,
+        }
+    }
+
+    /// A page within an app, at `path`, under `back`.
+    pub fn within(path: &'a str, back: &'a str) -> Place<'a> {
+        Place {
+            path,
+            back: Some(back),
+        }
+    }
+}
+
+/// Something that wants the user's attention, shown on Home, and counted
+/// against its app, if it has one, in the Apps sidebar.
+pub(super) struct Alert {
+    pub app: Option<App>,
+    pub text: String,
+    pub href: Option<&'static str>,
+}
+
+/// Everything wanting the user's attention on this Node: the
+/// configuration's problems, and each app's alerts.
+pub(super) fn alerts(status: &Status, conflicts: &api::Conflicts) -> Vec<Alert> {
+    let problems = status.problems.iter().map(|problem| Alert {
+        app: None,
+        text: problem.clone(),
+        href: None,
+    });
+    problems.chain(data_alerts(conflicts)).collect()
+}
+
+/// The Data app's alerts: this Node's Data Conflicts to review, or that
+/// can't be read.
+pub(super) fn data_alerts(conflicts: &api::Conflicts) -> Vec<Alert> {
+    let count = match conflicts.conflicts.len() {
+        0 => None,
+        1 => Some("1 data conflict on this Node to review".to_owned()),
+        count => Some(format!("{count} data conflicts on this Node to review")),
+    };
+    let unreadable = (!conflicts.errors.is_empty())
+        .then(|| "Some of this Node's data conflicts can't be read".to_owned());
+    count
+        .into_iter()
+        .chain(unreadable)
+        .map(|text| Alert {
+            app: Some(App::Data),
+            text,
+            href: Some(CONFLICTS),
+        })
+        .collect()
+}
+
+/// `alert`, linked to where it can be dealt with.
+pub(super) fn alert(alert: &Alert) -> Markup {
+    html! {
+        @match alert.href {
+            Some(href) => a href=(href) { (alert.text) },
+            None => (alert.text),
+        }
+    }
+}
+
+/// Icons, as the lines they draw on a 24-pixel square.
+const APPS: &[&str] = &["M4 6h16", "M4 12h16", "M4 18h16"];
+const BACK: &[&str] = &["M15 18l-6-6 6-6"];
+const MENU: &[&str] = &["M6 9l6 6 6-6"];
+const BLUETOOTH: &[&str] = &["M7 7l10 10-5 5V2l5 5L7 17"];
+const ENTER_FULLSCREEN: &[&str] = &[
+    "M8 3H5a2 2 0 0 0-2 2v3",
+    "M21 8V5a2 2 0 0 0-2-2h-3",
+    "M3 16v3a2 2 0 0 0 2 2h3",
+    "M16 21h3a2 2 0 0 0 2-2v-3",
+];
+const EXIT_FULLSCREEN: &[&str] = &[
+    "M8 3v3a2 2 0 0 1-2 2H3",
+    "M21 8h-3a2 2 0 0 1-2-2V3",
+    "M3 16h3a2 2 0 0 1 2 2v3",
+    "M16 21v-3a2 2 0 0 1 2-2h3",
+];
+/// The connection's states: connecting, a ring; connected, a dot, drawn by
+/// a line with no length; lost, a cross.
+const RING: &[&str] = &["M17 12a5 5 0 1 1-10 0a5 5 0 1 1 10 0"];
+const DOT: &[&str] = &["M12 12h0"];
+const CROSS: &[&str] = &["M8 8l8 8", "M16 8l-8 8"];
+
+/// An icon of `paths`, for a control its title names.
+fn icon(paths: &[&str]) -> Markup {
+    html! {
+        svg.icon viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
+            stroke-width="2" stroke-linecap="round" stroke-linejoin="round" {
+            @for d in paths { path d=(d) {} }
+        }
+    }
+}
+
+/// The bar of the page at `place`, served by `status.node`, and its menus.
+pub(super) fn bar(status: &Status, port: u16, place: Place) -> Markup {
+    let app = App::of(place.path);
+    html! {
+        div.bar {
+            @match place.back {
+                None => button #up .icon-button type="button" popovertarget="apps" title="Apps" {
+                    (icon(APPS))
+                },
+                Some(back) => a #up .icon-button href=(back) title="Back" { (icon(BACK)) },
+            }
+            span.app { (app.name()) }
+            button.host type="button" popovertarget="nodes" title="Switch Node" {
+                span { (node_name(status, &status.node)) }
+                (icon(MENU))
+            }
+            // Shown once the page's script starts keeping its connection.
+            span.connection hidden role="img" data-state="connecting" title="Connecting"
+                aria-label="Connecting" {
+                span.connecting { (icon(RING)) }
+                span.connected { (icon(DOT)) }
+                span.lost { (icon(CROSS)) }
+            }
+            button.icon-button.peripherals type="button" popovertarget="peripherals"
+                title="Peripherals" { (icon(BLUETOOTH)) }
+            // Shown where the browser can make the page fullscreen.
+            button.icon-button.fullscreen type="button" hidden title="Fullscreen"
+                aria-pressed="false" {
+                span.enter { (icon(ENTER_FULLSCREEN)) }
+                span.exit { (icon(EXIT_FULLSCREEN)) }
+            }
+            // Notices from the page's script.
+            p.note.bar-note role="status" {}
+        }
+        @if place.back.is_none() {
+            div #apps .menu popover data-src=(APP_MENU) {
+                // Without the script, which counts the alerts.
+                (app_menu(Some(app), &[]))
+            }
+        }
+        div #nodes .menu popover { (node_menu(status, port, place.path)) }
+        div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {
+            // Without the script, which fills it.
+            p.note { a href=(PERIPHERALS) { "Peripherals" } }
+        }
+    }
+}
+
+/// The apps, `here` marked, each with how many alerts it has.
+fn app_menu(here: Option<App>, alerts: &[Alert]) -> Markup {
+    html! {
+        ul {
+            @for app in App::ALL {
+                @let count = alerts.iter().filter(|alert| alert.app == Some(app)).count();
+                @let alerts = match count {
+                    0 => None,
+                    1 => Some(format!("{}, 1 alert", app.name())),
+                    count => Some(format!("{}, {count} alerts", app.name())),
+                };
+                li {
+                    a href=(app.href()) aria-current=[(Some(app) == here).then_some("page")]
+                        aria-label=[alerts] {
+                        (app.name())
+                        @if count > 0 { " " span.badge.warn { (count) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The sidebar's apps with their alerts counted, marking none: bar.js
+/// takes only the counts.
+async fn app_menu_contents<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
+    let alerts = data_alerts(&api.list_conflicts().await);
+    respond(StatusCode::OK, app_menu(None, &alerts))
+}
+
+/// The menu of Nodes: this one, and the others, each linking to the page at
+/// `path` on its own UI.
+fn node_menu(status: &Status, port: u16, path: &str) -> Markup {
+    let others = other_nodes(status, port);
+    let path = path.trim_start_matches('/');
+    html! {
+        ul {
+            li {
+                span aria-current="page" { (node_name(status, &status.node)) }
+                span.badge.good { "this Node" }
+            }
+            @for (node, url) in &others {
+                li { a href={ (url) (path) } { (node_name(status, &node.node)) } }
+            }
+        }
+        @if others.is_empty() { p.note { "No other Node is on the tailnet." } }
+    }
+}
+
+/// The Peripherals paired with this Node, `me`, each with a button to
+/// connect it here unless it is, which disconnects it from the others.
+fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
+    let here: Vec<_> = view
+        .peripherals
+        .iter()
+        .filter_map(|peripheral| {
+            let on = peripheral.paired.iter().find(|on| on.node == *me)?;
+            Some((peripheral, on))
+        })
+        .collect();
+    let problem = view
+        .nodes
+        .iter()
+        .find(|node| node.node == *me)
+        .and_then(|node| node.bluetooth.problem());
+    html! {
+        @if let Some(problem) = problem {
+            p.note { "This Node " (problem) "." }
+        } @else if here.is_empty() {
+            p.note { "No Peripheral is paired with this Node." }
+        }
+        ul {
+            @for (peripheral, on) in &here {
+                li {
+                    span { (on.alias) }
+                    @if on.connected {
+                        span.badge.good { "connected" }
+                    } @else {
+                        @let elsewhere: Vec<&str> = peripheral.paired.iter()
+                            .filter(|other| other.connected)
+                            .map(|other| view.node_name(&other.node))
+                            .collect();
+                        @if !elsewhere.is_empty() {
+                            span.note { "on " (elsewhere.join(", ")) }
+                        }
+                        (super::button(actions::PERIPHERAL, &[
+                            ("peripheral", peripheral.address.as_str()),
+                            ("action", "handoff"),
+                            ("node", me.as_str()),
+                        ], "Connect"))
+                    }
+                }
+            }
+        }
+        p.note { a href=(PERIPHERALS) { "Pair, forget or rename them" } }
+    }
+}
+
+async fn peripheral_menu<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
+    let status = api.status().await;
+    let me = status.node.clone();
+    let view = api.peripherals(status).await;
+    respond(StatusCode::OK, peripheral_menu_contents(&view, &me))
+}

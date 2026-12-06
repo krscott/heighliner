@@ -17,7 +17,7 @@ use axum::routing::post;
 use maud::html;
 use serde::Deserialize;
 
-use super::{PERIPHERALS, item_href, outcome_page};
+use super::{CONFLICTS, ITEMS, PERIPHERALS, item_href, outcome_page};
 use crate::api::{self, AddReplica, Done, PeripheralAction, Resolve, Track};
 use crate::daemon::api::{Api, Refusal};
 use crate::http::percent_encode;
@@ -130,7 +130,14 @@ async fn done<T: LocalApi + Clone>(
                 p.callout.refusal { (message) }
                 p { a href=(back) { "Back" } }
             };
-            outcome_page(&status, &format!("Couldn't {what}"), code, main)
+            outcome_page(
+                &status,
+                api.port,
+                &back,
+                &format!("Couldn't {what}"),
+                code,
+                main,
+            )
         }
     }
 }
@@ -188,7 +195,7 @@ async fn track<T: LocalApi + Clone>(
     .await;
     match tracked {
         Ok(id) => Redirect::to(&item_href(id)).into_response(),
-        Err(refused) => done(&api, "track it", Err(refused), "/".to_owned()).await,
+        Err(refused) => done(&api, "track it", Err(refused), ITEMS.to_owned()).await,
     }
 }
 
@@ -217,7 +224,7 @@ async fn untrack_item<T: LocalApi + Clone>(
 ) -> Response {
     let result = api.untrack(&item).await;
     let back_to = match result {
-        Ok(()) => "/".to_owned(),
+        Ok(()) => ITEMS.to_owned(),
         Err(_) => format!("/items/{}", percent_encode(&item)),
     };
     done(&api, "untrack it", result, back_to).await
@@ -328,7 +335,7 @@ where
         }
         Err(refused) => (Err(refused), None),
     };
-    done(&api, what, result, back(back_to, "/conflicts".to_owned())).await
+    done(&api, what, result, back(back_to, CONFLICTS.to_owned())).await
 }
 
 #[derive(Deserialize)]
@@ -386,7 +393,8 @@ async fn peripheral<T: LocalApi + Clone>(
                 ul { @for note in &notes { li { (note) } } }
                 p { a href=(PERIPHERALS) { "Back" } }
             };
-            outcome_page(&status, "Done, with problems", StatusCode::OK, main)
+            let title = "Done, with problems";
+            outcome_page(&status, api.port, PERIPHERALS, title, StatusCode::OK, main)
         }
         result => done(&api, what, result.map(drop), PERIPHERALS.to_owned()).await,
     }

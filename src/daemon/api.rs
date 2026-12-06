@@ -28,6 +28,7 @@ use crate::model::{AbsPath, ExcludePattern, ItemId, NodeId, Replica, ReplicaStat
 use crate::protocol::{self, NodeState, NodeStates, ReplicaEdits};
 use crate::syncthing::conflicts::DataConflict;
 use crate::tailscale::{self, LocalApi, Tailnet};
+use crate::tv::Tvs;
 
 /// What the API's handlers share.
 pub(super) struct Api<T> {
@@ -52,6 +53,7 @@ pub(super) struct Api<T> {
     pub(super) remote_input: RemoteInput,
     /// This Node's part in Backups, if it takes part.
     pub(super) backups: Option<Arc<Backups>>,
+    pub(super) tvs: Arc<Tvs>,
 }
 
 impl<T: Clone> Clone for Api<T> {
@@ -71,6 +73,7 @@ impl<T: Clone> Clone for Api<T> {
             bluetooth: self.bluetooth.clone(),
             remote_input: self.remote_input.clone(),
             backups: self.backups.clone(),
+            tvs: self.tvs.clone(),
         }
     }
 }

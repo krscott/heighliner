@@ -84,6 +84,8 @@ fn each_page_is_in_an_app() {
         ("/conflicts", App::Data),
         ("/peripherals", App::Peripherals),
         ("/input", App::Kbm),
+        ("/tv/living-room", App::Tv),
+        ("/tvs", App::Home),
         ("/inputs", App::Home),
         ("/nowhere", App::Home),
     ] {
@@ -306,6 +308,7 @@ async fn data_shows_the_backups() {
     let declared = crate::config_file::Declared {
         replicas: Default::default(),
         backups: [(crate::backup::BackupName::new("docs").unwrap(), backup)].into(),
+        tvs: Default::default(),
     };
     daemon
         .db()
@@ -1030,4 +1033,232 @@ async fn remote_input_goes_from_the_page_to_the_virtual_keyboard_and_pointer() {
     })
     .await
     .expect("the button is released");
+}
+
+/// A daemon whose config file declares the fake `tv` as living-room.
+async fn daemon_with_tv(dir: &std::path::Path, tv: &crate::tv::fake::FakeTv) -> Daemon<Fake> {
+    std::fs::write(
+        dir.join(crate::config_file::DEFAULT_NAME),
+        format!("[tvs.living-room]\naddress = \"{}\"\n", tv.addr.ip()),
+    )
+    .unwrap();
+    daemon(dir)
+        .await
+        .with_tvs(crate::tv::Tvs::plain(dir, tv.addr.port()))
+}
+
+#[tokio::test]
+async fn the_tv_remote_lists_the_tvs_and_says_how_to_declare_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, _, empty) = get_page(&daemon(dir.path()).await, tv::PAGE).await;
+    assert!(
+        empty.contains("No Node that could be asked declares a TV"),
+        "{empty}"
+    );
+    assert!(empty.contains("[tvs.living-room]"), "{empty}");
+    assert!(
+        empty.contains("<a href=\"/tv\" aria-current=\"page\">TV Remote</a>"),
+        "{empty}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = crate::tv::fake::FakeTv::start().await;
+    let daemon = daemon_with_tv(dir.path(), &fake).await;
+    let (code, _, list) = get_page(&daemon, tv::PAGE).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(
+        list.contains("<a href=\"/tv/living-room\">living-room</a>"),
+        "{list}"
+    );
+
+    let (code, _, remote) = get_page(&daemon, "/tv/living-room").await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(remote.contains("<body data-kind=\"remote\">"), "{remote}");
+    assert!(
+        remote.contains("<script src=\"/ui/tv.js\" defer>"),
+        "{remote}"
+    );
+    assert!(
+        remote.contains("data-socket=\"/ui/tv/living-room\""),
+        "{remote}"
+    );
+    assert!(remote.contains("href=\"/tv\" title=\"Back\""), "{remote}");
+
+    let (code, _, missing) = get_page(&daemon, "/tv/den").await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    assert!(
+        missing.contains("no Node that could be asked declares a TV named den"),
+        "{missing}"
+    );
+}
+
+/// The next JSON message on a page's WebSocket.
+async fn next_said<S>(socket: &mut S) -> serde_json::Value
+where
+    S: futures_util::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin,
+{
+    use futures_util::StreamExt;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let tokio_tungstenite::tungstenite::Message::Text(text) =
+                socket.next().await.unwrap().unwrap()
+            {
+                return serde_json::from_str(text.as_str()).unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_tv_remote_page_pairs_presses_and_types() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+
+    use crate::auth::{self, Authorizer};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = crate::tv::fake::FakeTv::start().await;
+    let daemon = daemon_with_tv(dir.path(), &fake).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let authorizer = Arc::new(Authorizer::new(daemon.api.clone()).await.unwrap());
+    tokio::spawn(auth::serve(listener, router(daemon.api()), authorizer));
+    let url = format!("ws://{addr}/ui/tv/living-room");
+
+    let mut request = url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert(header::ORIGIN, "http://evil.example".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(request).await.is_err());
+
+    let mut request = url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert(header::ORIGIN, format!("http://{addr}").parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    // Told how the TV stands until it is on.
+    loop {
+        let said = next_said(&mut socket).await;
+        match said["state"].as_str() {
+            Some("connecting") => {}
+            Some("pairing") => fake.accept(),
+            Some("on") => {
+                assert_eq!(said["inputs"][1]["label"], "Console");
+                break;
+            }
+            _ => panic!("{said}"),
+        }
+    }
+    for message in [
+        r#"{"action":"press","buttons":["volume-up"]}"#,
+        r#"{"action":"input","id":"HDMI_2"}"#,
+        r#"{"action":"text","text":"hi"}"#,
+    ] {
+        socket
+            .send(tungstenite::Message::text(message))
+            .await
+            .unwrap();
+    }
+    let said = next_said(&mut socket).await;
+    assert!(
+        said["refused"]
+            .as_str()
+            .unwrap()
+            .contains("Keyboard is not open"),
+        "{said}"
+    );
+    assert_eq!(fake.screen().presses, ["VOLUMEUP"]);
+    assert_eq!(fake.screen().input, "HDMI_2");
+
+    fake.turn_off();
+    let said = next_said(&mut socket).await;
+    assert_eq!(said["state"], "off", "{said}");
+
+    // Declared elsewhere now, the TV's page is closed.
+    std::fs::write(
+        dir.path().join(crate::config_file::DEFAULT_NAME),
+        "[tvs.living-room]\naddress = \"127.0.0.2\"\n",
+    )
+    .unwrap();
+    daemon.reload().unwrap();
+    daemon.reload().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(_)) = futures_util::StreamExt::next(&mut socket).await {}
+    })
+    .await
+    .expect("the page's socket closes");
+}
+
+#[tokio::test]
+async fn tvs_are_controlled_through_the_api() {
+    use crate::api::FleetTvs;
+    use crate::tv::Action as TvAction;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = crate::tv::fake::FakeTv::start().await;
+    // Paired before, so no prompt waits to be accepted.
+    fake.screen().key = Some("known".to_owned());
+    std::fs::write(
+        dir.path().join("tvs.json"),
+        r#"{"living-room":{"key":"known","macs":[]}}"#,
+    )
+    .unwrap();
+    let daemon = daemon_with_tv(dir.path(), &fake).await;
+    let call = async |method: &str, path: &str, body: Option<String>| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.map_or_else(Body::empty, Body::from))
+            .unwrap();
+        let router = crate::daemon::tvs::router(daemon.api());
+        let response = router.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    };
+
+    let (code, body) = call("GET", crate::api::TVS, None).await;
+    assert_eq!(code, StatusCode::OK);
+    let view: FleetTvs = serde_json::from_str(&body).unwrap();
+    assert_eq!(view.tvs.len(), 1);
+    assert_eq!(view.tvs[0].name.as_str(), "living-room");
+    let (code, body) = call("GET", crate::protocol::TVS_PATH, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(body.contains("living-room"), "{body}");
+
+    let press = TvAction::Press {
+        buttons: vec![crate::tv::Button::Home],
+    };
+    let press = serde_json::to_string(&press).unwrap();
+    let (code, body) = call("POST", "/api/v1/tvs/living-room", Some(press.clone())).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(fake.screen().prompts, 0);
+    let (code, body) = call("GET", "/api/v1/tvs/living-room/inputs", None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(body.contains("HDMI_2"), "{body}");
+
+    let (code, body) = call("POST", "/api/v1/tvs/den", Some(press)).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+    let (code, body) = call(
+        "POST",
+        "/api/v1/tvs/living-room",
+        Some(r#"{"action":"on"}"#.into()),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "already on: {body}");
+    let (code, body) = call(
+        "POST",
+        "/api/v1/tvs/living-room",
+        Some(r#"{"action":"dance"}"#.into()),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
 }

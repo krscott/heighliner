@@ -73,6 +73,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
         .with_state(api.clone())
         .merge(bar::router(api.clone()))
         .merge(input::router(api.clone()))
+        .merge(tv::router(api.clone()))
         .merge(actions::router(api))
 }
 
@@ -146,6 +147,8 @@ enum Kind {
     Outcome,
     /// Remote Input's controls, which fill the screen.
     Controls,
+    /// A TV's remote.
+    Remote,
 }
 
 impl Kind {
@@ -154,6 +157,7 @@ impl Kind {
             Kind::Live => "live",
             Kind::Outcome => "outcome",
             Kind::Controls => "controls",
+            Kind::Remote => "remote",
         }
     }
 }
@@ -294,6 +298,7 @@ fn any_page(
                     }
                     Kind::Outcome => {}
                     Kind::Controls => { script src="/ui/input.js" defer {} }
+                    Kind::Remote => { script src="/ui/tv.js" defer {} }
                 }
             }
             body data-kind=(kind.name()) {
@@ -1155,6 +1160,7 @@ async fn peripherals<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response
 mod actions;
 mod bar;
 mod input;
+mod tv;
 
 #[cfg(test)]
 mod tests;

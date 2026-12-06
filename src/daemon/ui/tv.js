@@ -1,0 +1,276 @@
+// A TV's remote: sends its buttons, power, input switches and typing to
+// this Node's daemon over a WebSocket, as actions like the API's, and shows
+// how the daemon's connection to the TV stands, which the daemon says
+// whenever it changes.
+"use strict";
+(() => {
+  const remote = document.querySelector(".tv-remote[data-socket]");
+  if (!remote) {
+    return;
+  }
+  const said = remote.querySelector(".tv-state");
+  const inputs = remote.querySelector(".inputs");
+  const typing = remote.querySelector(".typing");
+  const power = remote.querySelectorAll("[data-power]");
+  const note = document.querySelector(".bar-note");
+
+  // How long a connection waits before trying again.
+  const RETRY_MS = 1000;
+  // How long a notice stays.
+  const NOTICE_MS = 5000;
+  // The most text one message may type, as the daemon allows.
+  const MAX_TEXT = Number(remote.dataset.maxText);
+
+  let socket = null;
+  let retry = null;
+
+  // Has the bar show the page's connection's `state`, which `text` says.
+  function show(state, text) {
+    document.dispatchEvent(new CustomEvent("connection", { detail: { state, text } }));
+  }
+
+  let noticed = null;
+
+  function notice(text) {
+    note.textContent = text;
+    clearTimeout(noticed);
+    noticed = setTimeout(() => {
+      note.textContent = "";
+    }, NOTICE_MS);
+  }
+
+  // Shows how the daemon's connection to the TV stands.
+  function showTv(tv) {
+    // Text typed into a TV that isn't on never arrived.
+    if (tv.state !== "on") {
+      forget();
+    }
+    remote.dataset.tv = tv.state;
+    // The power button matching the TV's state is shown pressed; either
+    // still sends its command when pressed.
+    for (const button of power) {
+      button.setAttribute("aria-pressed", String(button.dataset.power === tv.state));
+    }
+    switch (tv.state) {
+      case "connecting":
+        said.textContent = "Connecting to the TV…";
+        break;
+      case "pairing":
+        said.textContent = "Accept the prompt on the TV to let heighliner control it.";
+        break;
+      case "on":
+        said.textContent = "";
+        fillInputs(tv.inputs);
+        break;
+      case "off":
+        // Off, as the pressed Off button shows, or out of reach, for this.
+        said.textContent = tv.why.charAt(0).toUpperCase() + tv.why.slice(1);
+        break;
+    }
+    said.title = said.textContent;
+    fit();
+  }
+
+  // A status cut short opens in full when tapped, and closes when tapped
+  // again or anything else is; it closes too when it changes.
+  function fit() {
+    said.classList.remove("open");
+    said.classList.toggle("cut", said.scrollHeight > said.clientHeight);
+  }
+
+  said.addEventListener("click", () => {
+    if (said.classList.contains("cut")) {
+      said.classList.toggle("open");
+    }
+  });
+  document.addEventListener("click", (event) => {
+    if (!said.contains(event.target)) {
+      said.classList.remove("open");
+    }
+  });
+  window.addEventListener("resize", fit);
+
+  function fillInputs(list) {
+    inputs.replaceChildren(
+      ...list.map((input) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = input.label;
+        button.title = input.connected ? input.id : `${input.id}, with nothing plugged in`;
+        button.classList.toggle("unplugged", !input.connected);
+        button.addEventListener("click", () => send({ action: "input", id: input.id }));
+        return button;
+      }),
+    );
+  }
+
+  function connect() {
+    clearTimeout(retry);
+    if (socket || document.hidden) {
+      return;
+    }
+    const url = new URL(remote.dataset.socket, location.href);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const opened = new WebSocket(url);
+    socket = opened;
+    let connected = false;
+    opened.addEventListener("open", () => {
+      connected = true;
+      // What was typed while disconnected never arrived.
+      forget();
+      show("connected", "Connected");
+    });
+    opened.addEventListener("message", (event) => {
+      try {
+        const answer = JSON.parse(event.data);
+        if (answer.refused) {
+          // The refused action may have been typing, which the TV's field
+          // then lacks, so this one starts afresh.
+          forget();
+          notice(`Refused: ${answer.refused}`);
+        } else if (answer.state) {
+          showTv(answer);
+        }
+      } catch {
+        // Not an answer this page knows.
+      }
+    });
+    opened.addEventListener("close", () => {
+      if (socket !== opened) {
+        return;
+      }
+      socket = null;
+      show("lost", "Disconnected; trying again");
+      retry = setTimeout(connect, RETRY_MS);
+      // Refused outright, as when the TV is no longer declared, the page
+      // may say why instead.
+      if (!connected) {
+        reloadIfChanged();
+      }
+    });
+  }
+
+  // Whether the page is being checked, one check at a time.
+  let checking = false;
+
+  // Loads the page afresh if it is now another kind, such as one saying
+  // this Node no longer declares the TV.
+  async function reloadIfChanged() {
+    if (checking) {
+      return;
+    }
+    checking = true;
+    try {
+      const response = await fetch(location.href);
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      if (page.body.dataset.kind !== document.body.dataset.kind) {
+        location.reload();
+      }
+    } catch {
+      // The daemon can't be reached; it is checked at the next refusal.
+    } finally {
+      checking = false;
+    }
+  }
+
+  // A hidden page closes its connection, so the daemon can let go of the
+  // TV while the phone sleeps, and connects again when it is shown.
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      const closing = socket;
+      socket = null;
+      closing?.close();
+    } else {
+      show("connecting", "Connecting");
+      connect();
+    }
+  });
+
+  function send(action) {
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify(action));
+    } else {
+      forget();
+      notice("Not connected to this Node's daemon.");
+    }
+  }
+
+  for (const button of remote.querySelectorAll("[data-press]")) {
+    // Pressing a button keeps the phone's keyboard as it is.
+    button.addEventListener("pointerdown", (event) => event.preventDefault());
+    button.addEventListener("click", () => send({ action: "press", buttons: [button.dataset.press] }));
+  }
+
+  // The keyboard's arrows and Enter press the remote's, unless something
+  // focused takes them, such as the text field, or a button Enter presses.
+  const KEYS = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", Enter: "ok" };
+  document.addEventListener("keydown", (event) => {
+    const pressed = KEYS[event.key];
+    if (
+      !pressed ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      event.isComposing ||
+      event.target.closest("input, textarea, select, button, a, [contenteditable]")
+    ) {
+      return;
+    }
+    // Rather than scroll the page.
+    event.preventDefault();
+    send({ action: "press", buttons: [pressed] });
+  });
+  for (const button of power) {
+    button.addEventListener("click", () => send({ action: button.dataset.power }));
+  }
+
+  // The field mirrors the TV's: each change is sent as characters to
+  // delete back to where the two differ, then the text to type from there.
+  let typed = [];
+
+  function forget() {
+    typing.value = "";
+    typed = [];
+  }
+
+  typing.addEventListener("input", () => {
+    const chars = Array.from(typing.value);
+    let same = 0;
+    while (same < chars.length && same < typed.length && chars[same] === typed[same]) {
+      same += 1;
+    }
+    if (chars.length - same > MAX_TEXT) {
+      // Nothing was sent, so the field goes back to what the TV has.
+      typing.value = typed.join("");
+      notice(`Can't type more than ${MAX_TEXT} characters at once.`);
+      return;
+    }
+    const erase = typed.length - same;
+    const text = chars.slice(same).join("");
+    typed = chars;
+    if (erase > 0 || text.length > 0) {
+      send({ action: "text", delete: erase, text });
+    }
+  });
+
+  typing.addEventListener("keydown", (event) => {
+    // Keys that pick from an input method's candidates are its own.
+    if (event.isComposing) {
+      return;
+    }
+    if (event.key === "Enter") {
+      // The TV's field is done with, so this one starts afresh.
+      event.preventDefault();
+      send({ action: "text", enter: true });
+      forget();
+    } else if (event.key === "Backspace" && typing.value === "") {
+      // An empty field has nothing to delete, so Backspace makes no input.
+      event.preventDefault();
+      send({ action: "text", delete: 1 });
+    }
+  });
+
+  show("connecting", "Connecting");
+  connect();
+})();

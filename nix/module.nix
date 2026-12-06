@@ -112,7 +112,7 @@ let
 in
 {
   options.services.heighliner = {
-    enable = lib.mkEnableOption "heighliner, a control plane for the owner's Tailscale devices that keeps directories replicated with Syncthing, moves Bluetooth Peripherals between them, and takes Remote Input from its web UI";
+    enable = lib.mkEnableOption "heighliner, a control plane for the owner's Tailscale devices that keeps directories replicated with Syncthing, moves Bluetooth Peripherals between them, takes Remote Input from its web UI, and controls TVs on their LANs";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -210,6 +210,18 @@ in
       and pointer, which can type into any session on the machine, the
       login screen included
     '';
+
+    tvNetworks = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "192.168.1.0/24" ];
+      description = ''
+        The networks of the TVs this Node's config file declares, in CIDR
+        notation. The daemon may otherwise reach only Tailscale and this
+        machine, so these are opened to it, along with the broadcast
+        address 255.255.255.255, which Wake-on-LAN sends to.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -298,6 +310,9 @@ in
         # /dev/uinput is the daemon's alone; the user's own sessions don't
         # get it.
         SupplementaryGroups = lib.optional cfg.remoteInput.enable "uinput";
+        # TVs, on the LAN, and Wake-on-LAN's broadcast, for the daemon only.
+        IPAddressAllow =
+          service.IPAddressAllow ++ cfg.tvNetworks ++ lib.optional (cfg.tvNetworks != [ ]) "255.255.255.255";
       };
     };
   };

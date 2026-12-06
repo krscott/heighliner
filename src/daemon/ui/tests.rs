@@ -102,6 +102,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
             ),
         ],
         items: Vec::new(),
+        backups: Vec::new(),
         problems: Vec::new(),
     };
     let item = format!("/items/{ITEM}");
@@ -128,10 +129,10 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
 }
 
 #[tokio::test]
-async fn the_fleet_page_shows_backups() {
+async fn data_shows_the_backups() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
-    let (_, _, body) = get_page(&daemon, "/").await;
+    let (_, _, body) = get_page(&daemon, ITEMS).await;
     assert!(!body.contains("<h2>Backups</h2>"), "{body}");
     let backup = crate::backup::Backup::new(
         vec![AbsPath::new("/srv/docs").unwrap()],
@@ -146,7 +147,9 @@ async fn the_fleet_page_shows_backups() {
         .lock()
         .unwrap()
         .declare(Timestamp::now(), &declared);
-    let (_, _, body) = get_page(&daemon, "/").await;
+    let (_, _, home) = get_page(&daemon, "/").await;
+    assert!(!home.contains("<h2>Backups</h2>"), "{home}");
+    let (_, _, body) = get_page(&daemon, ITEMS).await;
     assert!(body.contains("<h2>Backups</h2>"), "{body}");
     assert!(body.contains("on laptop"), "{body}");
     assert!(body.contains("daily; keeps 30 daily, 12 monthly"), "{body}");

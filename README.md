@@ -100,7 +100,7 @@ The web UI does everything the CLI does. Open it from any of your devices,
 including a phone, at `http://<node>.<tailnet>.ts.net:7130/` or the Node's
 Tailscale IP. The short MagicDNS name isn't accepted. Its Apps sidebar
 holds Home, with the Nodes and anything needing your attention; Data, with the
-Items and Data Conflicts; Peripherals; and KB/M, for Remote Input.
+Items, Backups and Data Conflicts; Peripherals; and KB/M, for Remote Input.
 
 Remote Input turns the web UI into a touchpad and keyboard for a Node, such as
 a media PC across the room; you watch its screen, not the page. Turn it on for

@@ -598,14 +598,6 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                 ul { @for alert in &alerts { li { (bar::alert(alert)) } } }
             }
         }
-        @if !status.backups.is_empty() {
-            section {
-                h2 { "Backups" }
-                ul.cards {
-                    @for backup in &status.backups { (backup_card(now, &status, backup)) }
-                }
-            }
-        }
         section {
             h2 { "Nodes" }
             ul.cards {
@@ -643,45 +635,56 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     page(status, api.port, place, "Fleet", StatusCode::OK, main)
 }
 
-/// The Data app's page: the Items, and its alerts.
+/// The Data app's page: its alerts, the Items and the Backups.
 async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
     let status = &status;
     let now = Timestamp::now();
     let main = html! {
-        h1 { "Items" }
+        h1 { "Data" }
         @for alert in &bar::data_alerts(&conflicts) {
             p.callout { (bar::alert(alert)) }
         }
-        @if status.items.is_empty() {
-            p.note { "No items are tracked." }
-        }
-        (track_form(status))
-        ul.cards {
-            @for item in &status.items {
-                li.card {
-                    p.title {
-                        a href=(item_href(item.id)) { (item.name) }
-                        (flags(item))
-                    }
-                    p.note { (direction(status, item)) }
-                    p { (replication(now, &item.replication)) }
-                    ul.replicas {
-                        @for replica in &item.replicas {
-                            li {
-                                a href=(replica_href(item.id, replica)) {
-                                    (node_name(status, &replica.node))
+        section {
+            h2 { "Items" }
+            @if status.items.is_empty() {
+                p.note { "No items are tracked." }
+            }
+            (track_form(status))
+            ul.cards {
+                @for item in &status.items {
+                    li.card {
+                        p.title {
+                            a href=(item_href(item.id)) { (item.name) }
+                            (flags(item))
+                        }
+                        p.note { (direction(status, item)) }
+                        p { (replication(now, &item.replication)) }
+                        ul.replicas {
+                            @for replica in &item.replicas {
+                                li {
+                                    a href=(replica_href(item.id, replica)) {
+                                        (node_name(status, &replica.node))
+                                    }
+                                    " " (state(now, status, replica))
                                 }
-                                " " (state(now, status, replica))
                             }
                         }
                     }
                 }
             }
         }
+        @if !status.backups.is_empty() {
+            section {
+                h2 { "Backups" }
+                ul.cards {
+                    @for backup in &status.backups { (backup_card(now, status, backup)) }
+                }
+            }
+        }
     };
     let place = Place::app(App::Data);
-    page(status, api.port, place, "Items", StatusCode::OK, main)
+    page(status, api.port, place, "Data", StatusCode::OK, main)
 }
 
 /// Pausing, resuming and removing `replica` of `item`, coming `back`.

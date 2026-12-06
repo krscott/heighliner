@@ -1083,6 +1083,10 @@ async fn the_tv_remote_lists_the_tvs_and_says_how_to_declare_one() {
         "{remote}"
     );
     assert!(remote.contains("href=\"/tv\" title=\"Back\""), "{remote}");
+    assert!(
+        remote.contains(&crumbs(&[("/tv", "TV Remote")])),
+        "{remote}"
+    );
 
     let (code, _, missing) = get_page(&daemon, "/tv/den").await;
     assert_eq!(code, StatusCode::NOT_FOUND);

@@ -46,7 +46,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::num::NonZeroU32;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -61,24 +61,6 @@ use crate::tv::{Tv, TvName};
 /// directory.
 pub(crate) const DEFAULT_NAME: &str = "config.toml";
 
-/// Where a daemon's config file is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Location {
-    /// A path given for it.
-    Given(PathBuf),
-    /// The default path, from [`default_path`], which the daemon prepares
-    /// with [`prepare_default`].
-    Default(PathBuf),
-}
-
-impl Location {
-    pub fn path(&self) -> &Path {
-        match self {
-            Self::Given(path) | Self::Default(path) => path,
-        }
-    }
-}
-
 /// Where the daemon's user's config file is unless another is given:
 /// heighliner/config.toml in `xdg_config_home`, or in `home`'s .config if
 /// that isn't absolute, as the XDG Base Directory spec says. None if
@@ -89,83 +71,13 @@ pub fn default_path(xdg_config_home: Option<OsString>, home: Option<OsString>) -
     Some(dir.join("heighliner").join(DEFAULT_NAME))
 }
 
-/// Where earlier versions kept the config file by default: config.toml in
-/// the state directory.
-// TODO: remove, with the move in `prepare_default`, once every Node has
-// started with a version that moves it, so that only the symlink the move
-// leaves, if any, is there.
-pub fn old_default(state_dir: &Path) -> PathBuf {
-    state_dir.join("config.toml")
-}
-
-/// Makes the directory of `path`, the default config file, private to the
-/// user as the XDG Base Directory spec asks, if it's missing. Then, unless
-/// something is already there, moves the file at `old`, the earlier
-/// default, to `path`, or to what `path` links to, leaving a symlink to
-/// `path` at `old` so that an earlier version run again still finds it.
-/// A symlink at `old` counts as already moved if it leads to `path`; any
-/// other symlink there is an error unless something is at `path`. Errors
-/// name the path they're about.
-pub fn prepare_default(path: &Path, old: &Path) -> io::Result<()> {
-    let at = |path: &Path| {
-        let path = path.to_owned();
-        move |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-    };
-    if let Some(dir) = path.parent() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(at(dir))?;
-    }
-    let metadata = match fs::symlink_metadata(old) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(at(old)(error)),
-    };
-    let target = resolve(path).map_err(at(path))?;
-    match fs::metadata(&target) {
-        Ok(current) => {
-            let same = fs::metadata(old)
-                .is_ok_and(|old| (old.dev(), old.ino()) == (current.dev(), current.ino()));
-            if !same {
-                tracing::warn!(
-                    old = %old.display(),
-                    path = %path.display(),
-                    "heighliner no longer reads its config file's earlier default place, which still has something at it; move anything it declares that the config file lacks, such as TVs, then replace it with a symlink to the config file, which earlier versions then use"
-                );
-            }
-            return Ok(());
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(at(&target)(error)),
-    }
-    if metadata.is_symlink() {
-        // The one an earlier move left, now that the file it led to is gone.
-        if fs::read_link(old).map_err(at(old))? == path {
-            return Ok(());
-        }
-        return Err(io::Error::other(format!(
-            "{} is a symlink; move what it links to to {} by hand",
-            old.display(),
-            path.display()
-        )));
-    }
-    let mode = metadata.permissions().mode() & 0o7777;
-    let text = fs::read(old).map_err(at(old))?;
-    match crate::atomic::create(&target, &text, mode) {
-        Ok(()) => {}
-        // Made since it was looked for.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) => return Err(at(&target)(error)),
-    }
-    crate::atomic::symlink(path, old).map_err(at(old))?;
-    tracing::info!(
-        old = %old.display(),
-        path = %path.display(),
-        "moved the config file from its earlier default place, leaving a symlink to it"
-    );
-    Ok(())
+/// Makes `dir`, the default config file's directory, if it's missing,
+/// private to the user as the XDG Base Directory spec asks.
+pub fn make_default_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
 }
 
 /// What a file the daemon writes anew starts with.

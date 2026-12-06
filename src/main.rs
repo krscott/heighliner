@@ -44,9 +44,7 @@ enum Command {
         /// the daemon writes edits to and follows when it changes. If not
         /// given, $XDG_CONFIG_HOME/heighliner/config.toml, or
         /// ~/.config/heighliner/config.toml if XDG_CONFIG_HOME isn't an
-        /// absolute path; the daemon makes its directory, and moves
-        /// config.toml from the state directory, the earlier default,
-        /// there if nothing is there yet, leaving a symlink to it. Written
+        /// absolute path, whose directory the daemon makes. Written
         /// from the Node's records after the first pull round if it
         /// doesn't exist. Daemons run as the same user each need their
         /// own.
@@ -500,19 +498,25 @@ fn open_browser(url: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// The config file the daemon was given, or else the default one.
-fn daemon_config_file(given: Option<PathBuf>) -> Result<config_file::Location, String> {
-    match given {
-        Some(path) => Ok(config_file::Location::Given(path)),
-        None => config_file::default_path(
-            std::env::var_os("XDG_CONFIG_HOME"),
-            std::env::var_os("HOME"),
-        )
-        .map(config_file::Location::Default)
-        .ok_or_else(|| {
-            "can't place the config file: neither XDG_CONFIG_HOME nor HOME is an absolute path; give --config-file".to_owned()
-        }),
+/// The config file the daemon was given, or else the default one, whose
+/// directory it makes if it's missing.
+fn daemon_config_file(given: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(path) = given {
+        return Ok(path);
     }
+    let path = config_file::default_path(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+    .ok_or("can't place the config file: neither XDG_CONFIG_HOME nor HOME is an absolute path; give --config-file")?;
+    let dir = path.parent().expect("the default path is in a directory");
+    config_file::make_default_dir(dir).map_err(|error| {
+        format!(
+            "can't make {}, the default config file's directory: {error}; give --config-file (services.heighliner.configFile on NixOS) to keep it elsewhere",
+            dir.display()
+        )
+    })?;
+    Ok(path)
 }
 
 fn run_daemon(options: daemon::Options) -> Result<(), daemon::Error> {

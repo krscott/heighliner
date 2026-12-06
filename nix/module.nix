@@ -152,12 +152,11 @@ in
         and its backups, which is the source of truth for them. If null, it's
         ~/.config/heighliner/config.toml in the user's home; the daemon makes
         that directory at start if it's missing, so the home must then be
-        writable. A file at ${stateDir}/config.toml, the earlier default, is
-        moved there if nothing is there yet, leaving a symlink to it. If the
-        file doesn't exist when the daemon starts, the daemon writes it after
-        its first pull of the other Nodes' records, from them and its saved
-        state. The daemon rereads it when it changes, and edits it when the
-        web UI or CLI changes them, keeping its comments.
+        writable. If the file doesn't exist when the daemon starts, the
+        daemon writes it after its first pull of the other Nodes' records,
+        from them and its saved state. The daemon rereads it when it
+        changes, and edits it when the web UI or CLI changes them, keeping
+        its comments.
 
         It may be a symlink, for example into a checkout of your
         configuration; edits replace what it points to by writing a new file

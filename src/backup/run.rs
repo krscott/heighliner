@@ -122,10 +122,7 @@ impl Runner {
         };
         // Copies left by a run that was stopped with the daemon.
         let copies_dir = state_dir.join("sqlite");
-        match fs::remove_dir_all(&copies_dir) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
+        sqlite::remove(&copies_dir)?;
         Ok(Self {
             password_file,
             port,
@@ -302,7 +299,11 @@ impl Runner {
             );
         }
         let addr = receiver_address(destination, tailnet, self.port)?;
-        probe(addr, repository_of(destination, me)?.path.as_str()).await?;
+        let found = repository_of(destination, me)?;
+        let known = self.state.lock().unwrap().found.contains(&found);
+        if !probe(addr, found.path.as_str()).await? && known {
+            return Err(gone(destination));
+        }
         Ok(addr)
     }
 
@@ -316,7 +317,9 @@ impl Runner {
             return Ok(None);
         }
         let dir = self.copies_dir.join(name.as_str());
-        sqlite::stage(&backup.sqlite, dir).await.map(Some)
+        let staged = sqlite::stage(&backup.sqlite, dir).await?;
+        staged.check_excludes(&backup.excludes)?;
+        Ok(Some(staged))
     }
 
     /// Keeps that `name`'s try at `destination` just took a snapshot,
@@ -398,13 +401,11 @@ impl Runner {
                 making = Some(turn);
             }
         }
+        // Asked again, though the run asked first: the repository may have
+        // been made since, by another Backup while this one waited its turn.
         match (probe(addr, path).await?, making) {
             (true, None) => {}
-            (false, None) => {
-                return Err(format!(
-                    "the repository it took snapshots in at {destination} is gone; if it was on a disk, is the disk mounted? To start one afresh there, take {destination} out of this Node's Backups for a few minutes, then put it back"
-                ));
-            }
+            (false, None) => return Err(gone(destination)),
             (found_there, Some(making)) => {
                 let making = if found_there {
                     making
@@ -459,7 +460,13 @@ impl Runner {
             args.extend(["--exclude", exclude]);
         }
         args.push("--");
-        args.extend(backup.paths.iter().map(|path| path.as_str()));
+        args.extend(
+            backup
+                .paths
+                .iter()
+                .map(AbsPath::as_str)
+                .filter(|path| !staged.is_some_and(|staged| staged.is_live_file(path))),
+        );
         let copies = staged.map(|staged| staged.dir.to_string_lossy());
         args.extend(copies.as_deref());
         let output = self.restic(&repository, &args).await?;
@@ -510,6 +517,14 @@ pub(super) async fn restic_output(mut command: Command) -> Result<Output, String
         .output()
         .await
         .map_err(|error| format!("can't run restic: {error}"))
+}
+
+/// Why no snapshot can be taken at `destination`, whose repository was
+/// found there before but isn't now.
+fn gone(destination: &Destination) -> String {
+    format!(
+        "the repository it took snapshots in at {destination} is gone; if it was on a disk, is the disk mounted? To start one afresh there, take {destination} out of this Node's Backups for a few minutes, then put it back"
+    )
 }
 
 /// `me`'s repository at `destination`, as a Node and path.
@@ -783,6 +798,8 @@ mod tests {
         // Past, so only first tries and retries are due.
         backup.schedule = "2000-01-01".into();
         backup.sqlite = vec![abs(&data.join("*.db"))];
+        // Named as a path, the live database is still left out.
+        backup.paths.push(abs(&app_db));
         let (nas, laptop) = (
             backup.destinations[0].clone(),
             backup.destinations[1].clone(),

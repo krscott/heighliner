@@ -121,24 +121,53 @@ async fn only_databases_found_are_copied_each_once() {
     drop(database(&app.join("a.db"), 1));
     drop(database(&app.join("sub/b.db"), 1));
     std::os::unix::fs::symlink(app.join("a.db"), app.join("link.db")).unwrap();
+    // Reached only through a link, a database is copied at its real path.
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    drop(database(&real.join("c.db"), 2));
+    std::os::unix::fs::symlink(&real, app.join("linked")).unwrap();
     // A leftover from a run that was stopped is cleared.
     let staged_dir = dir.path().join("staged");
     fs::create_dir_all(&staged_dir).unwrap();
     fs::write(staged_dir.join("stale"), "").unwrap();
     let patterns = [
-        // Not across a /; not the symlink; a.db once.
+        // Not across a /; a.db once, however reached.
         abs(&app.join("*.db")),
+        abs(&app.join("linked/*.db")),
         abs(&app.join("a.db")),
         // Neither its WAL nor its shared memory.
         abs(&app.join("a.db*")),
+        // Not through `..`, out of app/sub.
+        abs(&app.join("sub/.*/a.db")),
         // Matching nothing is fine.
         abs(&app.join("none/*.db")),
         abs(&app.join("gone.db")),
     ];
     let staged = stage(&patterns, staged_dir.clone()).await.unwrap();
-    assert_eq!(staged.databases, [app.join("a.db")]);
+    assert_eq!(staged.databases, [app.join("a.db"), real.join("c.db")]);
+    assert_eq!(
+        rows_if_whole(&copy_of(&staged, &real.join("c.db"))),
+        Some(2)
+    );
     assert_eq!(rows_if_whole(&copy_of(&staged, &app.join("a.db"))), Some(1));
     assert!(!staged_dir.join("stale").exists());
+    let live = app.join("a.db");
+    let live = live.to_str().unwrap();
+    assert!(staged.is_live_file(live));
+    assert!(staged.is_live_file(&format!("{live}-wal")));
+    assert!(!staged.is_live_file(app.to_str().unwrap()));
+    // Excludes that would leave out a copy are refused.
+    let excludes = |excludes: &[&str]| {
+        staged.check_excludes(&excludes.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+    };
+    assert_eq!(excludes(&["*.tmp", "/elsewhere/*.db", "*.db-wal"]), Ok(()));
+    for exclude in ["*.db*", "a.db", "app"] {
+        let error = excludes(&[exclude]).unwrap_err();
+        assert!(
+            error.contains(&format!("{exclude:?}")) && error.contains("a.db"),
+            "{error}"
+        );
+    }
 
     // Something else matched fails, naming it.
     fs::write(app.join("notes.db"), "not a database").unwrap();

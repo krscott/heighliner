@@ -556,9 +556,9 @@ pub struct Backup {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excludes: Vec<String>,
     /// A command, by absolute path or by name in the daemon's `PATH`, to
-    /// run before each snapshot, for example to write a database's backup
-    /// copy into a path the Backup includes. If it fails, that run takes
-    /// no snapshot.
+    /// run before a run's snapshots, for example to dump a database that
+    /// isn't SQLite into a path the Backup includes. If it fails, that run
+    /// takes no snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook: Option<String>,
     /// SQLite databases, as glob patterns of absolute paths, copied with

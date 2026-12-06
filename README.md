@@ -216,7 +216,7 @@ config file of the Node it backs up, keyed by its name:
 paths = ["~/docs", "/srv/db-dumps"]  # absolute, or under the user's home
 destinations = ["nas:/srv/backups"]   # node:path, by machine name
 excludes = ["*.tmp"]                  # optional; restic exclude patterns
-hook = "/run/current-system/sw/bin/dump-db"  # optional; runs before each
+hook = "/run/current-system/sw/bin/dump-db"  # optional; runs before snapshots
 sqlite = ["~/.local/share/app/*.db"]  # optional; SQLite databases, copied whole
 schedule = "daily"                    # optional; a systemd calendar event
 keep = { daily = 30, monthly = 12 }   # optional; which snapshots are kept
@@ -291,16 +291,21 @@ patterns of absolute paths, or under the user's home; `*` doesn't match `/`.
 After the hook, each run copies each database matching them with SQLite's
 online backup, holding one read transaction for the whole copy, so the copy is
 the database as it was at one moment, and isn't started over each time the app
-writes. Its snapshots take each copy at its database's path under
+writes. A database not in WAL mode can't be written while it is copied, so its
+app's writes wait, or fail if they can't. Its snapshots take each copy at its database's path under
 `<state directory>/sqlite/<name>`, `/var/lib/heighliner/sqlite/<name>` by
 default, and leave out the database's live file and its `-wal`, `-shm` and
-`-journal`, so these need no `excludes`. A pattern matching nothing, or a
+`-journal`, even where `paths` names them, so these need no `excludes`. A pattern matching nothing, or a
 database gone by the time it is copied, is passed over; a database is opened
-read-only, so one is never made where there is none. Symlinks, and SQLite's
-side files, aren't copied, and a database matched twice is copied once. If a
+read-only, so one is never made where there is none; for one in WAL mode,
+heighliner's user needs to be able to write its directory, where SQLite makes
+its `-wal` and `-shm` when the app hasn't. A database is copied once, at its
+real path, however many patterns or symlinks lead to it, and SQLite's side
+files aren't copied. If a
 copy fails, as for a file that isn't a database, no snapshot is taken. A
-Backup's `excludes` apply to the copies too, so don't exclude names the
-databases have, such as `*.db`. The copies are removed when the run ends.
+Backup's `excludes` would apply to the copies too, so a run whose `excludes`
+match a name in a database's path, as `*.db*` would, takes no snapshot, and says
+why. The copies are removed when the run ends.
 
 restic and the hook run as heighliner's user, in its service's sandbox, which
 can only reach the tailnet. Files that user can't read are left out of a
@@ -333,18 +338,18 @@ restic restore latest --tag heighliner-backup=docs --target /tmp/restore \
 need. `restic ls latest --tag heighliner-backup=docs` lists a snapshot's files,
 and `restic dump` writes one to stdout.
 
-A database named in `sqlite` is restored from its copy, which `restic restore
-latest:<state directory>/sqlite/<name>` writes under the target at the
-database's own path. Stop the app first, and delete the database's `-wal`,
-`-shm` and `-journal`, which belong to the database being replaced:
+A database named in `sqlite` is restored from its copy, at its path under
+`<state directory>/sqlite/<name>`. Stop the app first, and delete the
+database's `-wal`, `-shm` and `-journal`, which belong to the database being
+replaced; then write the copy over the database, which keeps its owner and mode:
 
 ```sh
-restic restore latest:/var/lib/heighliner/sqlite/app --tag heighliner-backup=app \
-  --target / --include /home/alice/.local/share/app/app.db
+restic dump latest --tag heighliner-backup=app \
+  /var/lib/heighliner/sqlite/app/home/alice/.local/share/app/app.db \
+  > /home/alice/.local/share/app/app.db
 ```
 
-`--include` takes restic patterns, so put a `\` before any `*`, `?`, `[`, `]` or
-`\` in the path. While the Receiver applies retention,
+While the Receiver applies retention,
 restic finds the repository locked; `--retry-lock 1h` waits for it.
 
 Otherwise, as when the Node is gone, run restic on the Receiver as heighliner's

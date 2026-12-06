@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -39,21 +39,52 @@ pub struct Staged {
 }
 
 impl Staged {
+    /// The databases' live files: each database, and its side files.
+    fn live_files(&self) -> impl Iterator<Item = String> + '_ {
+        self.databases.iter().flat_map(|database| {
+            let database = database.to_string_lossy();
+            std::iter::once(database.to_string()).chain(
+                SIDE_FILES
+                    .iter()
+                    .map(move |side| format!("{database}{side}")),
+            )
+        })
+    }
+
     /// restic exclude patterns leaving out the databases' live files.
     pub fn excludes(&self) -> Vec<String> {
-        self.databases
-            .iter()
-            .flat_map(|database| {
-                // A name that isn't UTF-8 goes unmatched, so its live files
-                // are taken too, beside its copy.
-                let database = escape(&database.to_string_lossy());
-                std::iter::once(database.clone()).chain(
-                    SIDE_FILES
-                        .iter()
-                        .map(move |side| format!("{database}{side}")),
-                )
-            })
-            .collect()
+        // A name that isn't UTF-8 goes unmatched, so its live files are
+        // taken too, beside its copy.
+        self.live_files().map(|live| escape(&live)).collect()
+    }
+
+    /// Whether `path` is one of the databases' live files, which a snapshot
+    /// would take, despite [`Self::excludes`], if named as one of its paths.
+    pub fn is_live_file(&self, path: &str) -> bool {
+        self.live_files().any(|live| live == path)
+    }
+
+    /// Why `excludes`, a Backup's restic exclude patterns, would leave out
+    /// a copy, if one would. Only patterns without a `/`, which restic
+    /// matches against each name in a path, are checked.
+    pub fn check_excludes(&self, excludes: &[String]) -> Result<(), String> {
+        for exclude in excludes.iter().filter(|exclude| !exclude.contains('/')) {
+            let Ok(pattern) = glob::Pattern::new(exclude) else {
+                continue;
+            };
+            let matched = self.databases.iter().find(|database| {
+                database
+                    .iter()
+                    .any(|name| pattern.matches(&name.to_string_lossy()))
+            });
+            if let Some(database) = matched {
+                return Err(format!(
+                    "its exclude {exclude:?} would leave out the copy of {}; take it out of excludes, since the database's live files are left out without it",
+                    database.display()
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -95,9 +126,9 @@ fn copy_all(patterns: &[AbsPath], dir: &Path, stop: &AtomicBool) -> Result<Vec<P
     Ok(databases)
 }
 
-/// The files matching `patterns`, each once, leaving out symlinks, which
-/// would copy a database twice or one from elsewhere, and SQLite's side
-/// files, which go with their database.
+/// The files matching `patterns`, each once, by its real path, so that
+/// its live files are left out wherever a snapshot meets them, leaving out
+/// SQLite's side files, which go with their database.
 fn find(patterns: &[AbsPath]) -> Result<Vec<PathBuf>, String> {
     let options = glob::MatchOptions {
         require_literal_separator: true,
@@ -111,14 +142,19 @@ fn find(patterns: &[AbsPath]) -> Result<Vec<PathBuf>, String> {
         for path in paths {
             let path = path
                 .map_err(|error| format!("can't look for databases matching {pattern}: {error}"))?;
+            // A pattern such as `.*` matches `..`, which leads elsewhere.
+            if path.components().any(|part| part == Component::ParentDir) {
+                continue;
+            }
+            // Gone since it was listed, or a dangling link, it is passed
+            // over.
+            let (Ok(path), Ok(metadata)) = (fs::canonicalize(&path), fs::metadata(&path)) else {
+                continue;
+            };
             let is_side_file = path.file_name().is_some_and(|name| {
                 let name = name.to_string_lossy();
                 SIDE_FILES.iter().any(|side| name.ends_with(side))
             });
-            // Gone since it was listed, it is passed over.
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
-                continue;
-            };
             if metadata.is_file() && !is_side_file && seen.insert((metadata.dev(), metadata.ino()))
             {
                 found.push(path);
@@ -149,7 +185,16 @@ fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<(), String> {
         Err(_) if !database.exists() => return gone(),
         Err(error) => return Err(format!("can't open the database {shown}: {error}")),
     };
-    let read = |error: rusqlite::Error| format!("can't read the database {shown}: {error}");
+    let read = |error: rusqlite::Error| {
+        // As when a database in WAL mode, closed, has no -wal and -shm.
+        let hint = match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen) => {
+                "; heighliner's user needs to be able to write its directory, for its -wal and -shm"
+            }
+            _ => "",
+        };
+        format!("can't read the database {shown}: {error}{hint}")
+    };
     source.busy_timeout(BUSY_TIMEOUT).map_err(read)?;
     source.execute_batch("BEGIN").map_err(read)?;
     source
@@ -158,6 +203,11 @@ fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<(), String> {
         })
         .map_err(read)?;
     let write = |error: &dyn std::fmt::Display| format!("can't copy the database {shown}: {error}");
+    // A run stopped while this waited for the database writes nothing into
+    // the next run's copies.
+    if stop.load(Ordering::Relaxed) {
+        return Err(write(&"the run was stopped"));
+    }
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(|error| write(&error))?;
     }
@@ -194,7 +244,7 @@ fn escape(path: &str) -> String {
 }
 
 /// Removes the directory at `dir`, if there is one.
-fn remove(dir: &Path) -> io::Result<()> {
+pub(super) fn remove(dir: &Path) -> io::Result<()> {
     match fs::remove_dir_all(dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         removed => removed,

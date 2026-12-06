@@ -22,7 +22,7 @@
 //! paths = ["~/photos"]               # absolute, or under the home
 //! destinations = ["nas:/srv/backups"] # node:path, a restic repository each
 //! excludes = ["*.tmp"]               # optional; restic exclude patterns
-//! hook = "/run/current-system/sw/bin/dump-db" # optional; run before each
+//! hook = "/run/current-system/sw/bin/dump-db" # optional; run before snapshots
 //! sqlite = ["~/.local/share/app/*.db"] # optional; databases copied whole
 //! schedule = "daily"                 # optional; a systemd calendar event
 //! keep = { daily = 30, monthly = 12 } # optional; "forever" keeps a level

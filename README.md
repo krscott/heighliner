@@ -276,14 +276,15 @@ its last `keep` trimmed them, until you forget them on the Receiver (see
 A Receiver needs the password file to do this too.
 
 Status lists as Problems a snapshot that failed twice in a row, with the hook's
-output if the hook failed; a snapshot missing files it couldn't read; a schedule
-systemd can't read; retention that failed on a Receiver; a Backup with no
-Destination on another Node; and a Backup with no recent snapshot on another
-Node, that is, one whose next snapshot is over a day overdue at each of its
-Destinations on other Nodes, or, where it never took one, that failed twice in a
-row. Another Node's Backups are judged as of when its states were last read, so
-a Node that is off doesn't fall behind. A Destination on the Node itself
-guards against deleted or damaged files, but not against losing its disk.
+output if the hook failed; a snapshot missing files, as ones it couldn't read or
+database copies its excludes left out; a schedule systemd can't read; retention
+that failed on a Receiver; a Backup with no Destination on another Node; and a
+Backup with no recent snapshot on another Node, that is, one whose next snapshot
+is over a day overdue at each of its Destinations on other Nodes, or, where it
+never took one, that failed twice in a row. Another Node's Backups are judged as
+of when its states were last read, so a Node that is off doesn't fall behind. A
+Destination on the Node itself guards against deleted or damaged files, but not
+against losing its disk.
 
 A snapshot taken while an app writes its SQLite database may catch the database
 and its write-ahead log out of step. So name the databases in `sqlite`, as glob
@@ -342,17 +343,19 @@ restic finds the repository locked; `--retry-lock 1h` waits for it.
 
 A database named in `sqlite` is restored from its copy, at its real path under
 `<state directory>/sqlite/<name>` (`restic ls` lists them). Dump the copy to a
-file of its own first. Once that has worked, stop the app, delete the
-database's `-wal`, `-shm` and `-journal`, which belong to the database being
-replaced, and copy the dump over the database, which keeps its owner and mode:
+private file first. Once that has worked, stop the app, delete the database's
+`-wal`, `-shm` and `-journal`, which belong to the database being replaced, and
+copy the dump over the database, which keeps its owner and mode:
 
 ```sh
+dump=$(mktemp)
 restic dump --retry-lock 1h latest --tag heighliner-backup=app \
-  /var/lib/heighliner/sqlite/app/home/alice/.local/share/app/app.db >/tmp/app.db
+  /var/lib/heighliner/sqlite/app/home/alice/.local/share/app/app.db >"$dump" &&
+  echo "dumped; stop the app, then replace the database"
 # With the app stopped:
-cd /home/alice/.local/share/app
-rm -f app.db-wal app.db-shm app.db-journal
-cp /tmp/app.db app.db
+cd /home/alice/.local/share/app &&
+  rm -f app.db-wal app.db-shm app.db-journal &&
+  cp "$dump" app.db && rm "$dump"
 ```
 
 Otherwise, as when the Node is gone, run restic on the Receiver as heighliner's

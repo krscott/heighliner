@@ -131,6 +131,24 @@ fn find(patterns: &[AbsPath]) -> Result<(Vec<PathBuf>, BTreeSet<PathBuf>), Strin
     let mut found = Vec::new();
     let mut live = BTreeSet::new();
     for pattern in patterns {
+        // Where glob can't look, it finds nothing, so that is told apart
+        // from nothing being there.
+        let fixed: PathBuf = Path::new(pattern.as_str())
+            .components()
+            .take_while(|part| {
+                let part = part.as_os_str().to_string_lossy();
+                glob::Pattern::escape(&part) == part
+            })
+            .collect();
+        match fs::metadata(&fixed) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "can't look for databases matching {pattern}: {}: {error}",
+                    fixed.display()
+                ));
+            }
+            _ => {}
+        }
         let paths = glob::glob_with(pattern.as_str(), options)
             .map_err(|error| format!("{pattern} isn't a pattern: {error}"))?;
         for path in paths {
@@ -160,15 +178,20 @@ fn find(patterns: &[AbsPath]) -> Result<(Vec<PathBuf>, BTreeSet<PathBuf>), Strin
             if seen.insert((metadata.dev(), metadata.ino())) {
                 found.push(real.clone());
             }
-            live.extend([path, real]);
+            // A link a pattern matched is taken as a link, not the database.
+            if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                live.insert(path);
+            }
+            live.insert(real);
         }
     }
     Ok((found, live))
 }
 
 /// Copies the database at `database` to `to`, as it was at one moment,
-/// and says whether it did: it doesn't if the database is gone. One read transaction is held for the whole copy, so
-/// the copy doesn't start over each time the database's app writes to it.
+/// and says whether it did: it doesn't if the database is gone. One read
+/// transaction is held for the whole copy, so the copy doesn't start over
+/// each time the database's app writes to it.
 fn copy(database: &Path, to: &Path, stop: &AtomicBool) -> Result<bool, String> {
     let shown = database.display();
     let gone = || {

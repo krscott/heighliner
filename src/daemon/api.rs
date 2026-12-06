@@ -185,7 +185,7 @@ pub(super) fn backup_status(
                     }
                     if let Some(missing) = &run.missing {
                         problems.push(format!(
-                            "{backup}'s latest snapshot at {} is missing files it couldn't read: {missing}",
+                            "{backup}'s latest snapshot at {} is missing files: {missing}",
                             shown.destination
                         ));
                     }

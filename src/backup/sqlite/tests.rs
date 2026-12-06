@@ -164,13 +164,22 @@ async fn only_databases_found_are_copied_each_once() {
     assert!(!staged.is_live_file(app.to_str().unwrap()));
     // Its live files are left out by every path it was found at, which a
     // snapshot may meet it by.
-    for alias in [
-        app.join("link.db"),
-        app.join("linked/c.db"),
-        real.join("c.db"),
-    ] {
+    for alias in [app.join("linked/c.db"), real.join("c.db")] {
         assert!(staged.is_live_file(alias.to_str().unwrap()), "{alias:?}");
     }
+    // A link it matched is taken as the link it is.
+    assert!(!staged.is_live_file(app.join("link.db").to_str().unwrap()));
+
+    // Where it can't look, it says so, rather than finding nothing.
+    let locked = dir.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    drop(database(&locked.join("d.db"), 1));
+    fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let error = stage(&[abs(&locked.join("d.db"))], staged_dir.clone())
+        .await
+        .unwrap_err();
+    fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert!(error.contains("can't look for databases"), "{error}");
 
     // Something else matched fails, naming it.
     fs::write(app.join("notes.db"), "not a database").unwrap();

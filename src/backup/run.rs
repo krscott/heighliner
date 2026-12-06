@@ -121,7 +121,8 @@ impl Runner {
             Err(error) => return Err(error),
         };
         // Copies left by a run that was stopped with the daemon.
-        let copies_dir = state_dir.join("sqlite");
+        // Absolute, as restic's ls takes it.
+        let copies_dir = std::path::absolute(state_dir.join("sqlite"))?;
         sqlite::remove(&copies_dir)?;
         Ok(Self {
             password_file,
@@ -333,7 +334,7 @@ impl Runner {
         match &taken {
             Ok(None) => tracing::info!(backup = %name, %destination, "took a snapshot"),
             Ok(Some(missing)) => {
-                tracing::warn!(backup = %name, %destination, %missing, "took a snapshot without files it couldn't read")
+                tracing::warn!(backup = %name, %destination, %missing, "took a snapshot missing files")
             }
             Err(error) => {
                 tracing::warn!(backup = %name, %destination, %error, "couldn't take a snapshot")
@@ -442,6 +443,7 @@ impl Runner {
         // Waiting for the receiver's retention, which locks the repository.
         let mut args = vec![
             "backup",
+            "--json",
             "--retry-lock",
             "1h",
             "--host",
@@ -474,7 +476,7 @@ impl Runner {
             _ => return Err(tail(&output)),
         };
         let left_out = match staged {
-            Some(staged) => self.copies_left_out(&repository, me, &tag, staged).await,
+            Some(staged) => self.copies_left_out(&repository, &output, staged).await,
             None => None,
         };
         Ok(match (missing, left_out) {
@@ -483,43 +485,43 @@ impl Runner {
         })
     }
 
-    /// What of `staged`'s copies the snapshot just taken in `repository`,
-    /// by `me` with `tag`, left out, as its excludes may, if anything.
+    /// What of `staged`'s copies the snapshot in `repository` that
+    /// `backup`, restic's output, says it took left out, as its excludes
+    /// may, if anything.
     async fn copies_left_out(
         &self,
         repository: &str,
-        me: &NodeId,
-        tag: &str,
+        backup: &Output,
         staged: &Staged,
     ) -> Option<String> {
         if staged.copies.is_empty() {
             return None;
         }
+        let unchecked =
+            |why: String| Some(format!("can't check its database copies are in it: {why}"));
+        let Some(snapshot) = String::from_utf8_lossy(&backup.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|line| Some(line.get("snapshot_id")?.as_str()?.to_owned()))
+        else {
+            return unchecked("restic didn't say which snapshot it took".to_owned());
+        };
         let dir = staged.dir.to_string_lossy();
+        // Waiting, as the snapshot did, for the receiver's retention.
         let args = [
             "ls",
             "--json",
-            "latest",
-            "--host",
-            me.as_str(),
-            "--tag",
-            tag,
+            "--recursive",
+            "--retry-lock",
+            "1h",
+            &snapshot,
             "--",
             &dir,
         ];
         let listed = match self.restic(repository, &args).await {
             Ok(listed) if listed.status.success() => listed,
-            Ok(listed) => {
-                return Some(format!(
-                    "can't check its database copies are in it: {}",
-                    tail(&listed)
-                ));
-            }
-            Err(error) => {
-                return Some(format!(
-                    "can't check its database copies are in it: {error}"
-                ));
-            }
+            Ok(listed) => return unchecked(tail(&listed)),
+            Err(error) => return unchecked(error),
         };
         let taken: BTreeSet<String> = String::from_utf8_lossy(&listed.stdout)
             .lines()
@@ -727,18 +729,45 @@ async fn probe(addr: SocketAddr, path: &str) -> Result<bool, String> {
     }
 }
 
-/// The end of what a command wrote, errors last.
+/// The end of what a command wrote, errors last, with restic's JSON
+/// messages as text.
 pub(super) fn tail(output: &Output) -> String {
-    let text = format!(
-        "{}{}",
+    let (stdout, stderr) = (
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr),
     );
+    let text: Vec<String> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter_map(as_text)
+        .collect();
+    let text = text.join("\n");
     let text = text.trim();
     match text.char_indices().rev().nth(KEPT_OUTPUT) {
         Some((start, _)) => format!("…{}", &text[start..]),
         None if text.is_empty() => "it said nothing".to_owned(),
         None => text.to_owned(),
+    }
+}
+
+/// `line`, of a command's output, as text: a restic JSON message as what
+/// it says, or none for one that only reports progress.
+fn as_text(line: &str) -> Option<String> {
+    let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Some(line.to_owned());
+    };
+    let text = |value: Option<&serde_json::Value>| value?.as_str().map(str::to_owned);
+    match text(message.get("message_type")).as_deref() {
+        Some("error") => {
+            let error = text(message.get("error").and_then(|error| error.get("message")))?;
+            Some(match text(message.get("item")) {
+                Some(item) if !error.contains(&item) => format!("{item}: {error}"),
+                _ => error,
+            })
+        }
+        Some("exit_error") => text(message.get("message")),
+        Some(_) => None,
+        None => Some(line.to_owned()),
     }
 }
 
@@ -931,6 +960,9 @@ mod tests {
         // Found, the repository takes another snapshot.
         let fourth = run(vec![nas.clone()]).await;
         assert_eq!(errors(&fourth), [(nas.to_string(), None)]);
+        // Its copy is in it, so it misses nothing.
+        assert_eq!(fourth[&nas].missing, None);
+        assert_eq!(first[&nas].missing, None);
         // Its database copies are gone once the run ends.
         assert!(!state.join("sqlite/docs").exists());
 
@@ -1066,6 +1098,26 @@ mod tests {
         backup.schedule = "monthly".into();
         runner.due(&name, &backup, at).await.unwrap();
         assert!(runner.last_runs()[&name][&nas].next_due.unwrap() > daily);
+    }
+
+    #[test]
+    fn restics_json_messages_read_as_text() {
+        let output = Output {
+            status: std::process::ExitStatus::default(),
+            stdout: br#"{"message_type":"summary","snapshot_id":"ab"}"#.to_vec(),
+            stderr: concat!(
+                r#"{"message_type":"error","error":{"message":"permission denied"},"item":"/a/b"}"#,
+                "\n",
+                r#"{"message_type":"exit_error","code":3,"message":"Warning: at least one source file could not be read"}"#,
+                "\nplain\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        };
+        assert_eq!(
+            tail(&output),
+            "/a/b: permission denied\nWarning: at least one source file could not be read\nplain"
+        );
     }
 
     #[test]

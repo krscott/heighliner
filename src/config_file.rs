@@ -23,6 +23,7 @@
 //! destinations = ["nas:/srv/backups"] # node:path, a restic repository each
 //! excludes = ["*.tmp"]               # optional; restic exclude patterns
 //! hook = "/run/current-system/sw/bin/dump-db" # optional; run before each
+//! sqlite = ["~/.local/share/app/*.db"] # optional; databases copied whole
 //! schedule = "daily"                 # optional; a systemd calendar event
 //! keep = { daily = 30, monthly = 12 } # optional; "forever" keeps a level
 //! ```
@@ -156,6 +157,8 @@ struct BackupDeclaration {
     #[serde(default)]
     excludes: Vec<String>,
     hook: Option<String>,
+    #[serde(default)]
+    sqlite: Vec<String>,
     schedule: Option<String>,
     keep: Option<Keep>,
 }
@@ -257,6 +260,12 @@ impl ConfigFile {
             let mut backup = Backup::new(paths, destinations);
             backup.excludes = declaration.excludes;
             backup.hook = declaration.hook;
+            backup.sqlite = declaration
+                .sqlite
+                .iter()
+                .map(|pattern| self.expand(pattern))
+                .collect::<Result<_, _>>()
+                .map_err(|error| invalid(format!("backups.{key}.sqlite: {error}")))?;
             if let Some(schedule) = declaration.schedule {
                 backup.schedule = schedule;
             }
@@ -540,6 +549,12 @@ fn backup_declaration(backup: &Backup) -> Table {
     }
     if let Some(hook) = &backup.hook {
         table.insert("hook", value(hook.as_str()));
+    }
+    if !backup.sqlite.is_empty() {
+        table.insert(
+            "sqlite",
+            strings(backup.sqlite.iter().map(AbsPath::as_str).collect()),
+        );
     }
     if backup.schedule != crate::backup::DEFAULT_SCHEDULE {
         table.insert("schedule", value(backup.schedule.as_str()));

@@ -68,6 +68,14 @@ fn a_backup_needs_paths_and_destinations() {
     let mut blank = backup.clone();
     blank.hook = Some(String::new());
     assert!(blank.check().is_err());
+    let mut unclosed = backup.clone();
+    unclosed.sqlite = vec![path("/a/[x.db")];
+    assert!(
+        unclosed
+            .check()
+            .unwrap_err()
+            .starts_with("sqlite: /a/[x.db")
+    );
     let mut blank = backup;
     blank.schedule = String::new();
     assert!(blank.check().is_err());

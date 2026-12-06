@@ -27,6 +27,7 @@ pub mod receiver;
 pub mod retention;
 pub mod run;
 pub mod schedule;
+pub mod sqlite;
 
 /// The port Nodes serve the repositories they receive Backups in on,
 /// unless configured otherwise. Every Node must use the same one.
@@ -560,6 +561,11 @@ pub struct Backup {
     /// no snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook: Option<String>,
+    /// SQLite databases, as glob patterns of absolute paths, copied with
+    /// SQLite's online backup after the hook, so that each snapshot takes
+    /// a copy of each as it was at one moment in place of its live files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sqlite: Vec<AbsPath>,
     pub destinations: Vec<Destination>,
     /// When to take a snapshot, as a systemd calendar event.
     #[serde(default = "default_schedule")]
@@ -582,6 +588,7 @@ impl Backup {
             paths,
             excludes: Vec::new(),
             hook: None,
+            sqlite: Vec::new(),
             destinations,
             schedule: default_schedule(),
             keep: Keep::default(),
@@ -626,6 +633,10 @@ impl Backup {
             && (hook.trim().is_empty() || hook.contains('\0'))
         {
             return Err(format!("hook: {hook:?} isn't a command"));
+        }
+        for pattern in &self.sqlite {
+            glob::Pattern::new(pattern.as_str())
+                .map_err(|error| format!("sqlite: {pattern} isn't a pattern: {error}"))?;
         }
         if self.schedule.trim().is_empty() {
             return Err("schedule: it can't be blank".into());

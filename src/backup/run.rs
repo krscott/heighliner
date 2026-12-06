@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 
+use super::sqlite::{self, Staged};
 use super::{Backup, BackupName, Destination, REPOSITORY_MARKER, schedule, snapshot_tag};
 use crate::hlc::Timestamp;
 use crate::model::{AbsPath, NodeId};
@@ -98,6 +99,9 @@ pub struct Runner {
     port: u16,
     state_file: PathBuf,
     cache_dir: PathBuf,
+    /// Where each Backup's database copies are made, in a directory named
+    /// by the Backup, while it runs.
+    copies_dir: PathBuf,
     state: Mutex<State>,
     /// Held while looking for a repository not yet found and making it, so
     /// two Backups sending to one don't both make it.
@@ -116,11 +120,18 @@ impl Runner {
             Err(error) if error.kind() == io::ErrorKind::NotFound => State::default(),
             Err(error) => return Err(error),
         };
+        // Copies left by a run that was stopped with the daemon.
+        let copies_dir = state_dir.join("sqlite");
+        match fs::remove_dir_all(&copies_dir) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
         Ok(Self {
             password_file,
             port,
             state_file,
             cache_dir: state_dir.join("restic-cache"),
+            copies_dir,
             state: Mutex::new(state),
             making: Arc::default(),
         })
@@ -229,7 +240,9 @@ impl Runner {
 
     /// Runs `backup`, named `name`, from this Node, `me`, at `destinations`,
     /// and keeps how it went at each as soon as it's known, so a run
-    /// stopped partway keeps what it took.
+    /// stopped partway keeps what it took. Its hook runs, and its
+    /// databases are copied, once, and only if a destination's receiver
+    /// answers, so a retry at one that is down doesn't redo them.
     pub async fn run(
         &self,
         name: &BackupName,
@@ -239,21 +252,28 @@ impl Runner {
         tailnet: &Tailnet,
     ) -> Runs {
         tracing::info!(backup = %name, "taking a backup's snapshots");
-        let blocked = match &backup.hook {
-            _ if self.password_file.is_none() => {
-                Some("this Node has no restic password file, so it can't take snapshots".to_owned())
-            }
-            Some(hook) => run_hook(hook).await.err(),
-            None => None,
-        };
         let mut tried = Runs::new();
+        let mut answering = Vec::new();
         for destination in destinations {
-            let taken = match &blocked {
-                Some(error) => Err(error.clone()),
-                None => match receiver_address(destination, tailnet, self.port) {
-                    Ok(addr) => self.snapshot_to(addr, destination, name, backup, me).await,
-                    Err(error) => Err(error),
-                },
+            match self.reach(destination, me, tailnet).await {
+                Ok(addr) => answering.push((destination, addr)),
+                Err(error) => {
+                    let run = self.keep(name, destination, Err(error), None);
+                    tried.insert(destination.clone(), run);
+                }
+            }
+        }
+        if answering.is_empty() {
+            return tried;
+        }
+        let prepared = self.prepare(name, backup).await;
+        for (destination, addr) in answering {
+            let taken = match &prepared {
+                Ok(staged) => {
+                    self.snapshot_to(addr, destination, name, backup, me, staged.as_ref())
+                        .await
+                }
+                Err(error) => Err(error.clone()),
             };
             let next_due = match taken {
                 Ok(_) => schedule::next_after(&backup.schedule, Timestamp::now())
@@ -266,6 +286,37 @@ impl Runner {
             tried.insert(destination.clone(), run);
         }
         tried
+    }
+
+    /// Where the receiver of `me`'s repository at `destination` serves
+    /// it, once it answers.
+    async fn reach(
+        &self,
+        destination: &Destination,
+        me: &NodeId,
+        tailnet: &Tailnet,
+    ) -> Result<SocketAddr, String> {
+        if self.password_file.is_none() {
+            return Err(
+                "this Node has no restic password file, so it can't take snapshots".to_owned(),
+            );
+        }
+        let addr = receiver_address(destination, tailnet, self.port)?;
+        probe(addr, repository_of(destination, me)?.path.as_str()).await?;
+        Ok(addr)
+    }
+
+    /// Runs `backup`'s hook, then copies its databases, if it has any,
+    /// for `name`'s snapshots to take.
+    async fn prepare(&self, name: &BackupName, backup: &Backup) -> Result<Option<Staged>, String> {
+        if let Some(hook) = &backup.hook {
+            run_hook(hook).await?;
+        }
+        if backup.sqlite.is_empty() {
+            return Ok(None);
+        }
+        let dir = self.copies_dir.join(name.as_str());
+        sqlite::stage(&backup.sqlite, dir).await.map(Some)
     }
 
     /// Keeps that `name`'s try at `destination` just took a snapshot,
@@ -323,7 +374,8 @@ impl Runner {
 
     /// Takes a snapshot in `me`'s repository at `destination`, served at
     /// `addr`, made first if it doesn't exist and never has, and says what
-    /// it is missing, if anything.
+    /// it is missing, if anything. It takes the copies in `staged` in
+    /// place of their databases' live files.
     async fn snapshot_to(
         &self,
         addr: SocketAddr,
@@ -331,6 +383,7 @@ impl Runner {
         name: &BackupName,
         backup: &Backup,
         me: &NodeId,
+        staged: Option<&Staged>,
     ) -> Result<Option<String>, String> {
         let found = repository_of(destination, me)?;
         let path = found.path.as_str();
@@ -401,8 +454,14 @@ impl Runner {
         for exclude in &backup.excludes {
             args.extend(["--exclude", exclude]);
         }
+        let live = staged.map(Staged::excludes).unwrap_or_default();
+        for exclude in &live {
+            args.extend(["--exclude", exclude]);
+        }
         args.push("--");
         args.extend(backup.paths.iter().map(|path| path.as_str()));
+        let copies = staged.map(|staged| staged.dir.to_string_lossy());
+        args.extend(copies.as_deref());
         let output = self.restic(&repository, &args).await?;
         match output.status.code() {
             Some(0) => Ok(None),
@@ -689,6 +748,13 @@ mod tests {
         }
         fs::write(data.join("notes"), "hello").unwrap();
         fs::write(dest.join("beside"), "kept").unwrap();
+        // A database its app has open, mid-write, with its WAL beside it.
+        let app_db = data.join("app.db");
+        let app = rusqlite::Connection::open(&app_db).unwrap();
+        app.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+            .unwrap();
+        app.execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (7);")
+            .unwrap();
         let password = dir.path().join("password");
         fs::write(&password, "secret").unwrap();
         let dest = abs(&dest);
@@ -716,6 +782,7 @@ mod tests {
         );
         // Past, so only first tries and retries are due.
         backup.schedule = "2000-01-01".into();
+        backup.sqlite = vec![abs(&data.join("*.db"))];
         let (nas, laptop) = (
             backup.destinations[0].clone(),
             backup.destinations[1].clone(),
@@ -769,24 +836,20 @@ mod tests {
             missed.retry_at(),
             Some(missed.at.saturating_add(RETRY_AFTER * 2))
         );
-        // A hook failing on a retry fails only the destinations retried.
+        // A hook failing fails only the destinations tried.
         let mut hooked = backup.clone();
         hooked.hook = Some("false".into());
         let third = runner
-            .run(
-                &name,
-                &hooked,
-                std::slice::from_ref(&laptop),
-                &alpha,
-                &tailnet,
-            )
+            .run(&name, &hooked, std::slice::from_ref(&nas), &alpha, &tailnet)
             .await;
-        assert_eq!(runner.last_runs()[&name][&nas], first[&nas]);
-        let error = third[&laptop].error.as_deref().unwrap();
+        assert_eq!(runner.last_runs()[&name][&laptop], second[&laptop]);
+        let error = third[&nas].error.as_deref().unwrap();
         assert!(error.contains("hook false failed"), "{error}");
-        assert_eq!(third[&laptop].failures, 3);
         // Found, the repository takes another snapshot.
-        run(vec![nas.clone()]).await;
+        let fourth = run(vec![nas.clone()]).await;
+        assert_eq!(errors(&fourth), [(nas.to_string(), None)]);
+        // Its database copies are gone once the run ends.
+        assert!(!state.join("sqlite/docs").exists());
 
         let on_disk = crate::backup::repository(&dest, &alpha);
         let listed = runner
@@ -804,6 +867,28 @@ mod tests {
         let files = runner.restic(&on_disk, &["ls", "latest"]).await.unwrap();
         let files = String::from_utf8_lossy(&files.stdout);
         assert!(files.contains("/notes"), "{files}");
+        // The database's copy is taken, at its path under the copies'
+        // directory, and its live files aren't.
+        let lines: BTreeSet<&str> = files.lines().collect();
+        let app_db = app_db.to_str().unwrap();
+        let copy = format!("{}/sqlite/docs{app_db}", state.display());
+        assert!(lines.contains(copy.as_str()), "{files}");
+        for live in [app_db.to_owned(), format!("{app_db}-wal")] {
+            assert!(Path::new(&live).exists(), "{live}");
+            assert!(!lines.contains(live.as_str()), "{files}");
+        }
+        let dumped = runner
+            .restic(&on_disk, &["dump", "latest", &copy])
+            .await
+            .unwrap();
+        let restored = dir.path().join("restored.db");
+        fs::write(&restored, &dumped.stdout).unwrap();
+        let restored = rusqlite::Connection::open(&restored).unwrap();
+        let n: i64 = restored
+            .query_row("SELECT n FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(n, 7);
+        drop(app);
         assert!(files.contains("/dest/beside"), "{files}");
         assert!(!files.contains(&format!("/dest/{alpha}/config")), "{files}");
 
@@ -915,16 +1000,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failing_hook_takes_no_snapshot() {
+    async fn a_destination_not_answering_runs_no_hook() {
         let dir = tempfile::tempdir().unwrap();
         let password = dir.path().join("password");
         fs::write(&password, "secret").unwrap();
+        // Nothing serves port 1.
         let runner = Runner::open(dir.path(), Some(password), 1).unwrap();
         let mut backup = Backup::new(
             vec![AbsPath::new("/nonexistent").unwrap()],
             vec!["nas:/b".parse().unwrap()],
         );
-        backup.hook = Some("false".into());
+        let (hook, ran) = (dir.path().join("hook"), dir.path().join("ran"));
+        script(&hook, &format!("touch {}\n", ran.display()));
+        backup.hook = Some(hook.to_str().unwrap().into());
+        backup.sqlite = vec![abs(&dir.path().join("*.db"))];
         let tailnet = tailnet();
         let me = tailnet.me().id.clone();
         let name = BackupName::new("docs").unwrap();
@@ -933,7 +1022,9 @@ mod tests {
             .await;
         let run = &runs[&backup.destinations[0]];
         let error = run.error.as_deref().unwrap();
-        assert!(error.contains("hook false failed"), "{error}");
+        assert!(error.contains("can't reach the receiver"), "{error}");
+        assert!(!ran.exists());
+        assert!(!dir.path().join("sqlite").exists());
         // Kept, and read back by the next Runner.
         let reopened = Runner::open(dir.path(), None, 1).unwrap();
         assert_eq!(reopened.last_runs()[&name], runs);

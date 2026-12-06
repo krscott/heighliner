@@ -2,8 +2,8 @@
 //!
 //! Daemons pull each other's records, and the states of each other's
 //! Replicas, ask each other for their Peripherals and to act on them
-//! (ADR-0006), and send edits of a Node's Replicas to that Node
-//! (ADR-0008). `GET /node/hello` says which major
+//! (ADR-0006) and for their TVs (ADR-0009), and send edits of a Node's
+//! Replicas to that Node (ADR-0008). `GET /node/hello` says which major
 //! version of the protocol a Node speaks; every version keeps its
 //! `protocol` and `heighliner` fields. Every other route sits under
 //! `/node/v<major>/`, and Nodes whose majors differ don't exchange records.
@@ -37,6 +37,7 @@ use crate::hlc::Timestamp;
 use crate::http::{self, BoxError};
 use crate::model::{ItemId, NodeId, ReplicaState};
 use crate::record::Store;
+use crate::tv::{Tv, TvName};
 
 /// The major version of the protocol this build speaks.
 pub const MAJOR: u32 = 1;
@@ -99,6 +100,16 @@ pub struct NodePeripherals {
     /// Its Peripherals, or none if it has no Bluetooth adapter that BlueZ
     /// manages.
     pub peripherals: Option<Vec<Paired>>,
+}
+
+/// GET: the TVs the answering Node's config file declares, as
+/// [`NodeTvs`].
+pub const TVS_PATH: &str = "/node/v1/tvs";
+
+/// The answer to `GET` [`TVS_PATH`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeTvs {
+    pub tvs: BTreeMap<TvName, Tv>,
 }
 
 /// What a Node is asked to do with one of its Peripherals. A body is
@@ -331,6 +342,12 @@ pub async fn states(addr: SocketAddr, timeout: Duration) -> Result<NodeStates, E
 /// than Peripherals answers [`Error::Status`] with 404.
 pub async fn peripherals(addr: SocketAddr, timeout: Duration) -> Result<NodePeripherals, Error> {
     get_json(addr, PERIPHERALS_PATH, timeout).await
+}
+
+/// The TVs of the Node at `addr`. A Node whose heighliner is older than
+/// TVs answers [`Error::Status`] with 404.
+pub async fn tvs(addr: SocketAddr, timeout: Duration) -> Result<NodeTvs, Error> {
+    get_json(addr, TVS_PATH, timeout).await
 }
 
 /// Has the Node at `addr` make `edits` to its Replicas. A Node whose

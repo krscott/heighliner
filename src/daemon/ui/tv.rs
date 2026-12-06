@@ -1,0 +1,327 @@
+//! The TV Remote app: a page listing the Fleet's TVs, each linking to its
+//! remote, served by the Node that declares the TV (ADR-0009). The remote's
+//! buttons and typing go over a WebSocket, which `ui/tv.js` keeps, and
+//! which tells the page how the TV's connection stands.
+
+use axum::Router;
+use axum::extract::ws::{self, WebSocket, WebSocketUpgrade};
+use axum::extract::{Extension, Path, State};
+use axum::http::{StatusCode, header};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use maud::{Markup, html};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use super::actions::same_origin;
+use super::bar::{App, Place, icon};
+use super::input::{PING_EVERY, RECHECK_EVERY, SILENCE};
+use super::{Kind, any_page, node_name, node_url, page};
+use crate::api::Status;
+use crate::auth::Recheck;
+use crate::daemon::api::Api;
+use crate::model::NodeId;
+use crate::tailscale::LocalApi;
+use crate::tv::{Action, MAX_TEXT, Tv, TvName};
+
+/// The TV Remote app's page, of the Fleet's TVs.
+pub(super) const PAGE: &str = "/tv";
+
+/// The largest message a page may send: text up to [`MAX_TEXT`]
+/// characters, each at most 12 bytes once escaped.
+const MAX_MESSAGE: usize = 16 * 1024;
+
+/// How many of a page's messages may wait for the TV.
+const QUEUE: usize = 64;
+
+pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
+    Router::new()
+        .route(PAGE, get(list::<T>))
+        .route("/tv/{tv}", get(remote::<T>))
+        .route("/ui/tv.js", get(script))
+        .route(
+            "/ui/tv/{tv}",
+            get(socket::<T>).layer(middleware::from_fn(same_origin)),
+        )
+        .with_state(api)
+}
+
+async fn script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("tv.js"),
+    )
+}
+
+/// The path of the remote of this Node's TV `name`.
+fn remote_path(name: &TvName) -> String {
+    format!("{PAGE}/{name}")
+}
+
+/// Where the remote of `node`'s TV `name` is: on that Node's own UI.
+fn remote_href(status: &Status, port: u16, node: &NodeId, name: &TvName) -> Option<String> {
+    if *node == status.node {
+        return Some(remote_path(name));
+    }
+    let known = status.nodes.iter().find(|known| known.node == *node)?;
+    Some(format!("{}tv/{name}", node_url(known, port)?))
+}
+
+async fn list<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
+    let status = api.status().await;
+    let view = api.fleet_tvs(status.clone()).await;
+    let unknown: Vec<(&str, &str)> = view
+        .nodes
+        .iter()
+        .filter_map(|node| Some((view.node_name(&node.node), node.problem.as_deref()?)))
+        .collect();
+    let main = html! {
+        h1 { "TVs" }
+        p.note {
+            "Smart TVs on the Nodes' LANs. Each is controlled through the Node whose "
+            "config file declares it."
+        }
+        @if view.tvs.is_empty() {
+            p.note {
+                "No Node that could be asked declares a TV. Declare one in its config file:"
+            }
+            pre { "[tvs.living-room]\naddress = \"192.168.1.50\"" }
+        }
+        ul.cards {
+            @for tv in &view.tvs {
+                li.card {
+                    @match remote_href(&status, api.port, &tv.node, &tv.name) {
+                        Some(href) => a href=(href) { (tv.name) },
+                        None => span { (tv.name) },
+                    }
+                    " "
+                    span.note { "on " (view.node_name(&tv.node)) " · " (tv.tv.address) }
+                }
+            }
+        }
+        @if !unknown.is_empty() {
+            h2 { "Nodes not shown" }
+            ul {
+                @for (name, problem) in &unknown { li { (name) " " (problem) } }
+            }
+        }
+    };
+    page(
+        &status,
+        &api.here(),
+        Place::app(App::Tv),
+        "TV Remote",
+        StatusCode::OK,
+        main,
+    )
+}
+
+/// A button that presses `button` on the TV, labelled `label`.
+fn press(button: &str, label: Markup, title: &str) -> Markup {
+    html! { button type="button" data-press=(button) title=(title) aria-label=(title) { (label) } }
+}
+
+/// The paths of the buttons' icons, on a 24-unit square, drawn by
+/// [`icon`] the same in every font.
+const UP: &[&str] = &["M12 19V5", "M5 12l7-7 7 7"];
+const DOWN: &[&str] = &["M12 5v14", "M19 12l-7 7-7-7"];
+const LEFT: &[&str] = &["M19 12H5", "M12 19l-7-7 7-7"];
+const RIGHT: &[&str] = &["M5 12h14", "M12 5l7 7-7 7"];
+const REWIND: &[&str] = &["M11 19l-9-7 9-7z", "M22 19l-9-7 9-7z"];
+const PLAY: &[&str] = &["M6 3l14 9-14 9z"];
+const PAUSE: &[&str] = &["M6 4h4v16H6z", "M14 4h4v16h-4z"];
+const FAST_FORWARD: &[&str] = &["M13 19l9-7-9-7z", "M2 19l9-7-9-7z"];
+
+/// The remote: the TV's state, power, the arrows around OK, the other
+/// buttons, its inputs, and a field to type into the TV's.
+fn controls(name: &TvName) -> Markup {
+    html! {
+        section.tv-remote data-socket={ "/ui/tv/" (name) } data-max-text=(MAX_TEXT) {
+            noscript { p.callout { "The TV Remote needs JavaScript." } }
+            div.tv-status {
+                p.tv-state role="status" { "Connecting to the TV…" }
+            }
+            div.keys {
+                button type="button" data-power="on" aria-pressed="false" { "On" }
+                button type="button" data-power="off" aria-pressed="false" { "Off" }
+            }
+            div.dpad {
+                (press("up", icon(UP), "Up"))
+                (press("left", icon(LEFT), "Left"))
+                (press("ok", html! { "OK" }, "OK"))
+                (press("right", icon(RIGHT), "Right"))
+                (press("down", icon(DOWN), "Down"))
+            }
+            div.keys {
+                (press("back", html! { "Back" }, "Back"))
+                (press("home", html! { "Home" }, "Home"))
+                (press("menu", html! { "Settings" }, "Settings"))
+            }
+            div.keys {
+                (press("volume-down", html! { "Vol −" }, "Volume down"))
+                (press("mute", html! { "Mute" }, "Mute"))
+                (press("volume-up", html! { "Vol +" }, "Volume up"))
+            }
+            div.keys {
+                (press("rewind", icon(REWIND), "Rewind"))
+                (press("play", icon(PLAY), "Play"))
+                (press("pause", icon(PAUSE), "Pause"))
+                (press("fast-forward", icon(FAST_FORWARD), "Fast-forward"))
+            }
+            div.keys.inputs aria-label="Inputs" {}
+            input.typing type="text" enterkeyhint="send" placeholder="Type into the TV's text field"
+                aria-label="Type into the TV's text field"
+                autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false";
+        }
+    }
+}
+
+async fn remote<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Path(tv): Path<String>,
+) -> Response {
+    let status = api.status().await;
+    let path = format!("{PAGE}/{tv}");
+    let place = Place::within(&path, PAGE);
+    match api.own_tv(&tv).await {
+        Ok((name, _)) => any_page(
+            &status,
+            &api.here(),
+            place,
+            &format!("{name} · TV Remote"),
+            StatusCode::OK,
+            Kind::Remote,
+            controls(&name),
+        ),
+        Err(refusal) => {
+            let main = html! {
+                h1 { "No TV " (tv) " on " (node_name(&status, &status.node)) }
+                p.callout { (refusal.1) }
+                p { a href=(PAGE) { "The Fleet's TVs" } }
+            };
+            page(&status, &api.here(), place, "TV Remote", refusal.0, main)
+        }
+    }
+}
+
+async fn socket<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Extension(recheck): Extension<Recheck<T>>,
+    Path(tv): Path<String>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let (name, tv) = match api.own_tv(&tv).await {
+        Ok(found) => found,
+        Err(refusal) => return refusal.into_response(),
+    };
+    upgrade
+        .max_message_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| serve(socket, api, name, tv, recheck))
+}
+
+/// Keeps the TV connected while the page is, telling the page how its
+/// connection stands, and carries out each [`Action`] the page sends, one
+/// JSON object per message, in turn, answering one it can't with
+/// `{"refused": "why"}`, until the page goes away, its caller may no
+/// longer send them, or this Node's config file no longer declares the TV
+/// as it did.
+async fn serve<T: LocalApi + Clone>(
+    mut socket: WebSocket,
+    api: Api<T>,
+    name: TvName,
+    tv: Tv,
+    recheck: Recheck<T>,
+) {
+    let mut watcher = api.tvs.watch(&name, &tv);
+    let declared = || api.own_tvs().get(&name) == Some(&tv);
+    // Actions are carried out in order, apart from the socket, so that it
+    // keeps answering while the TV takes its time, as when coming on.
+    let (queue, mut queued) = mpsc::channel::<Action>(QUEUE);
+    let (refuse, mut refusals) = mpsc::unbounded_channel::<String>();
+    let worker = {
+        let (api, name, tv) = (api.clone(), name.clone(), tv.clone());
+        tokio::spawn(async move {
+            while let Some(action) = queued.recv().await {
+                // One queued before the declaration changed is dropped,
+                // and the socket closes at its next check.
+                if api.own_tvs().get(&name) != Some(&tv) {
+                    continue;
+                }
+                if let Err(refused) = api.tvs.act(&name, &tv, action).await {
+                    let _ = refuse.send(refused.to_string());
+                }
+            }
+        })
+    };
+    let mut pings = tokio::time::interval(PING_EVERY);
+    let revoked = async {
+        let mut rechecks = tokio::time::interval_at(Instant::now() + RECHECK_EVERY, RECHECK_EVERY);
+        loop {
+            rechecks.tick().await;
+            if let Err(denied) = recheck.authorize().await {
+                break denied;
+            }
+        }
+    };
+    tokio::pin!(revoked);
+    let mut deadline = Instant::now() + SILENCE;
+    let mut state = Some(serde_json::to_string(watcher.state()).expect("states serialize"));
+    loop {
+        if let Some(said) = state.take()
+            && socket.send(ws::Message::Text(said.into())).await.is_err()
+        {
+            break;
+        }
+        let message = tokio::select! {
+            received = socket.recv() => match received {
+                Some(Ok(message)) => message,
+                Some(Err(_)) | None => break,
+            },
+            changed = watcher.changed() => {
+                state = Some(serde_json::to_string(changed).expect("states serialize"));
+                continue;
+            }
+            Some(refused) = refusals.recv() => {
+                let answer = serde_json::json!({ "refused": refused }).to_string();
+                if socket.send(ws::Message::Text(answer.into())).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            _ = pings.tick() => {
+                // The page reconnects, and is told if the TV is gone.
+                if !declared() || socket.send(ws::Message::Ping(Default::default())).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            denied = &mut revoked => {
+                tracing::warn!(%denied, "closing a TV page whose caller is no longer authorized");
+                break;
+            }
+            () = tokio::time::sleep_until(deadline) => break,
+        };
+        deadline = Instant::now() + SILENCE;
+        let refused = match message {
+            ws::Message::Text(_) if !declared() => break,
+            ws::Message::Text(text) => match serde_json::from_str(text.as_str()) {
+                Ok(action) => queue
+                    .try_send(action)
+                    .err()
+                    .map(|_| "the TV is busy; try again in a moment".to_owned()),
+                Err(error) => Some(format!("can't read the message: {error}")),
+            },
+            ws::Message::Binary(_) => Some("messages must be text".to_owned()),
+            ws::Message::Close(_) => break,
+            ws::Message::Ping(_) | ws::Message::Pong(_) => None,
+        };
+        if let Some(refused) = refused {
+            let answer = serde_json::json!({ "refused": refused }).to_string();
+            if socket.send(ws::Message::Text(answer.into())).await.is_err() {
+                break;
+            }
+        }
+    }
+    worker.abort();
+}

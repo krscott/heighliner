@@ -8,6 +8,7 @@ use std::num::NonZeroU32;
 
 use heighliner::daemon::{self, DEFAULT_PORT};
 use heighliner::tailscale::{self, DEFAULT_SOCKET};
+use heighliner::tv::{Action, Button, TvName};
 use heighliner::{api, cli};
 
 /// A control plane for a Tailscale fleet: keeps directories replicated with
@@ -139,6 +140,15 @@ enum Command {
         #[command(subcommand)]
         action: Option<PeripheralCommand>,
     },
+    /// List the Fleet's TVs, or control one this Node's config file
+    /// declares, or another Node's with --on; a TV named alone lists its
+    /// inputs. The first use of a TV has it ask to be paired.
+    Tv {
+        /// The TV, by its name in its Node's config file.
+        name: Option<String>,
+        #[command(subcommand)]
+        action: Option<TvCommand>,
+    },
     /// Open this Node's web UI, or another's with --on, in a browser.
     Ui,
     /// Leave the Fleet: no Node syncs with this one any more. Its replicas
@@ -193,6 +203,28 @@ enum PeripheralCommand {
     },
     /// Give a Peripheral one of the names its Nodes give it, on all of them.
     Name { peripheral: String, alias: String },
+}
+
+#[derive(Subcommand)]
+enum TvCommand {
+    /// Turn it on with Wake-on-LAN, and wait for it to answer.
+    On,
+    /// Turn it off.
+    Off,
+    /// Press buttons on its remote, in order.
+    Press {
+        #[arg(required = true)]
+        buttons: Vec<Button>,
+    },
+    /// List its inputs, or switch to one by its ID.
+    Input { id: Option<String> },
+    /// Type into the text field its on-screen keyboard is open for.
+    Type {
+        text: String,
+        /// Press Enter after.
+        #[arg(long)]
+        enter: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -384,6 +416,39 @@ async fn run_command(
                     }
                 })
         }
+        Command::Tv {
+            name: None,
+            action: None,
+        } => client.tvs().await.map(|view| {
+            print!("{}", cli::format_tvs(&view));
+        }),
+        Command::Tv { name: None, .. } => {
+            return Err("name the TV: heighliner tv <name> <command>".into());
+        }
+        Command::Tv {
+            name: Some(name),
+            action,
+        } => {
+            let name = TvName::new(name)?;
+            let action = match action {
+                None | Some(TvCommand::Input { id: None }) => {
+                    let inputs = waiting_for_tv(client.tv_inputs(&name)).await;
+                    return inputs
+                        .map(|inputs| print!("{}", cli::format_inputs(&inputs)))
+                        .map_err(|error| error.to_string());
+                }
+                Some(TvCommand::On) => Action::On,
+                Some(TvCommand::Off) => Action::Off,
+                Some(TvCommand::Press { buttons }) => Action::Press { buttons },
+                Some(TvCommand::Input { id: Some(id) }) => Action::Input { id },
+                Some(TvCommand::Type { text, enter }) => Action::Text {
+                    delete: 0,
+                    text,
+                    enter,
+                },
+            };
+            waiting_for_tv(client.act_on_tv(&name, &action)).await
+        }
         Command::Ui => match client.status().await {
             Ok(_) => {
                 let url = client.url();
@@ -402,6 +467,18 @@ async fn run_command(
         }),
     };
     done.map_err(|error| error.to_string())
+}
+
+/// Waits for `request` to a TV, saying, if it takes a while, that the TV
+/// may be waiting for its pairing prompt to be accepted.
+async fn waiting_for_tv<R>(request: impl Future<Output = R>) -> R {
+    tokio::pin!(request);
+    tokio::select! {
+        done = &mut request => return done,
+        () = tokio::time::sleep(Duration::from_secs(3)) => {}
+    }
+    eprintln!("heighliner: waiting for the TV; if it shows a prompt to pair, accept it");
+    request.await
 }
 
 /// Opens `url` in the desktop's browser, and says whether that worked.

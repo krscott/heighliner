@@ -18,6 +18,7 @@ use crate::backup::run::DestinationRun;
 use crate::bluetooth::Address;
 use crate::hlc::Timestamp;
 use crate::model::{AbsPath, Direction, ItemId, NodeId, ReplicaState, Role};
+use crate::tv::{Tv, TvName};
 
 /// `path`, absolute, with `.` and empty components dropped. A `..` is
 /// kept, since resolving it by name alone would be wrong after a symlink;
@@ -505,6 +506,59 @@ pub enum PeripheralAction {
     Name {
         alias: String,
     },
+}
+
+/// The Fleet's TVs: GET lists them, as [`FleetTvs`].
+pub const TVS: &str = "/api/v1/tvs";
+
+/// One of the answering Node's TVs: POST a [`crate::tv::Action`] to act on
+/// it.
+pub fn tv(name: &TvName) -> String {
+    format!("{TVS}/{name}")
+}
+
+/// One of the answering Node's TVs' inputs: GET lists them, as a list of
+/// [`crate::tv::Input`].
+pub fn tv_inputs(name: &TvName) -> String {
+    format!("{TVS}/{name}/inputs")
+}
+
+/// The TVs declared by the Nodes that could be asked, and what each Node
+/// answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetTvs {
+    /// The Fleet's Nodes, the answering one first.
+    pub nodes: Vec<TvNode>,
+    /// Their TVs, by Node in the order of `nodes`, then by name.
+    pub tvs: Vec<FleetTv>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvNode {
+    pub node: NodeId,
+    /// Its machine name, if the Node is on the tailnet.
+    pub name: Option<String>,
+    /// Why its TVs aren't known, if they aren't.
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetTv {
+    /// The Node that declares it, through which it is reached.
+    pub node: NodeId,
+    pub name: TvName,
+    pub tv: Tv,
+}
+
+impl FleetTvs {
+    /// `node`'s machine name, or its node ID.
+    pub fn node_name<'a>(&'a self, node: &'a NodeId) -> &'a str {
+        self.nodes
+            .iter()
+            .find(|known| known.node == *node)
+            .and_then(|known| known.name.as_deref())
+            .unwrap_or(node.as_str())
+    }
 }
 
 /// An action that was carried out, with what went wrong along the way

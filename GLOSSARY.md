@@ -2,8 +2,8 @@
 
 Heighliner is a control plane for the user's Tailscale fleet. It keeps data
 replicated between nodes, continuing to work while LANs are cut off from each
-other, moves Bluetooth peripherals between them, and lets the UI act as a
-node's keyboard and pointer.
+other, moves Bluetooth peripherals between them, lets the UI act as a node's
+keyboard and pointer, and controls TVs on the nodes' LANs.
 
 ## Fleet
 
@@ -110,6 +110,14 @@ Keyboard and pointer input sent from the UI to a Node, as if from devices
 plugged into it.
 _Avoid_: Remote control, remote desktop (implies the screen), KVM, virtual keyboard
 
+## TVs
+
+**TV**:
+A smart TV on a Node's LAN, declared in that Node's config file, which the
+Node controls on the UI's and CLI's behalf. It is not on the tailnet and is
+not a Node.
+_Avoid_: Display, screen, device, Peripheral (a Peripheral is Bluetooth)
+
 ## Relationships
 
 - An **Item** has one or more **Replicas**; each **Replica** is on exactly one **Node** and has exactly one **Role**.
@@ -125,3 +133,4 @@ _Avoid_: Remote control, remote desktop (implies the screen), KVM, virtual keybo
 - A **Peripheral** can be handed off only to a **Node** it is paired with; a **Handoff** leaves it connected to that **Node** alone.
 - A **Peripheral** may have a different name on each **Node** until one name is chosen for all of them.
 - A **Node** takes **Remote Input** only once it is enabled on that **Node**.
+- A **TV** is reached only through the **Node** whose config file declares it.

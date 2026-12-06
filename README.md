@@ -5,8 +5,9 @@
 A control plane for your Tailscale fleet. It tracks directories across the fleet
 and keeps them replicated with Syncthing, moves Bluetooth Peripherals, such
 as a headset, from one Node to another, and turns your phone into a Node's
-touchpad and keyboard. See [GLOSSARY.md](GLOSSARY.md) for the vocabulary
-and [docs/adr](docs/adr) for the foundational decisions.
+touchpad and keyboard, or into the remote of a TV on a Node's LAN. See
+[GLOSSARY.md](GLOSSARY.md) for the vocabulary and [docs/adr](docs/adr) for the
+foundational decisions.
 
 Each Node runs a heighliner daemon and a Syncthing instance that heighliner
 configures completely. Each Node declares its Replicas in a config file of its
@@ -90,6 +91,10 @@ heighliner untrack docs                       # Stop syncing everywhere; files s
 heighliner peripherals                        # Each Node's Bluetooth Peripherals
 heighliner peripherals handoff headset desk   # Connect it on desk, off the others
 heighliner peripherals pair headset tv        # Pair it with tv; in pairing mode
+heighliner tv                                 # The TVs the Nodes declare
+heighliner --on media tv den press home ok    # Press buttons on media's TV den
+heighliner tv den                             # List its inputs
+heighliner tv den input HDMI_2                # Or on, off, type "text" --enter
 heighliner ui                                 # Open the web UI
 ```
 
@@ -102,7 +107,8 @@ The web UI does everything the CLI does. Open it from any of your devices,
 including a phone, at `http://<node>.<tailnet>.ts.net:7130/` or the Node's
 Tailscale IP. The short MagicDNS name isn't accepted. Its Apps sidebar
 holds Home, with the Nodes and anything needing your attention; Data, with the
-Items, Backups and Data Conflicts; Peripherals; and KB/M, for Remote Input.
+Items, Backups and Data Conflicts; Peripherals; KB/M, for Remote Input; and
+TV Remote.
 
 Remote Input turns the web UI into a touchpad and keyboard for a Node, such as
 a media PC across the room; you watch its screen, not the page. Turn it on for
@@ -123,6 +129,30 @@ page's connection drops. The option gives only heighliner's service
 devices, a program on the media PC included, can then type into any
 session on the Node, the login screen included.
 
+The TV Remote controls a smart TV on a Node's LAN, through that Node: its
+buttons, its inputs, turning it on and off, and typing into its text fields.
+Only LG webOS TVs are supported. Declare each TV in the Node's
+[config file](#config-file), at an IPv4 address reserved for it, and on NixOS
+open its network to the daemon:
+
+```toml
+[tvs.den]
+address = "192.168.1.50"
+```
+
+```nix
+services.heighliner.tvNetworks = [ "192.168.1.0/24" ];
+```
+
+The first time the TV is used, it shows a prompt to let heighliner control
+it; accept it within a minute. The key the TV gives is kept in the Node's
+state directory, `tvs.json`, which lets anything holding it control the TV.
+Turning the TV on sends Wake-on-LAN, so it works only once heighliner has
+reached the TV, to learn its MAC address, and with the TV's "TV On With
+Mobile" setting on ("LG Connect Apps" on older TVs). Typing reaches the TV
+only while its own on-screen keyboard is open; apps that draw their own
+ignore it. On a computer, the keyboard's arrows and Enter press the remote's.
+
 A Peripheral is named by its Bluetooth address or by any Node's name for it.
 Pairing works only for a Peripheral another Node already has paired, and only
 for one that needs no PIN or passkey, such as a headset. Each Node's daemon
@@ -137,7 +167,7 @@ each Replica's `.stversions`, and the other side of each Data Conflict in its
 
 ## Config file
 
-Each Node's Replicas and [Backups](#backups) are declared in its config file,
+Each Node's Replicas, [Backups](#backups) and TVs are declared in its config file,
 TOML at `services.heighliner.configFile` (`/var/lib/heighliner/config.toml` by
 default). It's the source of truth for them: the daemon rereads
 it when it changes, and the CLI and web UI edit it, on any Node, by asking the
@@ -154,6 +184,8 @@ paused = true            # optional
 retention_days = 90      # optional; the Retention Window otherwise
 adopt = true             # optional; may start where files already are
 ```
+
+TVs are declared only by hand, each by its name, as `[tvs.den]` above.
 
 An Item's name, excludes and retention come from its Replicas, and its
 direction from their roles: one-way with one `source` and the rest `mirror`,

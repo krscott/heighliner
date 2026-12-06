@@ -685,6 +685,167 @@ form.stack button {
   font-size: 1rem;
 }
 
+/* A TV's remote fills the screen under the bar. */
+[data-kind="remote"] {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+[data-kind="remote"] main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+/* A TV's remote: its state, then rows of buttons around the arrows, then
+   its inputs and the field to type into the TV's, in the middle of a screen
+   taller than its square buttons need. */
+.tv-remote {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 0.5rem;
+  width: 100%;
+  max-width: 26rem;
+  margin: 0 auto;
+  container-type: inline-size;
+}
+
+/* Always two lines tall, whatever it says or if nothing, so that the
+   buttons stay put. */
+.tv-status {
+  flex: none;
+  height: 3em;
+  position: relative;
+}
+
+/* Longer text is cut short, and tapped, opens over the buttons. */
+.tv-state {
+  position: absolute;
+  inset: 0 0 auto;
+  margin: 0;
+  max-height: 3em;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.tv-state.cut {
+  cursor: pointer;
+}
+
+.tv-state.open {
+  z-index: 1;
+  max-height: none;
+  display: block;
+  margin: 0 -0.5rem;
+  padding: 0 0.5rem 0.5rem;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  box-shadow: 0 0.25rem 1rem rgb(0 0 0 / 0.2);
+}
+
+.tv-remote[data-tv="off"] .tv-state,
+.tv-remote[data-tv="pairing"] .tv-state {
+  color: var(--warn);
+}
+
+.tv-remote .keys button {
+  min-height: 2.75rem;
+}
+
+/* On a tall screen the rows of buttons share its height, each button
+   growing up to square: as tall as it is wide, its row's width shared by
+   its `--keys` buttons. */
+.tv-remote .keys {
+  --keys: 1;
+  flex: 1 1 2.75rem;
+  max-height: calc((100cqi - (var(--keys) - 1) * 0.4rem) / var(--keys));
+}
+
+.tv-remote .keys:has(> :nth-child(2)) {
+  --keys: 2;
+}
+
+.tv-remote .keys:has(> :nth-child(3)) {
+  --keys: 3;
+}
+
+.tv-remote .keys:has(> :nth-child(4)) {
+  --keys: 4;
+}
+
+/* An icon sits in the middle of its button, as its text would. */
+.tv-remote [data-press] .icon {
+  margin: 0 auto;
+}
+
+/* The arrows around OK, as on a remote, three rows of buttons growing as
+   the others do, up to square. */
+.dpad {
+  flex: 3 1 calc(3 * 3.5rem + 0.8rem);
+  max-height: 100cqi;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: repeat(3, minmax(3.5rem, 1fr));
+  grid-template-areas:
+    ". up ."
+    "left ok right"
+    ". down .";
+  gap: 0.4rem;
+}
+
+.dpad button {
+  min-height: 3.5rem;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.dpad [data-press="up"] {
+  grid-area: up;
+}
+
+.dpad [data-press="left"] {
+  grid-area: left;
+}
+
+.dpad [data-press="ok"] {
+  grid-area: ok;
+}
+
+.dpad [data-press="right"] {
+  grid-area: right;
+}
+
+.dpad [data-press="down"] {
+  grid-area: down;
+}
+
+/* However many inputs the TV has, they wrap rather than shrink or grow. */
+.tv-remote .keys.inputs {
+  flex: none;
+  max-height: none;
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.inputs button {
+  flex: 1 0 6rem;
+}
+
+.inputs button.unplugged {
+  color: var(--muted);
+}
+
 /* Five keys to a row fit their labels on the narrowest phones. */
 @media (max-width: 22.5rem) {
   .keys button {

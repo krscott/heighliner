@@ -115,6 +115,36 @@ destinations = ["nas:/srv/backups"]
 }
 
 #[test]
+fn reads_the_tvs_it_declares_and_keeps_them_through_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        "[tvs.living-room]\naddress = \"192.168.1.50\"\n\n[tvs.den]\naddress = \"192.168.1.51\"\n",
+    )
+    .unwrap();
+    let config = file(&path);
+    let tvs = BTreeMap::from([
+        (
+            TvName::new("den").unwrap(),
+            Tv {
+                address: "192.168.1.51".parse().unwrap(),
+            },
+        ),
+        (
+            TvName::new("living-room").unwrap(),
+            Tv {
+                address: "192.168.1.50".parse().unwrap(),
+            },
+        ),
+    ]);
+    let text = config.read().unwrap().unwrap();
+    assert_eq!(config.parse(&text).unwrap().tvs, tvs);
+    let declared = edit(&config, &[(ITEM, Change::Add(peer("/home/alice/docs")))]).unwrap();
+    assert_eq!(declared.tvs, tvs);
+}
+
+#[test]
 fn a_missing_file_reads_as_none_and_declares_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let config = file(&dir.path().join("config.toml"));
@@ -166,6 +196,19 @@ fn mistakes_are_refused_saying_where() {
             "must be an item ID, a lowercase UUID",
         ),
         ("[backup]\n".to_owned(), "backup"),
+        (
+            "[tvs.\"Living Room\"]\naddress = \"192.168.1.50\"\n".to_owned(),
+            "tvs.Living Room: \"Living Room\" isn't a TV name",
+        ),
+        (
+            "[tvs.tv]\naddress = \"tv.lan\"\n".to_owned(),
+            "tvs.tv.address: \"tv.lan\" isn't an IPv4 address",
+        ),
+        (
+            "[tvs.tv]\naddress = \"fd00::2\"\n".to_owned(),
+            "tvs.tv.address: \"fd00::2\" isn't an IPv4 address",
+        ),
+        ("[tvs.tv]\naddress = \"10.0.0.2\"\nmac = \"x\"\n".to_owned(), "mac"),
         ("replicas = 1".to_owned(), "replicas"),
         (
             "[backups.Docs]\npaths = [\"/x\"]\ndestinations = [\"nas:/b\"]\n".to_owned(),
@@ -329,6 +372,7 @@ fn a_new_file_holds_every_setting_and_reads_back() {
     let declared = Declared {
         replicas: BTreeMap::from([(ITEM, replica)]),
         backups: BTreeMap::from([(BackupName::new("x").unwrap(), backup)]),
+        tvs: BTreeMap::new(),
     };
     config.create(&declared).unwrap();
     let text = config.read().unwrap().unwrap();

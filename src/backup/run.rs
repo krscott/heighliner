@@ -317,7 +317,8 @@ impl Runner {
     }
 
     /// Runs `backup`'s hook, then copies its databases, if it has any,
-    /// for `name`'s snapshots to take.
+    /// and works out what `name`'s snapshots take, failing if that's
+    /// nothing.
     async fn prepare(&self, name: &BackupName, backup: &Backup) -> Result<Prepared, String> {
         if let Some(hook) = &backup.hook {
             run_hook(hook).await?;

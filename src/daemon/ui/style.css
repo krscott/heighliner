@@ -373,6 +373,10 @@ form.stack button {
   margin-left: auto;
 }
 
+.bar .peripherals[data-unavailable] {
+  color: var(--muted);
+}
+
 .icon {
   display: block;
   width: 1.25rem;

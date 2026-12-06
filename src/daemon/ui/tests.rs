@@ -160,9 +160,18 @@ fn the_bar_names_the_peripherals_connected() {
         unknown.contains("<span class=\"label\">Back</span>"),
         "{unknown}"
     );
-    assert!(unknown.contains("title=\"Peripherals\"><svg"), "{unknown}");
+    // Unknown, as when this Node has no adapter: muted, still opening the
+    // menu, which says why.
     assert!(
-        unknown.contains("<span class=\"label\">Peripherals</span>"),
+        unknown.contains("data-unavailable popovertarget=\"peripherals\""),
+        "{unknown}"
+    );
+    assert!(
+        unknown.contains("title=\"Peripherals: unavailable on this Node\"><svg"),
+        "{unknown}"
+    );
+    assert!(
+        unknown.contains("<span class=\"label\">(unavailable)</span>"),
         "{unknown}"
     );
 
@@ -235,7 +244,10 @@ fn the_peripheral_menu_names_those_connected_here_only_as_read() {
     };
     let menu = bar::peripheral_menu_contents(&view(failed, Vec::new()), &me).into_string();
     assert!(
-        menu.contains("<span id=\"connected-here\" hidden title=\"Peripherals\">"),
+        menu.contains(
+            "<span id=\"connected-here\" hidden data-unavailable \
+             title=\"Peripherals: unavailable on this Node\">"
+        ),
         "{menu}"
     );
     assert!(menu.contains("didn't answer in time"), "{menu}");

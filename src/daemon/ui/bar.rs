@@ -138,13 +138,19 @@ impl Connected {
         Self(None)
     }
 
+    /// Whether this Node's Bluetooth is unavailable, which the button
+    /// shows muted, though its menu still says why.
+    fn unavailable(&self) -> bool {
+        self.0.is_none()
+    }
+
     /// The Peripherals button's label: the first alphabetically, which
     /// gives way on a crowded bar, and how many more are connected.
     fn label(&self) -> Markup {
         html! {
             span.label {
                 @match self.0.as_deref() {
-                    None => "Peripherals",
+                    None => "(unavailable)",
                     Some([]) => "(none)",
                     Some([first, more @ ..]) => {
                         span.first { (first) }
@@ -158,7 +164,7 @@ impl Connected {
     /// The Peripherals button's title, naming every one connected.
     fn title(&self) -> String {
         match self.0.as_deref() {
-            None => "Peripherals".to_owned(),
+            None => "Peripherals: unavailable on this Node".to_owned(),
             Some([]) => "Peripherals: none connected".to_owned(),
             Some(aliases) => format!("Peripherals: {} connected", aliases.join(", ")),
         }
@@ -279,6 +285,7 @@ pub(super) fn bar(status: &Status, here: &Here, place: Place) -> Markup {
                 span.lost { (icon(CROSS)) span.label { "Lost" } }
             }
             button #peripherals-button .icon-button.peripherals type="button"
+                data-unavailable[here.connected.unavailable()]
                 popovertarget="peripherals" title=(here.connected.title()) {
                 (icon(BLUETOOTH)) (here.connected.label())
             }
@@ -383,7 +390,8 @@ pub(super) fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Marku
         )
     };
     html! {
-        span #connected-here hidden title=(connected.title()) { (connected.label()) }
+        span #connected-here hidden data-unavailable[connected.unavailable()]
+            title=(connected.title()) { (connected.label()) }
         @if let Some(problem) = problem {
             p.note { "This Node " (problem) "." }
         } @else if here.is_empty() {

@@ -20,6 +20,7 @@
   const peripheralsButton = document.getElementById("peripherals-button");
   function nameConnected(from) {
     peripheralsButton.title = from.title;
+    peripheralsButton.toggleAttribute("data-unavailable", from.hasAttribute("data-unavailable"));
     peripheralsButton.querySelector(".label").innerHTML = from.querySelector(".label").innerHTML;
   }
 

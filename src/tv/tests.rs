@@ -275,10 +275,11 @@ async fn turning_on_one_in_standby_learns_its_mac_and_wakes_it() {
     .unwrap();
     let tvs = Tvs::plain(f.state_dir.path(), f.tv.addr.port());
     let turning_on = tvs.act(&f.name, &f.declared, Action::On);
+    // It comes on only once found in standby, so On has to wake it.
+    let mut watcher = tvs.watch(&f.name, &f.declared);
     let waking = async {
-        while tvs.pairings.get(&f.name).macs.is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        while !matches!(watcher.changed().await, TvState::Off { why } if why == IN_STANDBY) {}
+        assert!(!tvs.pairings.get(&f.name).macs.is_empty());
         f.tv.screen().standby = false;
     };
     let (turned_on, ()) = tokio::time::timeout(WAIT, async { tokio::join!(turning_on, waking) })

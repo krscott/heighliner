@@ -37,10 +37,11 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
 fn refusal(error: tv::Error) -> Refusal {
     use tv::Error;
     let status = match &error {
-        Error::NoMac(_) => StatusCode::CONFLICT,
         Error::TooLong => StatusCode::BAD_REQUEST,
         Error::Wake(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        Error::Unreachable(_) | Error::Failed(_) | Error::DidNotWake(_) => StatusCode::BAD_GATEWAY,
+        Error::Unreachable(_) | Error::NoMac(_) | Error::Failed(_) | Error::DidNotWake(_) => {
+            StatusCode::BAD_GATEWAY
+        }
     };
     Refusal(status, error.to_string())
 }

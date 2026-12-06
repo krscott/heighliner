@@ -275,7 +275,7 @@ impl fmt::Display for Error {
             Self::Failed(error) => error.fmt(f),
             Self::NoMac(why) => write!(
                 f,
-                "{why}, and it can't be turned on until heighliner has reached it, on or in standby, to learn its MAC address"
+                "can't turn the TV on: its MAC address isn't known yet, and heighliner learns it by reaching the TV, which failed: {why}"
             ),
             Self::Wake(why) => write!(f, "can't send the Wake-on-LAN packet: {why}"),
             Self::DidNotWake(why) => write!(
@@ -509,7 +509,8 @@ impl Tvs {
     }
 
     /// Wakes the TV with Wake-on-LAN, then waits for it to answer. With its
-    /// MAC addresses not known yet, it can only be found already on.
+    /// MAC addresses not known yet, it first reaches the TV, on or in
+    /// standby, to learn them.
     async fn turn_on(&self, name: &TvName, tv: &Tv) -> Result<(), Error> {
         let session = self.session(name, tv);
         // Held, so the session keeps trying until the TV answers.
@@ -521,7 +522,8 @@ impl Tvs {
             macs = self.pairings.get(name).macs;
             match reached {
                 Ok(_) => return Ok(()),
-                Err(error) if macs.is_empty() => return Err(Error::NoMac(error.to_string())),
+                Err(Error::Unreachable(why)) if macs.is_empty() => return Err(Error::NoMac(why)),
+                Err(error) if macs.is_empty() => return Err(error),
                 Err(_) => {}
             }
         }

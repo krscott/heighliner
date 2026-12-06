@@ -645,33 +645,35 @@ impl Client {
     /// Presses the button the TV calls `name`, such as `ENTER`. The TV
     /// doesn't acknowledge presses, so one sent as the pointer socket drops
     /// is lost; a press that can't be sent is sent once more on a new
-    /// pointer socket. One that can't be sent within [`REQUEST_TIMEOUT`]
-    /// closes the connection, as an unanswered request does.
+    /// pointer socket. One that the socket doesn't take within
+    /// [`REQUEST_TIMEOUT`] closes the connection, as an unanswered request
+    /// does.
     pub async fn press(&self, name: &str) -> Result<(), Error> {
-        tokio::time::timeout(REQUEST_TIMEOUT, self.send_press(name))
-            .await
-            .unwrap_or_else(|_| {
-                self.close("the TV stopped answering");
-                Err(Error::Timeout("to a button press"))
-            })
-    }
-
-    async fn send_press(&self, name: &str) -> Result<(), Error> {
+        if let Some(why) = self.ended.borrow().clone() {
+            return Err(Error::Closed(why));
+        }
         let frame = format!("type:button\nname:{name}\n\n");
         let mut pointer = self.pointer.lock().await;
         if let Some(open) = pointer.as_mut().filter(|open| !open.is_closed())
-            && open.sink.send(Message::text(frame.clone())).await.is_ok()
+            && self.send_on(open, &frame).await.is_ok()
         {
             return Ok(());
         }
         *pointer = None;
         let mut open = self.open_pointer().await?;
-        open.sink
-            .send(Message::text(frame))
-            .await
-            .map_err(Error::Websocket)?;
+        self.send_on(&mut open, &frame).await?;
         *pointer = Some(open);
         Ok(())
+    }
+
+    async fn send_on(&self, pointer: &mut Pointer, frame: &str) -> Result<(), Error> {
+        match tokio::time::timeout(REQUEST_TIMEOUT, pointer.sink.send(Message::text(frame))).await {
+            Ok(sent) => sent.map_err(Error::Websocket),
+            Err(_) => {
+                self.close("the TV stopped answering");
+                Err(Error::Timeout("to a button press"))
+            }
+        }
     }
 
     async fn open_pointer(&self) -> Result<Pointer, Error> {

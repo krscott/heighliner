@@ -233,7 +233,7 @@ async fn serve<T: LocalApi + Clone>(
                 // One queued before the declaration changed is dropped,
                 // and the socket closes at its next check.
                 if api.own_tvs().get(&name) != Some(&tv) {
-                    break;
+                    continue;
                 }
                 if let Err(refused) = api.tvs.act(&name, &tv, action).await {
                     let _ = refuse.send(refused.to_string());

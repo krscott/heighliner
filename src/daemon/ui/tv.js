@@ -67,6 +67,7 @@
         said.textContent = tv.why.charAt(0).toUpperCase() + tv.why.slice(1);
         break;
     }
+    said.title = said.textContent;
   }
 
   function fillInputs(list) {

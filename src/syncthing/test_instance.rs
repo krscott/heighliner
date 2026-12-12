@@ -137,10 +137,11 @@ impl Drop for Syncthing {
     }
 }
 
-/// A port free on the loopback addresses the tests use, and unique in
-/// this process. It is below Linux's ephemeral range (32768 and up), so
-/// no connection can take it as its own port between choosing and binding
-/// it. Processes running tests at once start at different ports.
+/// A port free on 127.0.0.1 to 127.0.0.9, the loopback addresses the
+/// tests use, and unique in this process. It is below Linux's ephemeral
+/// range (32768 and up), so no connection can take it as its own port
+/// between choosing and binding it. Processes running tests at once start
+/// at different ports.
 ///
 /// A port is free when connecting to it is refused. Binding it to check
 /// would race: a process another test spawns meanwhile inherits the
@@ -150,16 +151,25 @@ pub(crate) fn free_port() -> u16 {
     const COUNT: u32 = 22_000;
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let start = std::process::id().wrapping_mul(97) % COUNT;
-    loop {
+    for _ in 0..COUNT {
         let offset = (start + NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT;
         let port = u16::try_from(FIRST + offset).expect("ports fit");
-        let free = (1..=5).all(|last| {
-            TcpStream::connect((format!("127.0.0.{last}"), port))
-                .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
-        });
-        if free {
+        if (1..=9).all(|last| refused(&format!("127.0.0.{last}"), port)) {
             return port;
         }
+    }
+    panic!(
+        "no port from {FIRST} to {} is free on 127.0.0.1 to 127.0.0.9",
+        FIRST + COUNT - 1
+    );
+}
+
+/// Whether connecting to `ip:port` is refused, as when nothing listens there.
+fn refused(ip: &str, port: u16) -> bool {
+    match TcpStream::connect((ip, port)) {
+        Ok(_) => false,
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => true,
+        Err(error) => panic!("can't tell whether {ip}:{port} is free: {error}"),
     }
 }
 

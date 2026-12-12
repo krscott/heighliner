@@ -165,9 +165,11 @@ pub(crate) fn free_port() -> u16 {
 }
 
 /// Whether connecting to `addr` is refused, as when nothing listens there.
+/// A reset means a listener was there, closing as it was reached.
 fn refused(addr: SocketAddr) -> bool {
     match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
         Ok(_) => false,
+        Err(error) if error.kind() == ErrorKind::ConnectionReset => false,
         Err(error) if error.kind() == ErrorKind::ConnectionRefused => true,
         Err(error) => panic!("can't tell whether {addr} is free: {error}"),
     }

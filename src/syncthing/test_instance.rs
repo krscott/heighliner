@@ -1,7 +1,8 @@
 //! A real Syncthing instance for tests.
 
 use std::fs;
-use std::net::TcpListener;
+use std::io::ErrorKind;
+use std::net::TcpStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -140,6 +141,10 @@ impl Drop for Syncthing {
 /// this process. It is below Linux's ephemeral range (32768 and up), so
 /// no connection can take it as its own port between choosing and binding
 /// it. Processes running tests at once start at different ports.
+///
+/// A port is free when connecting to it is refused. Binding it to check
+/// would race: a process another test spawns meanwhile inherits the
+/// socket and holds the port until it execs.
 pub(crate) fn free_port() -> u16 {
     const FIRST: u32 = 10_000;
     const COUNT: u32 = 22_000;
@@ -148,7 +153,10 @@ pub(crate) fn free_port() -> u16 {
     loop {
         let offset = (start + NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT;
         let port = u16::try_from(FIRST + offset).expect("ports fit");
-        let free = (1..=5).all(|last| TcpListener::bind((format!("127.0.0.{last}"), port)).is_ok());
+        let free = (1..=5).all(|last| {
+            TcpStream::connect((format!("127.0.0.{last}"), port))
+                .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+        });
         if free {
             return port;
         }

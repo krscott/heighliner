@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -154,7 +154,7 @@ pub(crate) fn free_port() -> u16 {
     for _ in 0..COUNT {
         let offset = (start + NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT;
         let port = u16::try_from(FIRST + offset).expect("ports fit");
-        if (1..=9).all(|last| refused(&format!("127.0.0.{last}"), port)) {
+        if (1..=9).all(|last| refused(SocketAddr::from((Ipv4Addr::new(127, 0, 0, last), port)))) {
             return port;
         }
     }
@@ -164,12 +164,12 @@ pub(crate) fn free_port() -> u16 {
     );
 }
 
-/// Whether connecting to `ip:port` is refused, as when nothing listens there.
-fn refused(ip: &str, port: u16) -> bool {
-    match TcpStream::connect((ip, port)) {
+/// Whether connecting to `addr` is refused, as when nothing listens there.
+fn refused(addr: SocketAddr) -> bool {
+    match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
         Ok(_) => false,
         Err(error) if error.kind() == ErrorKind::ConnectionRefused => true,
-        Err(error) => panic!("can't tell whether {ip}:{port} is free: {error}"),
+        Err(error) => panic!("can't tell whether {addr} is free: {error}"),
     }
 }
 

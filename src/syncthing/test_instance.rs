@@ -1,7 +1,8 @@
 //! A real Syncthing instance for tests.
 
 use std::fs;
-use std::net::TcpListener;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -136,22 +137,41 @@ impl Drop for Syncthing {
     }
 }
 
-/// A port free on the loopback addresses the tests use, and unique in
-/// this process. It is below Linux's ephemeral range (32768 and up), so
-/// no connection can take it as its own port between choosing and binding
-/// it. Processes running tests at once start at different ports.
+/// A port free on 127.0.0.1 to 127.0.0.9, the loopback addresses the
+/// tests use, and unique in this process. It is below Linux's ephemeral
+/// range (32768 and up), so no connection can take it as its own port
+/// between choosing and binding it. Processes running tests at once start
+/// at different ports.
+///
+/// A port is free when connecting to it is refused. Binding it to check
+/// would race: a process another test spawns meanwhile inherits the
+/// socket and holds the port until it execs.
 pub(crate) fn free_port() -> u16 {
     const FIRST: u32 = 10_000;
     const COUNT: u32 = 22_000;
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let start = std::process::id().wrapping_mul(97) % COUNT;
-    loop {
+    for _ in 0..COUNT {
         let offset = (start + NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT;
         let port = u16::try_from(FIRST + offset).expect("ports fit");
-        let free = (1..=5).all(|last| TcpListener::bind((format!("127.0.0.{last}"), port)).is_ok());
-        if free {
+        if (1..=9).all(|last| refused(SocketAddr::from((Ipv4Addr::new(127, 0, 0, last), port)))) {
             return port;
         }
+    }
+    panic!(
+        "no port from {FIRST} to {} is free on 127.0.0.1 to 127.0.0.9",
+        FIRST + COUNT - 1
+    );
+}
+
+/// Whether connecting to `addr` is refused, as when nothing listens there.
+/// A reset means a listener was there, closing as it was reached.
+fn refused(addr: SocketAddr) -> bool {
+    match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+        Ok(_) => false,
+        Err(error) if error.kind() == ErrorKind::ConnectionReset => false,
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => true,
+        Err(error) => panic!("can't tell whether {addr} is free: {error}"),
     }
 }
 

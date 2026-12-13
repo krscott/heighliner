@@ -1082,7 +1082,8 @@ async fn the_config_file_is_followed_as_it_changes() {
         status.problems[0]
             .text
             .starts_with("this Node's config file can't be used: ")
-            && status.problems[0].text.contains("missing field `path`"),
+            && status.problems[0].text.contains("missing field `path`")
+            && status.problems[0].about == crate::api::Subject::Fleet,
         "{:?}",
         status.problems
     );

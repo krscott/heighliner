@@ -474,13 +474,12 @@ form.stack button {
     padding: 0 0.5rem;
   }
 
-  /* Only the Peripherals connected give way: shrinking the others at
-     all, even by a fraction of a pixel, would cut their names short. A
-     long Node name is cut at a width that leaves them room at 48rem. */
+  /* Let long device names give way before the other buttons. */
   .bar > * {
     flex-shrink: 0;
   }
 
+  .bar > #audio-button,
   .bar > .peripherals {
     flex-shrink: 1;
   }
@@ -489,16 +488,19 @@ form.stack button {
     max-width: 11rem;
   }
 
+  #audio-button .label,
   .bar .peripherals .label {
     display: flex;
     min-width: 0;
   }
 
+  #audio-button .name,
   .bar .peripherals .first {
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
+  #audio-button .level,
   .bar .peripherals .more {
     flex: none;
     margin-left: 0.25rem;
@@ -559,6 +561,7 @@ form.stack button {
   text-decoration: none;
 }
 
+#audio,
 #peripherals {
   right: var(--edge);
 }
@@ -943,4 +946,54 @@ form.stack button {
   .crumbs + h1 {
     margin-top: 0.25rem;
   }
+}
+
+#audio-button .mic {
+  color: var(--bad);
+}
+
+#audio-button .mic .icon {
+  width: 1rem;
+}
+
+#audio {
+  width: 22rem;
+}
+
+#audio fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0.5rem 0;
+  border: none;
+}
+
+#audio legend {
+  font-weight: 600;
+}
+
+#audio select {
+  width: 100%;
+}
+
+#audio .controls {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  font-variant-numeric: tabular-nums;
+}
+
+#audio input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  accent-color: var(--link);
+}
+
+#audio button {
+  min-width: 5.5rem;
+}
+
+#audio .failed:empty {
+  display: none;
 }

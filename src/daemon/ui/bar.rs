@@ -1,6 +1,6 @@
 //! The bar atop every page: Apps, which opens the Apps sidebar, or Back on
 //! a page within an app, the logo, the app's name, the Node switcher, the
-//! connection's state, the Peripherals menu and Fullscreen. `ui/bar.js`
+//! connection's state, the Peripherals and Audio menus and Fullscreen. `ui/bar.js`
 //! works its buttons and shows the state of the connection the page's own
 //! script keeps. A wide screen keeps the sidebar open beside the page in
 //! place of Apps, and shows breadcrumbs above the page's content in place
@@ -43,7 +43,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
 async fn script() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("bar.js"),
+        concat!(include_str!("bar.js"), "\n", include_str!("audio.js")),
     )
 }
 
@@ -309,6 +309,13 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
                 popovertarget="peripherals" title=(here.connected.title()) {
                 (icon(BLUETOOTH)) (here.connected.label())
             }
+            button #audio-button .icon-button type="button" hidden popovertarget="audio" title="Audio" {
+                span.silent { (icon(&["M3 9h4l5-4v14l-5-4H3z", "M16 9l6 6m0-6-6 6"])) }
+                span.low { (icon(&["M3 9h4l5-4v14l-5-4H3z", "M16 9q3 3 0 6"])) }
+                span.high { (icon(&["M3 9h4l5-4v14l-5-4H3z", "M16 9q3 3 0 6", "M19 5q7 7 0 14"])) }
+                span.mic hidden { (icon(&["M9 5a3 3 0 0 1 6 0v5", "M9 9v2a3 3 0 0 0 4 3", "M5 10a7 7 0 0 0 12 5M12 17v4M8 21h8M2 2l20 20"])) }
+                span.label { span.name {} span.level {} }
+            }
             // Shown where the browser can make the page fullscreen.
             button.icon-button.fullscreen type="button" hidden title="Fullscreen"
                 aria-pressed="false" {
@@ -320,6 +327,20 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
             p.note.bar-note role="status" {}
         }
         div #nodes .menu popover { (node_menu(status, here.port, place.path)) }
+        div #audio .menu popover data-src=(api::AUDIO) {
+            @for (kind, label) in [("output", "Output"), ("input", "Input")] {
+                fieldset data-kind=(kind) {
+                    legend { (label) }
+                    select aria-label=(label) {}
+                    div.controls {
+                        input type="range" min="0" max="100" aria-label=(format!("{label} volume"));
+                        output {}
+                        button type="button" { "Mute" }
+                    }
+                }
+            }
+            p.failed role="alert" {}
+        }
         div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {
             // Without the script, which fills it.
             p.note { a href=(PERIPHERALS) { "Peripherals" } }

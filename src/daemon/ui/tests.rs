@@ -64,6 +64,11 @@ async fn home_shows_the_nodes_and_data_the_items() {
     assert!(home.contains("<script src=\"/ui/live.js\" defer>"));
     assert!(home.contains("<script src=\"/ui/bar.js\" defer>"));
     assert!(home.contains("<body data-kind=\"live\">"), "{home}");
+    assert!(home.contains(r#"popovertarget="audio""#));
+    assert!(home.contains(api::AUDIO));
+    for kind in ["input", "output"] {
+        assert!(home.contains(&format!(r#"data-kind="{kind}""#)));
+    }
     assert!(!home.contains("docs"), "{home}");
 
     let (code, _, data) = get_page(&daemon, ITEMS).await;

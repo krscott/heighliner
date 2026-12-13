@@ -181,6 +181,14 @@ impl Client {
         self.call(Method::POST, api::LEAVE, Some(&leave)).await
     }
 
+    pub async fn audio(&self) -> Result<Vec<api::AudioDevice>, Error> {
+        self.call(Method::GET, api::AUDIO, None::<&()>).await
+    }
+
+    pub async fn change_audio(&self, action: &api::AudioAction) -> Result<(), Error> {
+        self.call(Method::POST, api::AUDIO, Some(action)).await
+    }
+
     pub async fn peripherals(&self) -> Result<api::Peripherals, Error> {
         self.call(Method::GET, api::PERIPHERALS, None::<&()>).await
     }

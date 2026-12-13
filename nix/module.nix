@@ -289,6 +289,8 @@ in
       # restic takes Backups' snapshots, rest-server receives them, and
       # systemd-analyze reads their schedules.
       path = [
+        pkgs.pipewire
+        pkgs.wireplumber
         pkgs.restic
         pkgs.restic-rest-server
         config.systemd.package

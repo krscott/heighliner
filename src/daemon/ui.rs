@@ -740,7 +740,7 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let now = Timestamp::now();
     let main = html! {
         h1 { "Data" }
-        @for alert in bar::alerts(status, &conflicts).iter().filter(|alert| alert.app == Some(bar::App::Data)) {
+        @for alert in bar::alerts(status, &conflicts).iter().filter(|alert| alert.app == Some(App::Data)) {
             p.callout.alert { (bar::alert(alert)) }
         }
         section {

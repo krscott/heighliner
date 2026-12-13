@@ -97,7 +97,7 @@ pub struct Problem {
 #[serde(rename_all = "lowercase")]
 pub enum Subject {
     /// The Fleet as a whole, as a Node's config file or a record of a
-    /// Node.
+    /// Node or its departure.
     Fleet,
     /// One or more Items or their Replicas, or a Replica's record.
     Item,

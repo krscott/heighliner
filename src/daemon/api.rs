@@ -20,7 +20,9 @@ use crate::api::{
 };
 use crate::backup::{BackupStates, Backups};
 use crate::bluetooth::Bluetooth;
-use crate::config::{Change, Config, ConfigDb, Edit, EditError, Problem};
+use crate::config::{
+    BACKUP_KIND, Change, Config, ConfigDb, Edit, EditError, Problem, REPLICA_KIND,
+};
 use crate::config_file;
 use crate::hlc::Timestamp;
 use crate::input::RemoteInput;
@@ -510,7 +512,11 @@ impl<T: LocalApi + Clone> Api<T> {
                 .chain(config.problems.iter().map(|problem| api::Problem {
                     text: problem.to_string(),
                     about: match problem {
-                        Problem::Unreadable { .. } => Subject::Fleet,
+                        Problem::Unreadable { key, .. } => match key.kind.as_str() {
+                            REPLICA_KIND => Subject::Item,
+                            BACKUP_KIND => Subject::Backup,
+                            _ => Subject::Fleet,
+                        },
                         Problem::DuplicateName { .. }
                         | Problem::Disagreement { .. }
                         | Problem::MixedRoles { .. }

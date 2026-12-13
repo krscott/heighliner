@@ -96,11 +96,12 @@ pub struct Problem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Subject {
-    /// The Fleet as a whole, as a Node's config file or a record.
+    /// The Fleet as a whole, as a Node's config file or a record of a
+    /// Node.
     Fleet,
-    /// One or more Items or their Replicas.
+    /// One or more Items or their Replicas, or a Replica's record.
     Item,
-    /// A Backup, or retention on a receiver.
+    /// A Backup or its record, or retention on a receiver.
     Backup,
 }
 

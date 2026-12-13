@@ -827,7 +827,7 @@ async fn item<T: LocalApi + Clone>(
         @if item.inconsistent {
             p.callout {
                 "Its replicas give it different settings, or roles that don't fit together; "
-                a href="/" { "Home's alerts" } " say how. Each Node uses its own settings."
+                a href=(ITEMS) { "the Data page's alerts" } " say how. Each Node uses its own settings."
             }
         }
         @if item.duplicate_name {

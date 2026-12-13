@@ -319,6 +319,8 @@ async fn data_shows_the_backups() {
     assert!(!home.contains("<h2>Backups</h2>"), "{home}");
     let (_, _, body) = get_page(&daemon, ITEMS).await;
     assert!(body.contains("<h2>Backups</h2>"), "{body}");
+    // Backups' alerts link here.
+    assert!(body.contains("<section id=\"backups\">"), "{body}");
     assert!(body.contains("on laptop"), "{body}");
     assert!(body.contains("daily; keeps 30 daily, 12 monthly"), "{body}");
     assert!(body.contains("nas:/srv/backups"), "{body}");

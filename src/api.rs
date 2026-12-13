@@ -81,8 +81,27 @@ pub struct Status {
     /// Every Node's Backups.
     #[serde(default)]
     pub backups: Vec<BackupStatus>,
-    /// The Fleet's problems, as sentences.
-    pub problems: Vec<String>,
+    /// The Fleet's problems.
+    pub problems: Vec<Problem>,
+}
+
+/// One of the Fleet's problems: a sentence, and what it is about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    pub text: String,
+    pub about: Subject,
+}
+
+/// What a problem is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Subject {
+    /// The Fleet as a whole, as a Node's config file or a record.
+    Fleet,
+    /// One or more Items or their Replicas.
+    Item,
+    /// A Backup, or retention on a receiver.
+    Backup,
 }
 
 /// A Backup, and how it last went at each destination, as its Node last

@@ -31,6 +31,8 @@ use crate::tailscale::LocalApi;
 
 /// The Data app's own page, of Items.
 const ITEMS: &str = "/items";
+/// The Data page's Backups.
+const BACKUPS: &str = "/items#backups";
 
 /// This Node's Data Conflicts, in the Data app.
 const CONFLICTS: &str = "/conflicts";
@@ -738,7 +740,7 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let now = Timestamp::now();
     let main = html! {
         h1 { "Data" }
-        @for alert in &bar::data_alerts(&conflicts) {
+        @for alert in bar::alerts(status, &conflicts).iter().filter(|alert| alert.app == Some(bar::App::Data)) {
             p.callout { (bar::alert(alert)) }
         }
         section {
@@ -771,7 +773,7 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
             }
         }
         @if !status.backups.is_empty() {
-            section {
+            section #backups {
                 h2 { "Backups" }
                 ul.cards {
                     @for backup in &status.backups { (backup_card(now, status, backup)) }

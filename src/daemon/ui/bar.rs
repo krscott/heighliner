@@ -14,8 +14,10 @@ use axum::routing::get;
 use maud::{Markup, html};
 
 use super::actions;
-use super::{CONFLICTS, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes, respond, tv};
-use crate::api::{self, Peripherals, Status};
+use super::{
+    BACKUPS, CONFLICTS, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes, respond, tv,
+};
+use crate::api::{self, Peripherals, Status, Subject};
 use crate::daemon::api::Api;
 use crate::model::NodeId;
 use crate::tailscale::LocalApi;
@@ -190,20 +192,27 @@ pub(super) struct Alert {
     pub href: Option<&'static str>,
 }
 
-/// Everything wanting the user's attention on this Node: the
-/// configuration's problems, and each app's alerts.
+/// Everything wanting the user's attention on this Node: the Fleet's
+/// problems, each counted against the app it is about, and this Node's
+/// Data Conflicts.
 pub(super) fn alerts(status: &Status, conflicts: &api::Conflicts) -> Vec<Alert> {
-    let problems = status.problems.iter().map(|problem| Alert {
-        app: None,
-        text: problem.clone(),
-        href: None,
+    let problems = status.problems.iter().map(|problem| {
+        let (app, href) = match problem.about {
+            Subject::Fleet => (None, None),
+            Subject::Item => (Some(App::Data), Some(ITEMS)),
+            Subject::Backup => (Some(App::Data), Some(BACKUPS)),
+        };
+        Alert {
+            app,
+            text: problem.text.clone(),
+            href,
+        }
     });
-    problems.chain(data_alerts(conflicts)).collect()
+    problems.chain(conflict_alerts(conflicts)).collect()
 }
 
-/// The Data app's alerts: this Node's Data Conflicts to review, or that
-/// can't be read.
-pub(super) fn data_alerts(conflicts: &api::Conflicts) -> Vec<Alert> {
+/// This Node's Data Conflicts to review, or that can't be read.
+fn conflict_alerts(conflicts: &api::Conflicts) -> Vec<Alert> {
     let count = match conflicts.conflicts.len() {
         0 => None,
         1 => Some("1 data conflict on this Node to review".to_owned()),
@@ -367,8 +376,8 @@ fn app_menu(here: Option<App>, alerts: &[Alert]) -> Markup {
 /// The sidebar's apps with their alerts counted, marking none: bar.js
 /// takes only the counts.
 async fn app_menu_contents<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
-    let alerts = data_alerts(&api.list_conflicts().await);
-    respond(StatusCode::OK, app_menu(None, &alerts))
+    let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
+    respond(StatusCode::OK, app_menu(None, &alerts(&status, &conflicts)))
 }
 
 /// The menu of Nodes: this one, and the others, each linking to the page at

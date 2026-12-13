@@ -375,7 +375,10 @@ fn status_names_flags_replication_and_nodes() {
                 },
             ],
         }],
-        problems: vec!["config file can't be used: line 2\n  | x\n  ^".into()],
+        problems: vec![crate::api::Problem {
+            text: "config file can't be used: line 2\n  | x\n  ^".into(),
+            about: crate::api::Subject::Fleet,
+        }],
     };
     let text = format_status(&status);
     let expected = format!(

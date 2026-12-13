@@ -16,7 +16,7 @@ use super::conflicts::{ActionError, Conflicts};
 use super::{Changes, Declarations, Remote, Replicas, StateFile, signal};
 use crate::api::{
     self, AddReplica, BackupStatus, Conflict, DestinationStatus, ItemStatus, NodeStatus, Reach,
-    Refused, ReplicaStatus, Replication, Resolve, SetPaused, Status, Track, Tracked,
+    Refused, ReplicaStatus, Replication, Resolve, SetPaused, Status, Subject, Track, Tracked,
 };
 use crate::backup::{BackupStates, Backups};
 use crate::bluetooth::Bluetooth;
@@ -503,8 +503,25 @@ impl<T: LocalApi + Clone> Api<T> {
             backups,
             problems: file_error
                 .into_iter()
-                .chain(config.problems.iter().map(ToString::to_string))
-                .chain(backup_problems)
+                .map(|text| api::Problem {
+                    text,
+                    about: Subject::Fleet,
+                })
+                .chain(config.problems.iter().map(|problem| api::Problem {
+                    text: problem.to_string(),
+                    about: match problem {
+                        Problem::Unreadable { .. } => Subject::Fleet,
+                        Problem::DuplicateName { .. }
+                        | Problem::Disagreement { .. }
+                        | Problem::MixedRoles { .. }
+                        | Problem::NoSender { .. }
+                        | Problem::Overlap { .. } => Subject::Item,
+                    },
+                }))
+                .chain(backup_problems.into_iter().map(|text| api::Problem {
+                    text,
+                    about: Subject::Backup,
+                }))
                 .collect(),
         }
     }

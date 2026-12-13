@@ -287,6 +287,7 @@ of its Destinations on other Nodes, or, where it never took one, that failed
 twice in a row. Another Node's Backups are judged as of when its states were
 last read, so a Node that is off doesn't fall behind. A Destination on the Node
 itself guards against deleted or damaged files, but not against losing its disk.
+The web UI counts these, with the Items' problems, as the Data app's alerts.
 
 A snapshot taken while an app writes its SQLite database may catch the database
 and its write-ahead log out of step. So name the databases in `sqlite`, as glob

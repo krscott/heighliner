@@ -1079,8 +1079,11 @@ async fn the_config_file_is_followed_as_it_changes() {
     assert_eq!(held(&daemon).as_deref(), Some("docs"));
     let status = daemon.api().status().await;
     assert!(
-        status.problems[0].starts_with("this Node's config file can't be used: ")
-            && status.problems[0].contains("missing field `path`"),
+        status.problems[0]
+            .text
+            .starts_with("this Node's config file can't be used: ")
+            && status.problems[0].text.contains("missing field `path`")
+            && status.problems[0].about == crate::api::Subject::Fleet,
         "{:?}",
         status.problems
     );
@@ -1092,7 +1095,11 @@ async fn the_config_file_is_followed_as_it_changes() {
     fs::remove_file(&path).unwrap();
     assert!(settle(&daemon));
     assert_eq!(held(&daemon).as_deref(), Some("docs"));
-    assert!(daemon.api().status().await.problems[0].contains("is missing"));
+    assert!(
+        daemon.api().status().await.problems[0]
+            .text
+            .contains("is missing")
+    );
 
     // Once the file is back, it is followed again.
     fs::write(&path, "").unwrap();
@@ -1189,7 +1196,11 @@ async fn a_config_file_unusable_from_the_start_keeps_the_replicas_held() {
             .items
             .contains_key(&ITEM)
     );
-    assert!(reopened.api().status().await.problems[0].contains("config file can't be used"));
+    assert!(
+        reopened.api().status().await.problems[0]
+            .text
+            .contains("config file can't be used")
+    );
 }
 
 /// Gives `daemon` the records of a Replica of `ITEM` at `path` on `node`,

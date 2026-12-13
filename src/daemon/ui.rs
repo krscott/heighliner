@@ -31,6 +31,8 @@ use crate::tailscale::LocalApi;
 
 /// The Data app's own page, of Items.
 const ITEMS: &str = "/items";
+/// The Data page's Backups.
+const BACKUPS: &str = "/items#backups";
 
 /// This Node's Data Conflicts, in the Data app.
 const CONFLICTS: &str = "/conflicts";
@@ -738,8 +740,8 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let now = Timestamp::now();
     let main = html! {
         h1 { "Data" }
-        @for alert in &bar::data_alerts(&conflicts) {
-            p.callout { (bar::alert(alert)) }
+        @for alert in bar::alerts(status, &conflicts).iter().filter(|alert| alert.app == Some(App::Data)) {
+            p.callout.alert { (bar::alert(alert)) }
         }
         section {
             h2 { "Items" }
@@ -771,7 +773,7 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
             }
         }
         @if !status.backups.is_empty() {
-            section {
+            section #backups {
                 h2 { "Backups" }
                 ul.cards {
                     @for backup in &status.backups { (backup_card(now, status, backup)) }
@@ -825,7 +827,7 @@ async fn item<T: LocalApi + Clone>(
         @if item.inconsistent {
             p.callout {
                 "Its replicas give it different settings, or roles that don't fit together; "
-                a href="/" { "Home's alerts" } " say how. Each Node uses its own settings."
+                a href=(ITEMS) { "the Data page's alerts" } " say how. Each Node uses its own settings."
             }
         }
         @if item.duplicate_name {

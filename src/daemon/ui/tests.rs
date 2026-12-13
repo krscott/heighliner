@@ -319,6 +319,8 @@ async fn data_shows_the_backups() {
     assert!(!home.contains("<h2>Backups</h2>"), "{home}");
     let (_, _, body) = get_page(&daemon, ITEMS).await;
     assert!(body.contains("<h2>Backups</h2>"), "{body}");
+    // Backups' alerts link here.
+    assert!(body.contains("<section id=\"backups\">"), "{body}");
     assert!(body.contains("on laptop"), "{body}");
     assert!(body.contains("daily; keeps 30 daily, 12 monthly"), "{body}");
     assert!(body.contains("nas:/srv/backups"), "{body}");
@@ -520,6 +522,60 @@ async fn alerts_say_when_conflicts_cant_be_read() {
         "{menu}"
     );
     assert!(!menu.contains("<html"), "{menu}");
+}
+
+#[tokio::test]
+async fn data_problems_are_the_data_apps_alerts() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = daemon(dir.path()).await;
+    // An Item whose only Replica is a mirror has no sender.
+    let replica = Replica::new(AbsPath::new("/srv/docs").unwrap(), "docs", Role::Mirror);
+    daemon
+        .api()
+        .edit_for_another(&[(ITEM, Change::Add(replica))])
+        .unwrap();
+    let alert = format!("<a href=\"/items\">no replica of item {ITEM} sends changes</a>");
+    for path in ["/", ITEMS] {
+        let (_, _, body) = get_page(&daemon, path).await;
+        assert!(body.contains(&alert), "{body}");
+    }
+    let (_, _, menu) = get_page(&daemon, bar::APP_MENU).await;
+    assert!(menu.contains("aria-label=\"Data, 1 alert\""), "{menu}");
+}
+
+#[test]
+fn problems_count_against_the_app_they_are_about() {
+    let problem = |text: &str, about| crate::api::Problem {
+        text: text.to_owned(),
+        about,
+    };
+    let status = Status {
+        node: crate::model::NodeId::new("n-laptop").unwrap(),
+        nodes: Vec::new(),
+        items: Vec::new(),
+        backups: Vec::new(),
+        problems: vec![
+            problem("config", crate::api::Subject::Fleet),
+            problem("item", crate::api::Subject::Item),
+            problem("backup", crate::api::Subject::Backup),
+        ],
+    };
+    let conflicts = crate::api::Conflicts {
+        conflicts: Vec::new(),
+        errors: Vec::new(),
+    };
+    let alerts: Vec<_> = bar::alerts(&status, &conflicts)
+        .into_iter()
+        .map(|alert| (alert.text, alert.app, alert.href))
+        .collect();
+    assert_eq!(
+        alerts,
+        [
+            ("config".to_owned(), None, None),
+            ("item".to_owned(), Some(bar::App::Data), Some(ITEMS)),
+            ("backup".to_owned(), Some(bar::App::Data), Some(BACKUPS)),
+        ]
+    );
 }
 
 /// Posts `form` to `path` from `origin`, if any, as a browser would, and

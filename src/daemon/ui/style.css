@@ -161,6 +161,7 @@ p {
 /* An alert or refusal may span lines, such as a config file's parse
    error, and hold long paths. */
 .alerts li,
+.callout.alert,
 .refusal {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

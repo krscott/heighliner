@@ -15,6 +15,9 @@
     const level = field.querySelector("output");
     const mute = field.querySelector("button");
     let current;
+    for (const control of [select, range]) {
+      control.addEventListener("wheel", (event) => event.preventDefault(), { passive: false });
+    }
     select.addEventListener("change", () => save({ action: "select", kind, name: select.value }));
     range.addEventListener("input", () => { level.value = range.value + "%"; });
     range.addEventListener("change", () => save({

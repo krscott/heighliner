@@ -444,6 +444,7 @@ form.stack button {
 }
 
 .remote {
+  container-type: size;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -827,7 +828,7 @@ form.stack button {
   line-height: 1.5;
 }
 
-@media (max-height: 25rem) {
+@container (height < 16rem) {
   .touchpad .note {
     display: none;
   }
@@ -848,6 +849,33 @@ form.stack button {
 /* Without the touchpad, the keys share its room. */
 .all-keys .keys {
   flex-grow: 1;
+}
+
+/* When the keyboard leaves little height, put the shortcut and media
+   rows beside the arrows. Modifiers keep the full bottom row. */
+@container (height < 18rem) and (width >= 18rem) {
+  .all-keys {
+    display: grid;
+    grid-auto-flow: column;
+    grid-template-columns: 4fr 3fr;
+    grid-template-rows: repeat(3, minmax(0, 1fr));
+    gap: 0.25rem;
+  }
+
+  .all-keys .keys:last-child {
+    grid-area: 3 / 1 / 4 / -1;
+  }
+
+  .all-keys .keys {
+    gap: 0.25rem;
+    grid-auto-columns: minmax(min-content, 1fr);
+  }
+
+  .all-keys .keys button {
+    white-space: nowrap;
+    font-size: clamp(0.75rem, 3.6cqi, 0.9375rem);
+    padding-inline: 0;
+  }
 }
 
 /* A held button stays held while its finger drifts, rather than the page

@@ -129,6 +129,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     let here = bar::Here {
         port: 7130,
         connected: bar::Connected::new([]),
+        links: vec![],
     };
     let place = Place {
         path: &item,
@@ -155,9 +156,36 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     assert!(bar.contains("popovertarget=\"apps\""), "{bar}");
 }
 
+#[tokio::test]
+async fn sidebar_links_follow_the_serving_nodes_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(crate::config_file::DEFAULT_NAME);
+    std::fs::write(
+        &file,
+        r#"[links]
+Jellyfin = "http://media:8096/web/#/home"
+"a & b" = "https://example.org/?a=1&b=2"
+"#,
+    )
+    .unwrap();
+    let daemon = daemon(dir.path()).await;
+    let (_, _, body) = get_page(&daemon, "/").await;
+    let (_, links) = body.split_once("TV Remote</a>").unwrap();
+    let (_, links) = links
+        .split_once(r#"<a href="https://example.org/?a=1&amp;b=2">a &amp; b"#)
+        .unwrap();
+    assert!(links.contains(r#"<a href="http://media:8096/web/#/home">Jellyfin<svg"#));
+
+    std::fs::write(file, "").unwrap();
+    daemon.reload().unwrap();
+    daemon.reload().unwrap();
+    let (_, _, body) = get_page(&daemon, "/").await;
+    assert!(!body.contains("Jellyfin"));
+}
+
 #[test]
 fn the_sidebar_marks_the_pages_app() {
-    let sidebar = bar::sidebar("/").into_string();
+    let sidebar = bar::sidebar("/", &[]).into_string();
     assert!(
         sidebar.contains("<a href=\"/\" aria-current=\"page\">Home</a>"),
         "{sidebar}"
@@ -168,7 +196,7 @@ fn the_sidebar_marks_the_pages_app() {
     );
     // A page within an app, which has no Apps to open it on a narrow
     // screen, still has it for a wide one.
-    let sidebar = bar::sidebar(&format!("/items/{ITEM}")).into_string();
+    let sidebar = bar::sidebar(&format!("/items/{ITEM}"), &[]).into_string();
     assert!(
         sidebar.contains("<a href=\"/items\" aria-current=\"page\">Data</a>"),
         "{sidebar}"
@@ -188,6 +216,7 @@ fn the_bar_names_the_peripherals_connected() {
         let here = bar::Here {
             port: 7130,
             connected,
+            links: vec![],
         };
         let place = Place {
             path: ITEMS,
@@ -341,7 +370,7 @@ async fn data_shows_the_backups() {
     let declared = crate::config_file::Declared {
         replicas: Default::default(),
         backups: [(crate::backup::BackupName::new("docs").unwrap(), backup)].into(),
-        tvs: Default::default(),
+        ..Default::default()
     };
     daemon
         .db()

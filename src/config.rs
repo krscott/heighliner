@@ -784,8 +784,8 @@ impl ConfigDb {
                 .filter_map(|(item, mut entry)| Some((item, entry.replicas.remove(me)?)))
                 .collect(),
             backups: config.backups.remove(me).unwrap_or_default(),
-            // TVs aren't records: only the file declares them.
-            tvs: BTreeMap::new(),
+            // Only the file declares TVs and links.
+            ..Default::default()
         }
     }
 

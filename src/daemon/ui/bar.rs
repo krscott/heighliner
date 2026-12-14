@@ -138,6 +138,7 @@ pub(super) struct Here {
     /// The port its UI is served on, as every Node's is.
     pub port: u16,
     pub connected: Connected,
+    pub links: Vec<(String, String)>,
 }
 
 /// The aliases of the Peripherals connected to this Node, as the bar
@@ -229,6 +230,7 @@ pub(super) fn alert(alert: &Alert) -> Markup {
 }
 
 /// Icons, as the lines they draw on a 24-pixel square.
+const EXTERNAL: &[&str] = &["M14 4h6v6M20 4l-10 10", "M10 5H4v15h15v-6"];
 const APPS: &[&str] = &["M4 6h16", "M4 12h16", "M4 18h16"];
 const BACK: &[&str] = &["M15 18l-6-6 6-6"];
 pub(super) const MENU: &[&str] = &["M6 9l6 6 6-6"];
@@ -362,17 +364,17 @@ pub(super) fn crumbs(place: &Place) -> Markup {
 
 /// The Apps sidebar of the page at `path`, which Apps opens, or which a
 /// wide screen keeps open beside the page.
-pub(super) fn sidebar(path: &str) -> Markup {
+pub(super) fn sidebar(path: &str, links: &[(String, String)]) -> Markup {
     html! {
         div #apps .menu popover data-src=(APP_MENU) {
             // Without the script, which counts the alerts.
-            (app_menu(Some(App::of(path)), &[]))
+            (app_menu(Some(App::of(path)), &[], links))
         }
     }
 }
 
 /// The apps, `here` marked, each with how many alerts it has.
-fn app_menu(here: Option<App>, alerts: &[Alert]) -> Markup {
+fn app_menu(here: Option<App>, alerts: &[Alert], links: &[(String, String)]) -> Markup {
     html! {
         ul {
             @for app in App::ALL {
@@ -390,6 +392,9 @@ fn app_menu(here: Option<App>, alerts: &[Alert]) -> Markup {
                     }
                 }
             }
+            @for (name, url) in links {
+                li { a href=(url) { (name) (icon(EXTERNAL)) } }
+            }
         }
     }
 }
@@ -398,7 +403,10 @@ fn app_menu(here: Option<App>, alerts: &[Alert]) -> Markup {
 /// takes only the counts.
 async fn app_menu_contents<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
-    respond(StatusCode::OK, app_menu(None, &alerts(&status, &conflicts)))
+    respond(
+        StatusCode::OK,
+        app_menu(None, &alerts(&status, &conflicts), &[]),
+    )
 }
 
 /// The menu of Nodes: this one, and the others, each linking to the page at

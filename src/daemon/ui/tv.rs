@@ -4,6 +4,7 @@
 //! which tells the page how the TV's connection stands.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ws::{self, WebSocket, WebSocketUpgrade};
@@ -12,6 +13,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use futures_util::SinkExt;
 use maud::{Markup, html};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -305,7 +307,8 @@ async fn serve<T: LocalApi + Clone>(
             }
         })
     };
-    let mut pings = tokio::time::interval(PING_EVERY);
+    let mut pings = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
+    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let revoked = async {
         let mut rechecks = tokio::time::interval_at(Instant::now() + RECHECK_EVERY, RECHECK_EVERY);
         loop {
@@ -364,7 +367,11 @@ async fn serve<T: LocalApi + Clone>(
                 Err(error) => Some(format!("can't read the message: {error}")),
             },
             ws::Message::Binary(_) => Some("messages must be text".to_owned()),
-            ws::Message::Close(_) => break,
+            ws::Message::Close(_) => {
+                worker.abort();
+                let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
+                return;
+            }
             ws::Message::Ping(_) | ws::Message::Pong(_) => None,
         };
         if let Some(refused) = refused {

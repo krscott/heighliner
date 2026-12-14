@@ -14,6 +14,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use futures_util::SinkExt;
 use maud::{Markup, html};
 use tokio::time::Instant;
 
@@ -219,7 +220,8 @@ async fn serve<T: LocalApi>(
     recheck: Recheck<T>,
 ) {
     let mut session = Session::new(virtual_input);
-    let mut pings = tokio::time::interval(PING_EVERY);
+    let mut pings = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
+    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Checked alongside the page's messages, since asking tailscaled can
     // take seconds.
     let revoked = async {
@@ -264,7 +266,14 @@ async fn serve<T: LocalApi>(
                 Err(error) => Some(format!("can't read the message: {error}")),
             },
             ws::Message::Binary(_) => Some("messages must be text".to_owned()),
-            ws::Message::Close(_) => break,
+            ws::Message::Close(_) => {
+                // Release held buttons before finishing the close handshake so
+                // a client waiting on Close sees them already up, and flush the
+                // queued Close reply instead of dropping the socket abruptly.
+                drop(session);
+                let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
+                return;
+            }
             ws::Message::Ping(_) | ws::Message::Pong(_) => None,
         };
         // Typing a long text takes a while, during which nothing is read.

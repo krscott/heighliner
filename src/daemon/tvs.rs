@@ -39,9 +39,11 @@ fn refusal(error: tv::Error) -> Refusal {
     let status = match &error {
         Error::TooLong => StatusCode::BAD_REQUEST,
         Error::Wake(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        Error::Unreachable(_) | Error::NoMac(_) | Error::Failed(_) | Error::DidNotWake(_) => {
-            StatusCode::BAD_GATEWAY
-        }
+        Error::Unreachable(_)
+        | Error::Tls(_)
+        | Error::NoMac(_)
+        | Error::Failed(_)
+        | Error::DidNotWake(_) => StatusCode::BAD_GATEWAY,
     };
     Refusal(status, error.to_string())
 }

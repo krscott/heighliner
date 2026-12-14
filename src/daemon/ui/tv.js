@@ -62,6 +62,9 @@
         said.textContent = "";
         fillInputs(tv.inputs);
         break;
+      case "tls-failed":
+        said.textContent = tv.why;
+        break;
       case "off":
         // Off, as the pressed Off button shows, or out of reach, for this.
         said.textContent = tv.why.charAt(0).toUpperCase() + tv.why.slice(1);

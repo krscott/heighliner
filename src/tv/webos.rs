@@ -70,7 +70,7 @@ impl Transport {
 
     /// TLS on `port`, as a test's server serves it.
     #[cfg(test)]
-    fn tls_on(port: u16) -> Self {
+    pub(super) fn tls_on(port: u16) -> Self {
         Self {
             port,
             ..Self::tls()
@@ -87,10 +87,11 @@ impl Transport {
                 .await
                 .map_err(|source| Error::Connect { addr, source })?;
             let stream: Box<dyn Io> = if self.tls {
-                Box::new(connect_tls(ip, tcp).await.map_err(|e| Error::Connect {
-                    addr,
-                    source: io::Error::other(e),
-                })?)
+                Box::new(
+                    connect_tls(ip, tcp)
+                        .await
+                        .map_err(|source| Error::Tls { addr, source })?,
+                )
             } else {
                 Box::new(tcp)
             };
@@ -132,6 +133,10 @@ pub enum Error {
         addr: SocketAddr,
         source: io::Error,
     },
+    Tls {
+        addr: SocketAddr,
+        source: native_tls::Error,
+    },
     Websocket(tungstenite::Error),
     /// It didn't answer in time, while doing what's named.
     Timeout(&'static str),
@@ -151,6 +156,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connect { addr, source } => write!(f, "can't connect to {addr}: {source}"),
+            Self::Tls { addr, source } => write!(f, "TLS handshake with {addr} failed: {source}"),
             Self::Websocket(error) => write!(f, "the websocket failed: {error}"),
             Self::Timeout(what) => write!(f, "the TV didn't answer in time {what}"),
             Self::PromptTimeout => f.write_str("no one accepted the TV's pairing prompt in time"),

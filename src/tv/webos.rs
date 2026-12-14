@@ -82,27 +82,34 @@ impl Transport {
         let scheme = if self.tls { "wss" } else { "ws" };
         let addr = SocketAddr::new(ip, self.port);
         let url = format!("{scheme}://{addr}{path}");
-        let opening = async {
-            let tcp = TcpStream::connect(addr)
-                .await
-                .map_err(|source| Error::Connect { addr, source })?;
-            let stream: Box<dyn Io> = if self.tls {
-                Box::new(
-                    connect_tls(ip, tcp)
-                        .await
-                        .map_err(|source| Error::Tls { addr, source })?,
-                )
-            } else {
-                Box::new(tcp)
-            };
-            let (ws, _) = tokio_tungstenite::client_async(url.as_str(), stream)
-                .await
-                .map_err(Error::Websocket)?;
-            Ok(ws)
-        };
-        tokio::time::timeout(CONNECT_TIMEOUT, opening)
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
             .await
             .map_err(|_| Error::Timeout("connecting"))?
+            .map_err(|source| Error::Connect { addr, source })?;
+        let stream: Box<dyn Io> = if self.tls {
+            let tls = tokio::time::timeout_at(deadline, connect_tls(ip, tcp))
+                .await
+                .map_err(|_| Error::Tls {
+                    addr,
+                    why: "timed out".to_owned(),
+                })?
+                .map_err(|error| Error::Tls {
+                    addr,
+                    why: error.to_string(),
+                })?;
+            Box::new(tls)
+        } else {
+            Box::new(tcp)
+        };
+        let (ws, _) = tokio::time::timeout_at(
+            deadline,
+            tokio_tungstenite::client_async(url.as_str(), stream),
+        )
+        .await
+        .map_err(|_| Error::Timeout("opening the websocket"))?
+        .map_err(Error::Websocket)?;
+        Ok(ws)
     }
 }
 
@@ -135,7 +142,7 @@ pub enum Error {
     },
     Tls {
         addr: SocketAddr,
-        source: native_tls::Error,
+        why: String,
     },
     Websocket(tungstenite::Error),
     /// It didn't answer in time, while doing what's named.
@@ -156,11 +163,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connect { addr, source } => write!(f, "can't connect to {addr}: {source}"),
-            Self::Tls { addr, source } => write!(f, "TLS handshake with {addr} failed: {source}"),
+            Self::Tls { addr, why } => write!(f, "TLS handshake with {addr} failed: {why}"),
             Self::Websocket(error) => write!(f, "the websocket failed: {error}"),
             Self::Timeout(what) => write!(f, "the TV didn't answer in time {what}"),
             Self::PromptTimeout => f.write_str("no one accepted the TV's pairing prompt in time"),
-            Self::Closed(why) => write!(f, "the connection ended: {why}"),
+            Self::Closed(why) => f.write_str(why),
             Self::Denied(why) => write!(f, "the TV turned down pairing: {why}"),
             Self::Refused(why) => write!(f, "the TV refused: {why}"),
             Self::Unexpected(what) => write!(f, "the TV answered something unexpected: {what}"),
@@ -351,7 +358,7 @@ async fn next_frame(ws: &mut Ws) -> Result<Frame, Error> {
                     .map_err(|error| Error::Unexpected(error.to_string()));
             }
             Some(Ok(Message::Close(_))) | None => {
-                return Err(Error::Closed("the TV closed it".to_owned()));
+                return Err(Error::Closed("the TV closed the connection".to_owned()));
             }
             Some(Ok(_)) => {}
             Some(Err(error)) => return Err(Error::Websocket(error)),
@@ -385,7 +392,7 @@ async fn read(
     if turning_off.load(Ordering::SeqCst) {
         end(&ended, TURNED_OFF);
     } else {
-        end(&ended, "the TV closed it");
+        end(&ended, "the TV closed the connection");
     }
     // Their requests fail now rather than at their timeout.
     pending.lock().unwrap().clear();
@@ -463,7 +470,7 @@ impl Client {
                 self.ended
                     .borrow()
                     .clone()
-                    .unwrap_or_else(|| "the TV closed it".to_owned()),
+                    .unwrap_or_else(|| "the TV closed the connection".to_owned()),
             )),
         }
     }
@@ -678,6 +685,16 @@ mod tests {
     use tokio_native_tls::TlsAcceptor;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_stalled_tls_handshake_is_a_tls_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let transport = Transport::tls_on(addr.port());
+        // The TCP backlog accepts the connection but no server answers the ClientHello.
+        let result = transport.open(addr.ip(), "/").await;
+        assert!(matches!(result, Err(Error::Tls { why, .. }) if why == "timed out"));
+    }
 
     #[tokio::test]
     async fn pairs_with_a_self_signed_v1_certificate_over_tls12() {

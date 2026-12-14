@@ -298,9 +298,6 @@ impl std::error::Error for Error {}
 /// Why talking to the TV at `ip` failed, saying what to do when the
 /// daemon's sandbox stopped it.
 fn describe(ip: Ipv4Addr, error: &webos::Error) -> String {
-    if let webos::Error::Closed(why) = error {
-        return why.clone();
-    }
     match error.io() {
         Some(io) if io.kind() == io::ErrorKind::PermissionDenied => sandboxed(ip),
         _ => error.to_string(),

@@ -621,14 +621,25 @@ fn direction(status: &Status, item: &ItemStatus) -> String {
     }
 }
 
+/// The Fleet badge and Node switcher dot share a color and label.
+fn reach_label(node: &NodeStatus) -> (&'static str, &'static str) {
+    match node.reach {
+        _ if node.offline && !node.departed => ("idle", "offline"),
+        Reach::Here => ("good", "this Node"),
+        Reach::Live { .. } => ("good", "reachable"),
+        Reach::Unreachable { .. } => ("warn", "unreachable"),
+        Reach::Incompatible { .. } => ("bad", "can't talk"),
+    }
+}
+
 fn reach(now: Timestamp, node: &NodeStatus) -> Markup {
+    let (color, label) = reach_label(node);
     html! {
+        span.badge.(color) { (label) }
         @match &node.reach {
-            _ if node.offline && !node.departed => span.badge.idle { "offline" },
-            Reach::Here => span.badge.good { "this Node" },
-            Reach::Live { .. } => span.badge.good { "reachable" },
+            _ if node.offline && !node.departed => {},
+            Reach::Here | Reach::Live { .. } => {},
             Reach::Unreachable { read_at } => {
-                span.badge.warn { "unreachable" }
                 " "
                 span.note {
                     @match read_at {
@@ -638,7 +649,6 @@ fn reach(now: Timestamp, node: &NodeStatus) -> Markup {
                 }
             }
             Reach::Incompatible { protocol } => {
-                span.badge.bad { "can't talk" }
                 " "
                 span.note {
                     "speaks protocol " (protocol) ", not " (protocol::MAJOR) "; "

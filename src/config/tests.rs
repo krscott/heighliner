@@ -953,5 +953,8 @@ fn an_unusable_backup_record_is_a_problem() {
     let config = a.config();
     assert!(config.backups.is_empty());
     assert!(config.has_unreadable_backups());
+    let mut config = config;
+    config.departed.insert(node("b"));
+    assert!(config.has_unreadable_backups());
     assert_eq!(config.problems.len(), 1, "{:?}", config.problems);
 }

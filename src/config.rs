@@ -276,15 +276,12 @@ impl Config {
         self.removed.contains(&(item, node.clone()))
     }
 
-    /// Whether a Node in the Fleet has a Backup whose record can't be read,
-    /// as one written by a newer version may not be.
+    /// Even a departed Node's unreadable Backup might require keeping
+    /// more snapshots than the Receiver's last known policy.
     pub fn has_unreadable_backups(&self) -> bool {
-        self.problems.iter().any(|problem| match problem {
-            Problem::Unreadable { key, .. } if key.kind == BACKUP_KIND => {
-                parse_backup_id(&key.id).map_or(true, |(node, _)| !self.departed.contains(&node))
-            }
-            _ => false,
-        })
+        self.problems.iter().any(
+            |problem| matches!(problem, Problem::Unreadable { key, .. } if key.kind == BACKUP_KIND),
+        )
     }
 
     /// The Items with a Replica on `node` that exists but can't be used,

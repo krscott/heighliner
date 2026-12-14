@@ -1186,6 +1186,12 @@ async fn the_tv_remote_opens_with_a_picker_or_says_how_to_declare_a_tv() {
     assert_eq!(code, StatusCode::OK);
     assert!(remote.contains("<summary>Connection details</summary>"));
     assert!(remote.contains("Mobile TV On"));
+    assert!(remote.contains(r#"popovertarget="inputs""#));
+    let menu = remote
+        .split('<')
+        .find(|tag| tag.contains(r#"id="inputs""#))
+        .unwrap();
+    assert!(menu.contains("popover"), "{menu}");
     assert!(remote.contains("<body data-kind=\"remote\">"), "{remote}");
     assert!(
         remote.contains("<script src=\"/ui/tv.js\" defer>"),

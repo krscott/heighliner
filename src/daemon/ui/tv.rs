@@ -152,7 +152,9 @@ fn controls(tvs: &BTreeMap<TvName, Tv>, host: &str, requested: Option<&str>) -> 
             div.keys {
                 button type="button" data-power="on" aria-pressed="false" { "On" }
                 button type="button" data-power="off" aria-pressed="false" { "Off" }
+                button type="button" popovertarget="inputs" disabled { "Input" (icon(MENU)) }
             }
+            div #inputs .menu popover aria-label="Inputs" {}
             div.dpad {
                 (press("up", icon(UP), "Up"))
                 (press("left", icon(LEFT), "Left"))
@@ -176,7 +178,6 @@ fn controls(tvs: &BTreeMap<TvName, Tv>, host: &str, requested: Option<&str>) -> 
                 (press("pause", icon(PAUSE), "Pause"))
                 (press("fast-forward", icon(FAST_FORWARD), "Fast-forward"))
             }
-            div.keys.inputs aria-label="Inputs" {}
             input.typing type="text" enterkeyhint="send" placeholder="Type into the TV's text field"
                 aria-label="Type into the TV's text field"
                 autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false";

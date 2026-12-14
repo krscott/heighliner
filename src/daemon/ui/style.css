@@ -680,7 +680,7 @@ form.stack button {
 }
 
 /* A TV's remote: its state, then rows of buttons around the arrows, then
-   its inputs and the field to type into the TV's, in the middle of a screen
+   the field to type into the TV's, in the middle of a screen
    taller than its square buttons need. */
 .tv-remote {
   flex: 1;
@@ -860,19 +860,31 @@ form.stack button {
   grid-area: down;
 }
 
-/* However many inputs the TV has, they wrap rather than shrink or grow. */
-.tv-remote .keys.inputs {
-  flex: none;
-  max-height: none;
+.keys [popovertarget="inputs"] {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
 }
 
-.inputs button {
-  flex: 1 0 6rem;
+#inputs {
+  inset: 0;
+  margin: auto;
+  width: min(20rem, 100% - 2rem);
 }
 
-.inputs button.unplugged {
+#inputs button {
+  display: block;
+  width: 100%;
+  min-height: 2.75rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+#inputs button + button {
+  margin-top: 0.4rem;
+}
+
+#inputs button.unplugged {
   color: var(--muted);
 }
 

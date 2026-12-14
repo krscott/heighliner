@@ -66,7 +66,8 @@
 
   const said = remote.querySelector(".tv-state");
   const off = remote.querySelector(".tv-off");
-  const inputs = remote.querySelector(".inputs");
+  const inputPicker = remote.querySelector('[popovertarget="inputs"]');
+  const inputs = document.getElementById("inputs");
   const typing = remote.querySelector(".typing");
   const power = remote.querySelectorAll("[data-power]");
   const note = document.querySelector(".bar-note");
@@ -97,7 +98,8 @@
   }
 
   function enableControls(state) {
-    for (const control of remote.querySelectorAll(".keys button, .dpad button, .typing")) {
+    inputPicker.disabled = state !== "on" || !inputs.childElementCount;
+    for (const control of remote.querySelectorAll("[data-power], [data-press], .typing")) {
       control.disabled = control.dataset.power === "on"
         ? state !== "off" && state !== "tls-failed"
         : state !== "on";
@@ -106,8 +108,10 @@
 
   // Shows how the daemon's connection to the TV stands.
   function showTv(tv) {
-    // Text typed into a TV that isn't on never arrived.
+    // The input list and typed text belong to the live connection.
     if (tv.state !== "on") {
+      inputs.hidePopover();
+      inputs.replaceChildren();
       forget();
     }
     remote.dataset.tv = tv.state;
@@ -175,7 +179,10 @@
         button.textContent = input.label;
         button.title = input.connected ? input.id : `${input.id}, with nothing plugged in`;
         button.classList.toggle("unplugged", !input.connected);
-        button.addEventListener("click", () => send({ action: "input", id: input.id }));
+        button.addEventListener("click", () => {
+          inputs.hidePopover();
+          send({ action: "input", id: input.id });
+        });
         return button;
       }),
     );
@@ -292,6 +299,7 @@
     if (
       remote.dataset.tv !== "on" ||
       !pressed ||
+      document.querySelector(".menu:popover-open") ||
       event.altKey ||
       event.ctrlKey ||
       event.metaKey ||

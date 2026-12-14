@@ -998,7 +998,7 @@ async fn the_kbm_page_says_why_a_node_takes_none() {
     let daemon = daemon(dir.path()).await;
     let (code, _, body) = get_page(&daemon, input::PAGE).await;
     assert_eq!(code, StatusCode::OK);
-    assert!(body.contains("<span class=\"app\">KB/M</span>"), "{body}");
+    assert!(!body.contains("<span class=\"app\">"), "{body}");
     assert!(body.contains("Remote Input is off on this Node"), "{body}");
     assert!(body.contains("services.heighliner.remoteInput.enable"));
     assert!(!body.contains("input.js"), "{body}");

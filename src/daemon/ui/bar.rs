@@ -1,5 +1,5 @@
 //! The bar atop every page: Apps, which opens the Apps sidebar, or Back on
-//! a page within an app, the logo, the app's name, the Node switcher, the
+//! a page within an app, the logo, the Node switcher, the
 //! connection's state, the Peripherals and Audio menus and Fullscreen. `ui/bar.js`
 //! works its buttons and shows the state of the connection the page's own
 //! script keeps. A wide screen keeps the sidebar open beside the page in
@@ -275,7 +275,6 @@ pub(super) fn icon(paths: &[&str]) -> Markup {
 
 /// The bar of the page at `place`, served by `status.node`, and its menus.
 pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
-    let app = App::of(place.path);
     html! {
         div.bar {
             @match place.back() {
@@ -290,7 +289,6 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
             a.logo.icon-button href=(App::Home.href()) title=(App::Home.name()) {
                 img src=(LOGO) alt="";
             }
-            span.app { (app.name()) }
             button.host type="button" popovertarget="nodes" title="Switch Node" {
                 span { (node_name(status, &status.node)) }
                 (icon(MENU))

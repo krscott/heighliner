@@ -345,15 +345,6 @@ form.stack button {
   padding: 0.15rem 0.6rem;
 }
 
-/* Leave room for the Node's name. */
-.bar .app {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
 /* The Node's name, which opens the menu of Nodes. */
 .bar .host {
   display: flex;
@@ -411,9 +402,7 @@ form.stack button {
   height: 1.5rem;
 }
 
-/* Apps marks the current app on narrow screens. */
 @media not (min-width: 40rem) {
-  .bar .app,
   .bar .logo {
     display: none;
   }

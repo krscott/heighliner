@@ -154,10 +154,17 @@ fn conflict() -> Refusal {
 
 async fn change(headers: HeaderMap, body: Result<Json<AudioAction>, JsonRejection>) -> Answer<()> {
     let Json(action) = body.map_err(rejected)?;
-    // Serialize across listeners so two clients can't interleave a mute and switch.
+    // Include time spent waiting for other edits. Leave the daemon time to
+    // receive the result before its 20-second forwarding timeout.
+    tokio::time::timeout(Duration::from_secs(15), edit(&headers, action))
+        .await
+        .map_err(|_| unavailable("Audio change timed out. Check the current settings."))?
+}
+
+async fn edit(headers: &HeaderMap, action: AudioAction) -> Answer<()> {
+    // Serialize edits so two clients can't interleave a mute and switch.
     static EDIT: Mutex<()> = Mutex::const_new(());
     let _guard = EDIT.lock().await;
-    desktop::verify(&headers).await?;
     let devices = snapshot().await?;
     let current = |kind| {
         devices
@@ -171,7 +178,7 @@ async fn change(headers: HeaderMap, body: Result<Json<AudioAction>, JsonRejectio
         }
         Ok(d.id.to_string())
     };
-    desktop::verify(&headers).await?;
+    desktop::verify(headers).await?;
     match action {
         AudioAction::Select { kind, name } => {
             let target = devices
@@ -191,8 +198,8 @@ async fn change(headers: HeaderMap, body: Result<Json<AudioAction>, JsonRejectio
                         "Couldn't confirm the new microphone is muted. The default wasn't changed.",
                     ));
                 }
+                desktop::verify(headers).await?;
             }
-            desktop::verify(&headers).await?;
             run("wpctl", &["set-default", &id]).await?;
         }
         AudioAction::Volume {

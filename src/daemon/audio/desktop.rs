@@ -60,7 +60,7 @@ fn check(headers: &HeaderMap, id: &str) -> Result<(), Refusal> {
     if headers.get(SESSION).is_some_and(|expected| expected != id) {
         return Err(Refusal(
             StatusCode::CONFLICT,
-            "Desktop changed. Refresh the audio controls.".into(),
+            "The desktop changed. Your edit was skipped.".into(),
         ));
     }
     Ok(())
@@ -92,15 +92,23 @@ async fn forward(headers: &HeaderMap, action: Option<AudioAction>) -> Result<Res
     let desktop = active().await?;
     check(headers, &desktop.id)?;
     let socket = format!("/run/heighliner-audio/{}.sock", desktop.name);
+    send(&socket, &desktop.id, action).await
+}
+
+async fn send(
+    socket: &str,
+    session: &str,
+    action: Option<AudioAction>,
+) -> Result<Response, Refusal> {
     let request = match action {
         Some(action) => Request::post(AUDIO)
             .header(header::CONTENT_TYPE, "application/json")
-            .header(SESSION, &desktop.id)
+            .header(SESSION, session)
             .body(Full::from(
                 serde_json::to_vec(&action).map_err(unavailable)?,
             )),
         None => Request::get(AUDIO)
-            .header(SESSION, &desktop.id)
+            .header(SESSION, session)
             .body(Full::default()),
     }
     .map_err(unavailable)?;
@@ -114,7 +122,7 @@ async fn forward(headers: &HeaderMap, action: Option<AudioAction>) -> Result<Res
         status,
         [
             (header::CONTENT_TYPE.as_str(), "application/json"),
-            (SESSION, &desktop.id),
+            (SESSION, session),
         ],
         body,
     )
@@ -124,6 +132,43 @@ async fn forward(headers: &HeaderMap, action: Option<AudioAction>) -> Result<Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn forwards_to_the_private_socket_and_preserves_session_and_errors() {
+        use axum::{Router, routing::get};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("audio.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let service = Router::new().route(
+            AUDIO,
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers[SESSION], "42");
+                Json(Vec::<crate::api::AudioDevice>::new())
+            })
+            .post(
+                |headers: HeaderMap, Json(action): Json<AudioAction>| async move {
+                    assert_eq!(headers[SESSION], "42");
+                    assert!(
+                        matches!(action, AudioAction::Select { name, .. } if name == "speaker")
+                    );
+                    super::super::conflict()
+                },
+            ),
+        );
+        tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+        let socket = socket.to_str().unwrap();
+        let response = send(socket, "42", None).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[SESSION], "42");
+        let action = AudioAction::Select {
+            kind: crate::api::AudioKind::Output,
+            name: "speaker".into(),
+        };
+        let response = send(socket, "42", Some(action)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
 
     #[test]
     fn only_active_user_desktops() {

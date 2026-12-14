@@ -680,7 +680,7 @@ form.stack button {
 }
 
 /* A TV's remote: its state, then rows of buttons around the arrows, then
-   its inputs and the field to type into the TV's, in the middle of a screen
+   the field to type into the TV's, in the middle of a screen
    taller than its square buttons need. */
 .tv-remote {
   flex: 1;
@@ -757,6 +757,15 @@ form.stack button {
   cursor: pointer;
 }
 
+.tv-off {
+  position: relative;
+}
+
+.tv-off summary {
+  cursor: pointer;
+}
+
+.tv-off[open],
 .tv-state.open {
   z-index: 1;
   max-height: none;
@@ -769,7 +778,11 @@ form.stack button {
   box-shadow: 0 0.25rem 1rem rgb(0 0 0 / 0.2);
 }
 
-.tv-remote[data-tv="off"] .tv-state,
+.tv-remote :disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .tv-remote[data-tv="tls-failed"] .tv-state,
 .tv-remote[data-tv="pairing"] .tv-state {
   color: var(--warn);
@@ -847,19 +860,36 @@ form.stack button {
   grid-area: down;
 }
 
-/* However many inputs the TV has, they wrap rather than shrink or grow. */
-.tv-remote .keys.inputs {
-  flex: none;
-  max-height: none;
+/* A tap that dismisses a menu mustn't also press a TV button. */
+body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
+  pointer-events: none;
+}
+
+.keys [popovertarget="inputs"] {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
 }
 
-.inputs button {
-  flex: 1 0 6rem;
+#inputs {
+  inset: 0;
+  margin: auto;
+  width: min(20rem, 100% - 2rem);
 }
 
-.inputs button.unplugged {
+#inputs button {
+  display: block;
+  width: 100%;
+  min-height: 2.75rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+#inputs button + button {
+  margin-top: 0.4rem;
+}
+
+#inputs button.unplugged {
   color: var(--muted);
 }
 

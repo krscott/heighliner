@@ -172,7 +172,9 @@ it; accept it within a minute. The key the TV gives is kept in the Node's
 state directory, `tvs.json`, which lets anything holding it control the TV.
 Turning the TV on sends Wake-on-LAN, so it works only once heighliner has
 reached the TV, to learn its MAC address, and with the TV's "TV On With
-Mobile" setting on ("LG Connect Apps" on older TVs). Typing reaches the TV
+Mobile" setting on (called "Mobile TV On" on some models). The remote waits
+up to a minute for the TV to accept commands. If it stays off or unreachable,
+open **Connection details** for help. Typing reaches the TV
 only while its own on-screen keyboard is open; apps that draw their own
 ignore it. On a computer, the keyboard's arrows and Enter press the remote's.
 

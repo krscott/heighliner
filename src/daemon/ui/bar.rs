@@ -303,7 +303,7 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
                     (icon(BACK)) span.label { "Back" }
                 }
             }
-            // Shown where the bar has room for it.
+            // On narrow screens Back takes the logo's place within an app.
             a.logo.icon-button href=(App::Home.href()) title=(App::Home.name()) {
                 img src=(LOGO) alt="";
             }

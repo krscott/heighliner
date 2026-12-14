@@ -538,7 +538,7 @@ form.stack button {
 }
 
 @media (width < 64rem) {
-  .bar .logo {
+  #up + .logo {
     display: none;
   }
 

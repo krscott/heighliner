@@ -599,32 +599,6 @@ pub struct Refused {
     pub error: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn conflict_times_read_as_dates() {
-        let conflict = |at: &str| Conflict {
-            item: ItemId::from_u128(1),
-            item_name: "docs".into(),
-            path: "notes.txt".into(),
-            at: at.into(),
-            winner: "ABCDEFG".into(),
-            version: "v".into(),
-            expires_at: Timestamp::from_millis(0),
-        };
-        assert_eq!(
-            conflict("20261122-205022").local_time(),
-            "2026-11-22 20:50:22"
-        );
-        // Anything else is shown as Syncthing wrote it.
-        for odd in ["2026112-205022", "20261122_205022", "2026112x-205022", ""] {
-            assert_eq!(conflict(odd).local_time(), odd);
-        }
-    }
-}
-
 /// GET this Node's audio devices, POST an AudioAction.
 pub const AUDIO: &str = "/api/v1/audio";
 
@@ -670,4 +644,30 @@ pub enum AudioAction {
         #[arg(long)]
         device: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_times_read_as_dates() {
+        let conflict = |at: &str| Conflict {
+            item: ItemId::from_u128(1),
+            item_name: "docs".into(),
+            path: "notes.txt".into(),
+            at: at.into(),
+            winner: "ABCDEFG".into(),
+            version: "v".into(),
+            expires_at: Timestamp::from_millis(0),
+        };
+        assert_eq!(
+            conflict("20261122-205022").local_time(),
+            "2026-11-22 20:50:22"
+        );
+        // Anything else is shown as Syncthing wrote it.
+        for odd in ["2026112-205022", "20261122_205022", "2026112x-205022", ""] {
+            assert_eq!(conflict(odd).local_time(), odd);
+        }
+    }
 }

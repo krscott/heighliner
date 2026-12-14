@@ -5,7 +5,7 @@
   const error = menu.querySelector(".failed");
   const open = () => menu.matches(":popover-open");
   let timer;
-  let saving = false;
+  const edits = [];
   let reading;
 
   function controls(field) {
@@ -74,7 +74,7 @@
 
   async function refresh() {
     clearTimeout(timer);
-    if (saving || document.hidden) return;
+    if (edits.length || document.hidden) return;
     reading?.abort();
     const controller = reading = new AbortController();
     try {
@@ -93,23 +93,32 @@
   }
 
   async function save(action) {
-    saving = true;
+    // Keep keyboard focus and apply repeated arrow presses in order.
+    const last = edits.at(-1);
+    if (edits.length > 1 && action.action === "volume" &&
+        last.action === "volume" && last.kind === action.kind) {
+      last.percent = action.percent;
+      return;
+    }
+    edits.push(action);
+    if (edits.length > 1) return;
     reading?.abort();
     error.textContent = "";
-    const fields = menu.querySelectorAll("fieldset");
-    for (const field of fields) field.disabled = true;
-    try {
-      const response = await fetch(menu.dataset.src, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(action),
-      });
-      if (!response.ok) throw Error((await response.json()).error);
-    } catch (e) {
-      error.textContent = e.message;
-    } finally {
-      saving = false;
-      for (const field of fields) field.disabled = false;
-      refresh();
+    while (edits.length) {
+      try {
+        const response = await fetch(menu.dataset.src, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(edits[0]),
+        });
+        if (!response.ok) {
+          const reason = await response.json().catch(() => null);
+          throw Error(reason?.error ?? `Audio change failed (HTTP ${response.status}).`);
+        }
+      } catch (e) {
+        error.textContent = e.message;
+      }
+      edits.shift();
     }
+    refresh();
   }
 
   menu.addEventListener("toggle", () => {

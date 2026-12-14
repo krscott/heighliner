@@ -143,6 +143,10 @@ fn controls(tvs: &BTreeMap<TvName, Tv>, host: &str, requested: Option<&str>) -> 
             }
             div.tv-status {
                 p.tv-state role="status" { "Connecting to the TV…" }
+                details.tv-off hidden {
+                    summary { "TV is off or unreachable" }
+                    div {}
+                }
             }
             div.keys {
                 button type="button" data-power="on" aria-pressed="false" { "On" }

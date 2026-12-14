@@ -38,7 +38,7 @@ const RETRY: Duration = Duration::from_secs(2);
 const CHECK_EVERY: Duration = Duration::from_secs(5);
 
 /// How long a TV may take to come on and answer after being woken.
-const WAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Why a TV that answers counts as off.
 const IN_STANDBY: &str = "it's in standby";
@@ -237,6 +237,8 @@ pub enum Action {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum TvState {
+    /// Wake-on-LAN was sent and the remote is waiting for the TV.
+    Waking,
     Connecting,
     /// It shows its pairing prompt, waiting for someone to accept it.
     Pairing,
@@ -286,7 +288,8 @@ impl fmt::Display for Error {
             Self::Wake(why) => write!(f, "can't send the Wake-on-LAN packet: {why}"),
             Self::DidNotWake(why) => write!(
                 f,
-                "the TV didn't come on: {why}; check that its \"TV On With Mobile\" setting is on"
+                "the TV didn't respond within {} seconds. Check the network and enable \"TV On With Mobile\" or \"Mobile TV On\". Last error: {why}",
+                WAKE_TIMEOUT.as_secs()
             ),
             Self::TooLong => write!(f, "can't type more than {MAX_TEXT} characters at once"),
         }
@@ -431,7 +434,10 @@ impl Tvs {
             ip: tv.address,
             transport: self.transport.clone(),
             pairings: self.pairings.clone(),
-            state: watch::Sender::new(Link::Idle),
+            state: watch::Sender::new(Connection {
+                link: Link::Idle,
+                wakes: 0,
+            }),
             holders: AtomicUsize::new(0),
             last_used: Mutex::new(Instant::now()),
             running: AtomicBool::new(false),
@@ -519,11 +525,10 @@ impl Tvs {
     /// standby, to learn them.
     async fn turn_on(&self, name: &TvName, tv: &Tv) -> Result<(), Error> {
         let session = self.session(name, tv);
-        // Held, so the session keeps trying until the TV answers.
-        let _hold = Hold::new(&session);
         let mut macs = self.pairings.get(name).macs;
         if macs.is_empty() {
             // Reaching it, on or in standby, learns them.
+            let _hold = Hold::new(&session);
             let reached = session.client().await;
             macs = self.pairings.get(name).macs;
             match reached {
@@ -540,22 +545,8 @@ impl Tvs {
                 error.to_string()
             })
         })?;
-        session.start();
-        session.retry();
-        let mut states = session.state.subscribe();
-        let on = tokio::time::timeout(
-            WAKE_TIMEOUT,
-            states.wait_for(|link| matches!(link, Link::On { .. })),
-        )
-        .await;
-        match on {
-            Ok(Ok(_)) => Ok(()),
-            _ => Err(match &*session.state.borrow() {
-                Link::TlsFailed { why } => Error::Tls(why.clone()),
-                Link::Off { why } => Error::DidNotWake(why.clone()),
-                _ => Error::DidNotWake("it didn't answer in time".to_owned()),
-            }),
-        }
+        // The packet is on its way even if the requesting page now closes.
+        session.wait_for_wake(WAKE_TIMEOUT).await
     }
 }
 
@@ -605,13 +596,26 @@ enum Link {
     },
 }
 
+struct Connection {
+    link: Link,
+    /// Overlapping requests can finish independently.
+    wakes: usize,
+}
+
 impl Link {
     fn failed(&self) -> bool {
         matches!(self, Self::Off { .. } | Self::TlsFailed { .. })
     }
+}
 
+impl Connection {
     fn state(&self) -> TvState {
-        match self {
+        match &self.link {
+            Link::Idle | Link::Connecting | Link::Off { .. } | Link::TlsFailed { .. }
+                if self.wakes > 0 =>
+            {
+                TvState::Waking
+            }
             Link::Idle | Link::Connecting => TvState::Connecting,
             Link::Pairing => TvState::Pairing,
             Link::On { inputs, .. } => TvState::On {
@@ -629,7 +633,7 @@ struct Session {
     ip: Ipv4Addr,
     transport: Transport,
     pairings: Arc<Pairings>,
-    state: watch::Sender<Link>,
+    state: watch::Sender<Connection>,
     /// The pages and commands using it.
     holders: AtomicUsize,
     last_used: Mutex<Instant>,
@@ -641,16 +645,44 @@ struct Session {
 }
 
 impl Session {
+    fn set_link(&self, link: Link) {
+        self.state.send_modify(|c| c.link = link);
+    }
+
+    async fn wait_for_wake(self: &Arc<Self>, timeout: Duration) -> Result<(), Error> {
+        let hold = Hold::new(self);
+        self.state.send_modify(|c| c.wakes += 1);
+        self.start();
+        self.retry();
+        let mut states = self.state.subscribe();
+        tokio::spawn(async move {
+            let session = &hold.0;
+            let on = states.wait_for(|c| matches!(c.link, Link::On { .. }));
+            let ready = matches!(tokio::time::timeout(timeout, on).await, Ok(Ok(_)));
+            session.state.send_modify(|c| c.wakes -= 1);
+            if ready {
+                return Ok(());
+            }
+            Err(match &session.state.borrow().link {
+                Link::TlsFailed { why } => Error::Tls(why.clone()),
+                Link::Off { why } => Error::DidNotWake(why.clone()),
+                _ => Error::DidNotWake("it didn't answer in time".to_owned()),
+            })
+        })
+        .await
+        .expect("the wake task completes")
+    }
+
     /// Starts the task that connects, unless it is running.
     fn start(self: &Arc<Self>) {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
         if matches!(
-            *self.state.borrow(),
+            self.state.borrow().link,
             Link::Idle | Link::Off { .. } | Link::TlsFailed { .. }
         ) {
-            self.state.send_replace(Link::Connecting);
+            self.set_link(Link::Connecting);
         }
         let session = self.clone();
         tokio::spawn(async move { session.run().await });
@@ -666,7 +698,8 @@ impl Session {
 
     /// Has the task, if it is waiting to connect again, try now.
     fn retry(&self) {
-        let retrying = self.state.send_if_modified(|link| {
+        let retrying = self.state.send_if_modified(|connection| {
+            let link = &mut connection.link;
             let failed = link.failed();
             if failed {
                 *link = Link::Connecting;
@@ -686,10 +719,10 @@ impl Session {
         self.retry();
         let mut states = self.state.subscribe();
         let settled = states
-            .wait_for(|link| matches!(link, Link::On { .. }) || link.failed())
+            .wait_for(|c| matches!(c.link, Link::On { .. }) || c.link.failed())
             .await
             .expect("the session holds its sender");
-        match &*settled {
+        match &settled.link {
             Link::On { client, .. } => Ok(client.clone()),
             Link::Off { why } => Err(Error::Unreachable(why.clone())),
             Link::TlsFailed { why } => Err(Error::Tls(why.clone())),
@@ -721,7 +754,7 @@ impl Session {
                             why = client.closed() => break why,
                             _ = ticks.tick() => {
                                 if self.idle() {
-                                    self.state.send_replace(Link::Idle);
+                                    self.set_link(Link::Idle);
                                     return;
                                 }
                                 // One that doesn't answer is closed then.
@@ -735,14 +768,14 @@ impl Session {
                         }
                     };
                     tracing::info!(tv = %self.name, %why, "the connection to the TV ended");
-                    self.state.send_replace(Link::Off { why });
+                    self.set_link(Link::Off { why });
                     false
                 }
                 Err(error) => {
                     let paused = error.is_unanswered_prompt();
                     let why = describe(self.ip, &error);
                     tracing::debug!(tv = %self.name, %why, "can't connect to the TV");
-                    self.state.send_replace(match error {
+                    self.set_link(match error {
                         webos::Error::Tls { .. } => Link::TlsFailed { why },
                         _ => Link::Off { why },
                     });
@@ -769,12 +802,12 @@ impl Session {
     /// connection the session's.
     async fn connect(&self) -> Result<Arc<Client>, webos::Error> {
         let key = self.pairings.get(&self.name).key;
-        if !self.state.borrow().failed() {
-            self.state.send_replace(Link::Connecting);
+        if !self.state.borrow().link.failed() {
+            self.set_link(Link::Connecting);
         }
         let prompted = || {
             tracing::info!(tv = %self.name, "the TV shows its pairing prompt");
-            self.state.send_replace(Link::Pairing);
+            self.set_link(Link::Pairing);
         };
         let paired =
             webos::connect(&self.transport, self.ip.into(), key.as_deref(), prompted).await?;
@@ -809,7 +842,7 @@ impl Session {
             return Err(webos::Error::Closed(client.closed().await));
         }
         tracing::info!(tv = %self.name, "connected to the TV");
-        self.state.send_replace(Link::On {
+        self.set_link(Link::On {
             client: client.clone(),
             inputs,
         });
@@ -836,7 +869,7 @@ impl Drop for Hold {
 
 /// A page's hold on a TV: how its connection stands, as it changes.
 pub struct Watcher {
-    states: watch::Receiver<Link>,
+    states: watch::Receiver<Connection>,
     /// How the connection stood when last told.
     last: TvState,
     _hold: Hold,

@@ -65,6 +65,7 @@
   });
 
   const said = remote.querySelector(".tv-state");
+  const off = remote.querySelector(".tv-off");
   const inputs = remote.querySelector(".inputs");
   const typing = remote.querySelector(".typing");
   const power = remote.querySelectorAll("[data-power]");
@@ -95,6 +96,14 @@
     }, NOTICE_MS);
   }
 
+  function enableControls(state) {
+    for (const control of remote.querySelectorAll(".keys button, .dpad button, .typing")) {
+      control.disabled = control.dataset.power === "on"
+        ? state !== "off" && state !== "tls-failed"
+        : state !== "on";
+    }
+  }
+
   // Shows how the daemon's connection to the TV stands.
   function showTv(tv) {
     // Text typed into a TV that isn't on never arrived.
@@ -102,12 +111,17 @@
       forget();
     }
     remote.dataset.tv = tv.state;
-    // The power button matching the TV's state is shown pressed; either
-    // still sends its command when pressed.
+    off.hidden = tv.state !== "off";
+    if (off.hidden) {
+      off.open = false;
+    }
     for (const button of power) {
       button.setAttribute("aria-pressed", String(button.dataset.power === tv.state));
     }
     switch (tv.state) {
+      case "waking":
+        said.textContent = "Turning on…";
+        break;
       case "connecting":
         said.textContent = "Connecting to the TV…";
         break;
@@ -122,10 +136,11 @@
         said.textContent = tv.why;
         break;
       case "off":
-        // Off, as the pressed Off button shows, or out of reach, for this.
-        said.textContent = tv.why.charAt(0).toUpperCase() + tv.why.slice(1);
+        said.textContent = "";
+        off.querySelector("div").textContent = tv.why;
         break;
     }
+    enableControls(tv.state);
     said.title = said.textContent;
     fit();
   }
@@ -143,6 +158,9 @@
     }
   });
   document.addEventListener("click", (event) => {
+    if (!off.contains(event.target)) {
+      off.open = false;
+    }
     if (!said.contains(event.target)) {
       said.classList.remove("open");
     }
@@ -180,12 +198,16 @@
       show("connected", "Connected");
     });
     opened.addEventListener("message", (event) => {
+      if (socket !== opened) {
+        return;
+      }
       try {
         const answer = JSON.parse(event.data);
         if (answer.refused) {
           // The refused action may have been typing, which the TV's field
           // then lacks, so this one starts afresh.
           forget();
+          enableControls(remote.dataset.tv);
           notice(`Refused: ${answer.refused}`);
         } else if (answer.state) {
           showTv(answer);
@@ -199,6 +221,7 @@
         return;
       }
       socket = null;
+      showTv({ state: "connecting" });
       show("lost", "Disconnected; trying again");
       retry = setTimeout(connect, RETRY_MS);
       // Refused outright, as when the TV is no longer declared, the page
@@ -238,6 +261,7 @@
     if (document.hidden) {
       const closing = socket;
       socket = null;
+      showTv({ state: "connecting" });
       closing?.close();
     } else {
       show("connecting", "Connecting");
@@ -266,6 +290,7 @@
   document.addEventListener("keydown", (event) => {
     const pressed = KEYS[event.key];
     if (
+      remote.dataset.tv !== "on" ||
       !pressed ||
       event.altKey ||
       event.ctrlKey ||
@@ -281,7 +306,13 @@
     send({ action: "press", buttons: [pressed] });
   });
   for (const button of power) {
-    button.addEventListener("click", () => send({ action: button.dataset.power }));
+    button.addEventListener("click", () => {
+      // Block a second tap before the Node reports the wake attempt.
+      if (button.dataset.power === "on") {
+        button.disabled = true;
+      }
+      send({ action: button.dataset.power });
+    });
   }
 
   // The field mirrors the TV's: each change is sent as characters to
@@ -330,6 +361,7 @@
     }
   });
 
+  showTv({ state: "connecting" });
   show("connecting", "Connecting");
   connect();
 })();

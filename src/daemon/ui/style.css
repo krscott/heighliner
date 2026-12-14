@@ -757,6 +757,15 @@ form.stack button {
   cursor: pointer;
 }
 
+.tv-off {
+  position: relative;
+}
+
+.tv-off summary {
+  cursor: pointer;
+}
+
+.tv-off[open],
 .tv-state.open {
   z-index: 1;
   max-height: none;
@@ -769,7 +778,12 @@ form.stack button {
   box-shadow: 0 0.25rem 1rem rgb(0 0 0 / 0.2);
 }
 
-.tv-remote[data-tv="off"] .tv-state,
+.tv-remote :disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+
 .tv-remote[data-tv="tls-failed"] .tv-state,
 .tv-remote[data-tv="pairing"] .tv-state {
   color: var(--warn);

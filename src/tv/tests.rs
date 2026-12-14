@@ -278,7 +278,10 @@ async fn turning_on_one_in_standby_learns_its_mac_and_wakes_it() {
     // It comes on only once found in standby, so On has to wake it.
     let mut watcher = tvs.watch(&f.name, &f.declared);
     let waking = async {
-        while !matches!(watcher.changed().await, TvState::Off { why } if why == IN_STANDBY) {}
+        while !matches!(
+            watcher.changed().await,
+            TvState::Waking | TvState::Off { .. }
+        ) {}
         assert!(!tvs.pairings.get(&f.name).macs.is_empty());
         f.tv.screen().standby = false;
     };
@@ -292,6 +295,58 @@ async fn turning_on_one_in_standby_learns_its_mac_and_wakes_it() {
         matches!(turned_on, Ok(()) | Err(Error::Wake(_))),
         "{turned_on:?}"
     );
+}
+
+#[tokio::test]
+async fn waking_survives_the_requesting_page_and_hides_retries_from_other_pages() {
+    let f = fixture().await;
+    f.pair().await;
+    let mut page = f.tvs.watch(&f.name, &f.declared);
+    f.tv.turn_off();
+    assert!(matches!(page.changed().await, TvState::Off { .. }));
+    let session = f.tvs.session(&f.name, &f.declared);
+    tokio::select! {
+        result = session.wait_for_wake(WAKE_TIMEOUT) => panic!("{result:?}"),
+        state = page.changed() => assert_eq!(state, &TvState::Waking),
+    }
+    drop(page);
+    let mut other = f.tvs.watch(&f.name, &f.declared);
+    assert_eq!(other.state(), &TvState::Waking);
+    let mut states = session.state.subscribe();
+    tokio::time::timeout(WAIT, states.wait_for(|c| c.link.failed()))
+        .await
+        .unwrap()
+        .unwrap();
+    f.tv.screen().off = false;
+    assert!(matches!(
+        tokio::time::timeout(WAIT, other.changed()).await.unwrap(),
+        TvState::On { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_wake_timeout_restores_off_and_keeps_retrying() {
+    let f = fixture().await;
+    f.pair().await;
+    let mut page = f.tvs.watch(&f.name, &f.declared);
+    f.tv.turn_off();
+    assert!(matches!(page.changed().await, TvState::Off { .. }));
+    let session = f.tvs.session(&f.name, &f.declared);
+    let observe = async {
+        assert_eq!(page.changed().await, &TvState::Waking);
+        assert!(matches!(page.changed().await, TvState::Off { .. }));
+    };
+    let (result, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(session.wait_for_wake(Duration::from_millis(100)), observe)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(Error::DidNotWake(_))));
+    f.tv.screen().off = false;
+    assert!(matches!(
+        tokio::time::timeout(WAIT, page.changed()).await.unwrap(),
+        TvState::On { .. }
+    ));
 }
 
 #[tokio::test]

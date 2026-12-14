@@ -56,7 +56,8 @@ const LOGO: &str = "/ui/logo.svg";
 
 /// Pages load only the daemon's own script, style and images, can't be
 /// framed, and send forms only to it.
-const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+const POLICY: &str = "default-src 'none'; script-src 'self' \
+    'sha256-dSYZZJY3J1vGbUvdPCE+98pDbI6yDn9LFb8mwb4Lk5A='; style-src 'self'; \
     connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; \
     frame-ancestors 'none'";
 
@@ -303,6 +304,9 @@ fn any_page(
                 title { (title) " · heighliner on " (me) }
                 link rel="icon" type="image/svg+xml" href=(LOGO);
                 link rel="stylesheet" href="/ui/style.css";
+                script data-audio[crate::daemon::audio::enabled()] {
+                    (maud::PreEscaped(include_str!("ui/icons.js")))
+                }
                 script src="/ui/bar.js" defer {}
                 @match kind {
                     Kind::Live => {

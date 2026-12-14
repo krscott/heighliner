@@ -48,7 +48,7 @@
 
   const fullscreen = document.querySelector(".fullscreen");
   if (document.fullscreenEnabled) {
-    fullscreen.hidden = false;
+    fullscreen.disabled = false;
     fullscreen.addEventListener("click", () => {
       if (document.fullscreenElement) {
         document.exitFullscreen();
@@ -219,5 +219,4 @@
     // without live updates, such as KB/M's, which learn it no other way.
     list();
   });
-
 })();

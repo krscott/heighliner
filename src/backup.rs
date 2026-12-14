@@ -82,6 +82,9 @@ pub struct Backups {
     /// Whether this Node has pulled another Node's records, so that it
     /// knows a `keep` changed while it was down.
     pulled: tokio::sync::watch::Sender<bool>,
+    /// Bumped when Backup declarations change, so receivers and retention
+    /// recheck right away rather than waiting for their next tick.
+    config_changed: tokio::sync::watch::Sender<u64>,
 }
 
 impl Backups {
@@ -96,12 +99,19 @@ impl Backups {
             retention: retention::Retention::open(state_dir, password_file)?,
             unscheduled: Mutex::default(),
             pulled: tokio::sync::watch::Sender::new(false),
+            config_changed: tokio::sync::watch::Sender::new(0),
         })
     }
 
     /// Says that this Node has pulled another Node's records.
     pub fn pulled(&self) {
         self.pulled.send_replace(true);
+    }
+
+    /// Signals that Backup declarations may have changed, waking receivers
+    /// and retention without waiting for their next tick.
+    pub fn config_changed(&self) {
+        self.config_changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// How this Node's part in Backups goes.
@@ -214,8 +224,12 @@ impl Backups {
     pub async fn receive<T: LocalApi>(&self, api: &T, db: &Mutex<ConfigDb>) {
         let mut checks = tokio::time::interval(RECEIVE_CHECK_EVERY);
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut changed = self.config_changed.subscribe();
         loop {
-            checks.tick().await;
+            tokio::select! {
+                _ = checks.tick() => {}
+                Ok(()) = changed.changed() => {}
+            }
             // Destinations name Nodes by machine name, which can change.
             let net = match api.status().await {
                 Ok(net) => net,
@@ -240,13 +254,18 @@ impl Backups {
     /// Backup's record can't be read, since that Backup's `keep` may keep
     /// more than the last one seen, and it can't be told where it sends.
     pub async fn retain<T: LocalApi>(&self, api: &T, db: &Mutex<ConfigDb>) {
+        let mut changed = self.config_changed.subscribe();
         let mut pulled = self.pulled.subscribe();
         let _ = tokio::time::timeout(FIRST_PULL_WAIT, pulled.wait_for(|pulled| *pulled)).await;
+        let _ = changed.borrow_and_update();
         let mut checks = tokio::time::interval(RETENTION_CHECK_EVERY);
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut waiting = false;
         loop {
-            checks.tick().await;
+            tokio::select! {
+                _ = checks.tick() => {}
+                Ok(()) = changed.changed() => {}
+            }
             let unreadable = db.lock().unwrap().config().has_unreadable_backups();
             if unreadable != waiting {
                 waiting = unreadable;

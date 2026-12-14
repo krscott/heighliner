@@ -4,7 +4,11 @@
 # and web UI see the Fleet, a Backup declared on one keeps snapshots on the
 # other, which only adds to them and alone deletes them as the Backup's
 # retention says, and Remote Input sent from one reaches the other's kernel.
-{ pkgs, module }:
+{
+  pkgs,
+  module,
+  package ? null,
+}:
 
 let
   certificates = pkgs.runCommand "headscale-certificates" { nativeBuildInputs = [ pkgs.openssl ]; } ''
@@ -27,7 +31,8 @@ let
       user = "alice";
       pullEvery = 2;
       backups.passwordFile = "/etc/heighliner-restic";
-    };
+    }
+    // pkgs.lib.optionalAttrs (package != null) { inherit package; };
     users.users.alice.isNormalUser = true;
     environment.etc.heighliner-restic = {
       text = "correct horse battery staple";

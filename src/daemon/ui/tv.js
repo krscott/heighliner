@@ -4,10 +4,66 @@
 // whenever it changes.
 "use strict";
 (() => {
-  const remote = document.querySelector(".tv-remote[data-socket]");
+  // Only follow links supplied by this Node, even if storage is stale.
+  const remote = document.querySelector(".tv-remote");
+  let saved;
+  try {
+    saved = localStorage.getItem("tv");
+  } catch {
+    // Storage may be disabled.
+  }
+  function remember(link) {
+    try {
+      localStorage.setItem("tv", link.href);
+    } catch {
+      // The remote works without a preference.
+    }
+  }
   if (!remote) {
+    const links = [...document.querySelectorAll("#available-tvs a")];
+    const chosen = links.length === 1 ? links[0] : links.find(link => link.href === saved);
+    if (chosen && location.hash !== "#available-tvs") {
+      location.replace(chosen.href);
+    }
+    for (const link of links) {
+      link.addEventListener("click", () => remember(link));
+    }
     return;
   }
+
+  const menu = document.getElementById("tvs");
+  const local = [...menu.querySelectorAll("a[data-socket]")];
+  const selected = menu.querySelector("[aria-current]") ||
+    local.find(link => link.href === saved) || local[0];
+  selected.setAttribute("aria-current", "page");
+  remote.querySelector(".tv-picker span").textContent = selected.textContent;
+  document.title = selected.textContent + " · " + document.title;
+  if (location.pathname !== selected.pathname) {
+    history.replaceState(null, "", selected.pathname);
+  }
+  remember(selected);
+
+  const others = document.getElementById("other-tvs");
+  let loading = false;
+  menu.addEventListener("beforetoggle", async (event) => {
+    if (event.newState !== "open" || loading) {
+      return;
+    }
+    loading = true;
+    others.textContent = "Asking the other Nodes…";
+    try {
+      const response = await fetch(others.dataset.src);
+      if (!response.ok) {
+        throw new Error();
+      }
+      others.innerHTML = await response.text();
+    } catch {
+      others.textContent = "Couldn’t list other TVs. Reopen to retry.";
+    } finally {
+      loading = false;
+    }
+  });
+
   const said = remote.querySelector(".tv-state");
   const inputs = remote.querySelector(".inputs");
   const typing = remote.querySelector(".typing");
@@ -109,7 +165,7 @@
     if (socket || document.hidden) {
       return;
     }
-    const url = new URL(remote.dataset.socket, location.href);
+    const url = new URL(selected.dataset.socket, location.href);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     const opened = new WebSocket(url);
     socket = opened;

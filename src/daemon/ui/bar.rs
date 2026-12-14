@@ -231,7 +231,7 @@ pub(super) fn alert(alert: &Alert) -> Markup {
 /// Icons, as the lines they draw on a 24-pixel square.
 const APPS: &[&str] = &["M4 6h16", "M4 12h16", "M4 18h16"];
 const BACK: &[&str] = &["M15 18l-6-6 6-6"];
-const MENU: &[&str] = &["M6 9l6 6 6-6"];
+pub(super) const MENU: &[&str] = &["M6 9l6 6 6-6"];
 const SPEAKER_MUTED: &[&str] = &["M3 9h4l5-4v14l-5-4H3z", "M16 9l6 6m0-6-6 6"];
 const SPEAKER: &[&str] = &["M3 9h4l5-4v14l-5-4H3z", "M16 9q3 3 0 6", "M19 5q7 7 0 14"];
 const MIC: &[&str] = &[
@@ -405,7 +405,12 @@ async fn app_menu_contents<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Re
 /// `path` on its own UI.
 fn node_menu(status: &Status, port: u16, path: &str) -> Markup {
     let others = other_nodes(status, port);
-    let path = path.trim_start_matches('/');
+    // Keep an explicit Node switch on that Node even if all its TVs are elsewhere.
+    let path = if path == tv::PAGE {
+        "tv#available-tvs"
+    } else {
+        path.trim_start_matches('/')
+    };
     html! {
         ul {
             li {

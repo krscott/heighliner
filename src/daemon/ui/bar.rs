@@ -405,7 +405,12 @@ async fn app_menu_contents<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Re
 /// `path` on its own UI.
 fn node_menu(status: &Status, port: u16, path: &str) -> Markup {
     let others = other_nodes(status, port);
-    let path = path.trim_start_matches('/');
+    // Keep an explicit Node switch on that Node even if all its TVs are elsewhere.
+    let path = if path == tv::PAGE {
+        "tv#available-tvs"
+    } else {
+        path.trim_start_matches('/')
+    };
     html! {
         ul {
             li {

@@ -1203,7 +1203,9 @@ async fn the_tv_remote_opens_with_a_picker_or_says_how_to_declare_a_tv() {
     );
 
     assert!(
-        remote.contains(&format!(r#"href="http://127.0.0.2:{port}/tv""#)),
+        remote.contains(&format!(
+            r#"href="http://127.0.0.2:{port}/tv#available-tvs""#
+        )),
         "{remote}"
     );
     let (code, _, others) = get_page(&daemon, "/ui/other-tvs").await;
@@ -1212,6 +1214,15 @@ async fn the_tv_remote_opens_with_a_picker_or_says_how_to_declare_a_tv() {
     assert!(
         others.contains(&format!(r#"href="http://127.0.0.2:{port}/tv/office""#)),
         "{others}"
+    );
+
+    let (code, _, moved) = get_page(&daemon, "/tv/office").await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    assert!(
+        moved.contains(&format!(
+            r#"href="http://127.0.0.2:{port}/tv/office">Open office on nas"#
+        )),
+        "{moved}"
     );
 
     let (code, _, missing) = get_page(&daemon, "/tv/den").await;

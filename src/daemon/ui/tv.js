@@ -22,7 +22,7 @@
   if (!remote) {
     const links = [...document.querySelectorAll("#available-tvs a")];
     const chosen = links.length === 1 ? links[0] : links.find(link => link.href === saved);
-    if (chosen) {
+    if (chosen && location.hash !== "#available-tvs") {
       location.replace(chosen.href);
     }
     for (const link of links) {

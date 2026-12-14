@@ -83,15 +83,16 @@ fn elsewhere(view: &FleetTvs, status: &Status, port: u16) -> Markup {
                     h2 { (view.node_name(&node.node)) }
                     @if let Some(problem) = &node.problem {
                         p.note { (problem) }
-                    }
-                    ul {
-                        @for tv in tvs {
-                            li {
-                                @match remote_href(status, port, &tv.node, &tv.name) {
-                                    Some(href) => a href=(href) { (tv.name) },
-                                    None => span { (tv.name) },
+                    } @else {
+                        ul {
+                            @for tv in tvs {
+                                li {
+                                    @match remote_href(status, port, &tv.node, &tv.name) {
+                                        Some(href) => a href=(href) { (tv.name) },
+                                        None => span { (tv.name) },
+                                    }
+                                    span.note { (tv.tv.address) }
                                 }
-                                span.note { (tv.tv.address) }
                             }
                         }
                     }
@@ -124,7 +125,7 @@ fn controls(tvs: &BTreeMap<TvName, Tv>, host: &str, requested: Option<&str>) -> 
         section.tv-remote data-max-text=(MAX_TEXT) {
             noscript { p.callout { "The TV Remote needs JavaScript." } }
             button.tv-picker type="button" popovertarget="tvs" title="Switch TV" {
-                span {} (icon(MENU))
+                span { (requested.unwrap_or("Choose a TV")) } (icon(MENU))
             }
             div #tvs .menu popover {
                 h2 { (host) }
@@ -190,8 +191,14 @@ async fn remote<T: LocalApi + Clone>(
     if let Some(tv) = requested
         && !tvs.keys().any(|name| name.as_str() == tv)
     {
+        let view = api.fleet_tvs(status.clone()).await;
         let main = html! {
             h1 { "No TV " (tv) " on " (host) }
+            @for found in view.tvs.iter().filter(|found| found.name.as_str() == tv) {
+                @if let Some(href) = remote_href(&status, api.port, &found.node, &found.name) {
+                    p { a href=(href) { "Open " (tv) " on " (view.node_name(&found.node)) } }
+                }
+            }
             p { a href=(PAGE) { "Open TV Remote" } }
         };
         return page(

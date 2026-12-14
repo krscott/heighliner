@@ -299,6 +299,7 @@ fn status_names_flags_replication_and_nodes() {
         name: Some(name.to_owned()),
         ip: None,
         departed: false,
+        offline: false,
         reach,
     };
     let at = crate::hlc::Timestamp::from_millis(0);
@@ -351,9 +352,11 @@ fn status_names_flags_replication_and_nodes() {
             unscheduled: None,
             destinations: vec![
                 crate::api::DestinationStatus {
+                    receiver_offline: false,
                     destination: "laptop:/b".into(),
                     off_node: true,
                     run: Some(crate::backup::run::DestinationRun {
+                        miss: Some(crate::backup::run::Miss::Other),
                         at,
                         error: Some("refused".into()),
                         missing: None,
@@ -368,6 +371,7 @@ fn status_names_flags_replication_and_nodes() {
                     }),
                 },
                 crate::api::DestinationStatus {
+                    receiver_offline: false,
                     destination: "nas:/b".into(),
                     off_node: false,
                     run: None,
@@ -404,4 +408,19 @@ Problems:
         crate::protocol::MAJOR
     );
     assert_eq!(text, expected);
+    let mut offline = status;
+    offline.nodes[1].offline = true;
+    let text = format_status(&offline);
+    assert!(text.contains("nas: offline"));
+    assert!(text.contains("nas:/b: waiting for source to come online"));
+    assert!(text.contains("laptop:/b: failed"));
+    offline.backups[0].destinations[0]
+        .run
+        .as_mut()
+        .unwrap()
+        .miss = Some(crate::backup::run::Miss::Unreachable);
+    let text = format_status(&offline);
+    assert!(text.contains(
+        "waiting for source to come online; last snapshot at 1970-01-01T00:00:00Z; retention failed"
+    ));
 }

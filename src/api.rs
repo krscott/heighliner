@@ -85,6 +85,14 @@ pub struct Status {
     pub problems: Vec<Problem>,
 }
 
+impl Status {
+    pub(crate) fn offline(&self, id: &NodeId) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.node == *id && node.offline && !node.departed)
+    }
+}
+
 /// One of the Fleet's problems: a sentence, and what it is about.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
@@ -136,11 +144,24 @@ pub struct DestinationStatus {
     pub destination: String,
     /// Whether it is on another Node than the Backup's.
     pub off_node: bool,
+    /// Tailscale reports the remote receiver offline.
+    #[serde(default)]
+    pub receiver_offline: bool,
     /// The latest try there, if its Node said.
     pub run: Option<DestinationRun>,
     /// How retention was last applied in its repository there, if its
     /// receiver said.
     pub retention: Option<RetentionRun>,
+}
+
+impl DestinationStatus {
+    /// A successful snapshot or an actual failure remains visible while offline.
+    pub(crate) fn waiting(&self, source_offline: bool) -> bool {
+        let offline = source_offline || self.receiver_offline;
+        self.run
+            .as_ref()
+            .map_or(offline, |run| run.waiting(offline))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +173,9 @@ pub struct NodeStatus {
     pub ip: Option<IpAddr>,
     /// Whether it left the Fleet.
     pub departed: bool,
+    /// Tailscale reports this Node offline, independently of the last round.
+    #[serde(default)]
+    pub offline: bool,
     pub reach: Reach,
 }
 

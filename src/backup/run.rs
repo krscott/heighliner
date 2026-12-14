@@ -51,10 +51,13 @@ pub struct DestinationRun {
     pub at: Timestamp,
     /// Why no snapshot was taken there, if none was.
     pub error: Option<String>,
+    /// How the attempt failed, if classified by its Node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss: Option<Miss>,
     /// What the latest snapshot there is missing, if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<String>,
-    /// How many tries in a row, this one included, took no snapshot there.
+    /// Consecutive failures, excluding waits for an offline receiver.
     pub failures: u32,
     /// When the try that took the latest snapshot there ended, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,10 +68,61 @@ pub struct DestinationRun {
     pub next_due: Option<Timestamp>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Miss {
+    /// Unanswered while offline. Counted only for retry backoff.
+    Offline {
+        tries: u32,
+    },
+    Unreachable,
+    Other,
+}
+
+#[derive(Debug)]
+enum Failure {
+    Unreachable(String),
+    Other(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 impl DestinationRun {
+    pub(crate) fn waiting(&self, offline: bool) -> bool {
+        match self.miss {
+            Some(Miss::Offline { .. }) => true,
+            Some(Miss::Other) => false,
+            Some(Miss::Unreachable) => offline,
+            // Reports without a classification carry only probe's diagnostic.
+            None => {
+                offline
+                    && self.error.as_deref().is_some_and(|error| {
+                        error.starts_with("can't reach the receiver at ")
+                            || (error.starts_with("the receiver at ")
+                                && error.ends_with(" isn't answering"))
+                    })
+            }
+        }
+    }
+
+    fn offline_tries(&self) -> u32 {
+        match self.miss {
+            Some(Miss::Offline { tries }) => tries,
+            _ => 0,
+        }
+    }
+
     /// When the destination is tried again, if it was missed.
     fn retry_at(&self) -> Option<Timestamp> {
-        let doublings = self.failures.checked_sub(1)?.min(16);
+        let doublings = self
+            .failures
+            .max(self.offline_tries())
+            .checked_sub(1)?
+            .min(16);
         let delay = RETRY_AFTER
             .saturating_mul(1 << doublings)
             .min(MAX_RETRY_AFTER);
@@ -258,13 +312,19 @@ impl Runner {
         tailnet: &Tailnet,
     ) -> Runs {
         tracing::info!(backup = %name, "taking a backup's snapshots");
+        let keep = |destination: &Destination, taken, next_due| {
+            let offline = tailnet
+                .owned_devices()
+                .any(|device| device.name == destination.node && device.online == Some(false));
+            self.keep(name, destination, taken, next_due, offline)
+        };
         let mut tried = Runs::new();
         let mut answering = Vec::new();
         for destination in destinations {
             match self.reach(destination, me, tailnet).await {
                 Ok(addr) => answering.push((destination, addr)),
                 Err(error) => {
-                    let run = self.keep(name, destination, Err(error), None);
+                    let run = keep(destination, Err(error), None);
                     tried.insert(destination.clone(), run);
                 }
             }
@@ -279,7 +339,7 @@ impl Runner {
                     self.snapshot_to(addr, destination, name, backup, me, prepared)
                         .await
                 }
-                Err(error) => Err(error.clone()),
+                Err(error) => Err(error.clone().into()),
             };
             let next_due = match taken {
                 Ok(_) => schedule::next_after(&backup.schedule, Timestamp::now())
@@ -288,7 +348,7 @@ impl Runner {
                     .flatten(),
                 Err(_) => None,
             };
-            let run = self.keep(name, destination, taken, next_due);
+            let run = keep(destination, taken, next_due);
             tried.insert(destination.clone(), run);
         }
         tried
@@ -301,17 +361,19 @@ impl Runner {
         destination: &Destination,
         me: &NodeId,
         tailnet: &Tailnet,
-    ) -> Result<SocketAddr, String> {
+    ) -> Result<SocketAddr, Failure> {
         if self.password_file.is_none() {
             return Err(
-                "this Node has no restic password file, so it can't take snapshots".to_owned(),
+                "this Node has no restic password file, so it can't take snapshots"
+                    .to_owned()
+                    .into(),
             );
         }
         let addr = receiver_address(destination, tailnet, self.port)?;
         let found = repository_of(destination, me)?;
         let known = self.state.lock().unwrap().found.contains(&found);
         if !probe(addr, found.path.as_str()).await? && known {
-            return Err(gone(destination));
+            return Err(gone(destination).into());
         }
         Ok(addr)
     }
@@ -362,15 +424,19 @@ impl Runner {
         &self,
         name: &BackupName,
         destination: &Destination,
-        taken: Result<Option<String>, String>,
+        taken: Result<Option<String>, Failure>,
         next_due: Option<Timestamp>,
+        offline: bool,
     ) -> DestinationRun {
         match &taken {
             Ok(None) => tracing::info!(backup = %name, %destination, "took a snapshot"),
             Ok(Some(missing)) => {
                 tracing::warn!(backup = %name, %destination, %missing, "took a snapshot missing files")
             }
-            Err(error) => {
+            Err(Failure::Unreachable(_)) if offline => {
+                tracing::info!(backup = %name, %destination, "waiting for the receiver to come online")
+            }
+            Err(Failure::Unreachable(error) | Failure::Other(error)) => {
                 tracing::warn!(backup = %name, %destination, %error, "couldn't take a snapshot")
             }
         }
@@ -382,19 +448,39 @@ impl Runner {
             Ok(missing) => DestinationRun {
                 at,
                 error: None,
+                miss: None,
                 missing,
                 failures: 0,
                 snapshot_at: Some(at),
                 next_due,
             },
-            Err(error) => DestinationRun {
-                at,
-                error: Some(error),
-                missing: last.and_then(|run| run.missing.clone()),
-                failures: last.map_or(0, |run| run.failures).saturating_add(1),
-                snapshot_at: last.and_then(|run| run.snapshot_at),
-                next_due: last.and_then(|run| run.next_due),
-            },
+            Err(error) => {
+                let (message, miss) = match error {
+                    Failure::Other(message) => (message, Miss::Other),
+                    Failure::Unreachable(message) if offline => (
+                        message,
+                        Miss::Offline {
+                            tries: last
+                                .map_or(0, DestinationRun::offline_tries)
+                                .saturating_add(1),
+                        },
+                    ),
+                    Failure::Unreachable(message) => (message, Miss::Unreachable),
+                };
+                DestinationRun {
+                    at,
+                    miss: Some(miss),
+                    error: Some(message),
+                    missing: last.and_then(|run| run.missing.clone()),
+                    failures: if matches!(miss, Miss::Offline { .. }) {
+                        0
+                    } else {
+                        last.map_or(0, |run| run.failures).saturating_add(1)
+                    },
+                    snapshot_at: last.and_then(|run| run.snapshot_at),
+                    next_due: last.and_then(|run| run.next_due),
+                }
+            }
         };
         runs.insert(destination.clone(), run.clone());
         self.save(&state);
@@ -419,7 +505,7 @@ impl Runner {
         backup: &Backup,
         me: &NodeId,
         prepared: &Prepared,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, Failure> {
         let staged = prepared.staged.as_ref();
         let found = repository_of(destination, me)?;
         let path = found.path.as_str();
@@ -438,7 +524,7 @@ impl Runner {
         // been made since, by another Backup while this one waited its turn.
         match (probe(addr, path).await?, making) {
             (true, None) => {}
-            (false, None) => return Err(gone(destination)),
+            (false, None) => return Err(gone(destination).into()),
             (found_there, Some(making)) => {
                 let making = if found_there {
                     making
@@ -463,7 +549,7 @@ impl Runner {
                             ),
                             false => String::new(),
                         };
-                        return Err(format!("can't make the repository: {output}{hint}"));
+                        return Err(format!("can't make the repository: {output}{hint}").into());
                     }
                     making
                 };
@@ -499,7 +585,7 @@ impl Runner {
         let missing = match output.status.code() {
             Some(0) => None,
             Some(INCOMPLETE) => Some(restic_tail(&output)),
-            _ => return Err(restic_tail(&output)),
+            _ => return Err(restic_tail(&output).into()),
         };
         let left_out = match staged {
             Some(staged) => self.copies_left_out(&repository, &output, staged).await,
@@ -741,22 +827,25 @@ pub fn receiver_address(
 
 /// Whether the repository at `path` exists on the receiver at `addr`. A
 /// receiver that refuses says why here, which restic wouldn't show.
-async fn probe(addr: SocketAddr, path: &str) -> Result<bool, String> {
+async fn probe(addr: SocketAddr, path: &str) -> Result<bool, Failure> {
     let ask = async {
         let stream = TcpStream::connect(addr).await?;
         crate::http::get(stream, &addr.to_string(), &format!("{path}/config")).await
     };
     let (status, body) = tokio::time::timeout(PROBE_TIMEOUT, ask)
         .await
-        .map_err(|_| format!("the receiver at {addr} isn't answering"))?
-        .map_err(|error| format!("can't reach the receiver at {addr}: {error}"))?;
+        .map_err(|_| Failure::Unreachable(format!("the receiver at {addr} isn't answering")))?
+        .map_err(|error| {
+            Failure::Unreachable(format!("can't reach the receiver at {addr}: {error}"))
+        })?;
     match status.as_u16() {
         200 => Ok(true),
         404 => Ok(false),
         _ => Err(format!(
             "the receiver refused ({status}): {}",
             String::from_utf8_lossy(&body).trim()
-        )),
+        )
+        .into()),
     }
 }
 
@@ -1176,6 +1265,7 @@ mod tests {
         // snapshot_at.
         let at = Timestamp::from_millis(1_767_261_600_000);
         let kept = DestinationRun {
+            miss: None,
             at,
             error: None,
             missing: None,
@@ -1227,11 +1317,11 @@ mod tests {
         let runner = Runner::open(dir.path(), None, 0).unwrap();
         let name = BackupName::new("docs").unwrap();
         let nas: Destination = "nas:/b".parse().unwrap();
-        let taken = runner.keep(&name, &nas, Ok(Some("/a/secret".into())), None);
-        let failed = runner.keep(&name, &nas, Err("refused".into()), None);
+        let taken = runner.keep(&name, &nas, Ok(Some("/a/secret".into())), None, false);
+        let failed = runner.keep(&name, &nas, Err("refused".to_owned().into()), None, false);
         assert_eq!(failed.snapshot_at, taken.snapshot_at);
         assert_eq!(failed.missing.as_deref(), Some("/a/secret"));
-        let complete = runner.keep(&name, &nas, Ok(None), None);
+        let complete = runner.keep(&name, &nas, Ok(None), None, false);
         assert_eq!(complete.missing, None);
     }
 
@@ -1247,7 +1337,9 @@ mod tests {
         )]));
         let as_alpha = serve_as(&receiver, &alpha).await;
         let repository = crate::backup::repository(&missing, &alpha);
-        let error = probe(as_alpha, &repository).await.unwrap_err();
+        let Failure::Other(error) = probe(as_alpha, &repository).await.unwrap_err() else {
+            panic!("expected a refusal")
+        };
         assert!(
             error.contains("503") && error.contains("isn't a directory"),
             "{error}"
@@ -1278,6 +1370,7 @@ mod tests {
             .await;
         let run = &runs[&backup.destinations[0]];
         let error = run.error.as_deref().unwrap();
+        assert_eq!(run.miss, Some(Miss::Unreachable));
         assert!(error.contains("can't reach the receiver"), "{error}");
         assert!(!ran.exists());
         assert!(!dir.path().join("sqlite").exists());
@@ -1306,6 +1399,43 @@ mod tests {
             many.retry_at(),
             Some(many.at.saturating_add(MAX_RETRY_AFTER))
         );
+    }
+
+    #[tokio::test]
+    async fn offline_tries_back_off_but_do_not_count_as_failures_after_rejoin() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Runner::open(dir.path(), Some(dir.path().join("password")), 1).unwrap();
+        let runner = open();
+        let online = tailnet();
+        let mut nas = online.others()[0].clone();
+        nas.online = Some(false);
+        let offline = Tailnet::new(online.me().clone(), vec![nas]).unwrap();
+        let dest = "nas:/b".parse::<Destination>().unwrap();
+        let backup = Backup::new(vec![AbsPath::new("/a").unwrap()], vec![dest.clone()]);
+        let name = BackupName::new("docs").unwrap();
+        let me = &online.me().id;
+        for tries in 1..=2 {
+            let runs = runner
+                .run(&name, &backup, &backup.destinations, me, &offline)
+                .await;
+            let run = &runs[&dest];
+            assert_eq!(run.failures, 0);
+            assert_eq!(run.miss, Some(Miss::Offline { tries }));
+            assert_eq!(
+                run.retry_at(),
+                Some(run.at.saturating_add(RETRY_AFTER * tries))
+            );
+        }
+        drop(runner);
+        let runner = open();
+        assert!(runner.last_runs()[&name][&dest].waiting(false));
+        for failures in 1..=2 {
+            let runs = runner
+                .run(&name, &backup, &backup.destinations, me, &online)
+                .await;
+            assert_eq!(runs[&dest].failures, failures);
+            assert!(!runs[&dest].waiting(false));
+        }
     }
 
     #[tokio::test]

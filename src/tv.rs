@@ -244,6 +244,10 @@ pub enum TvState {
     On {
         inputs: Vec<Input>,
     },
+    /// TCP connected but the secure session failed.
+    TlsFailed {
+        why: String,
+    },
     /// It can't be reached, which usually means it's off.
     Off {
         why: String,
@@ -255,6 +259,7 @@ pub enum TvState {
 pub enum Error {
     /// It couldn't be reached or paired with.
     Unreachable(String),
+    Tls(String),
     /// It refused or failed a request.
     Failed(webos::Error),
     /// Turning it on needs its MAC address, which isn't known yet, and it
@@ -272,6 +277,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unreachable(why) => write!(f, "the TV is off or can't be reached: {why}"),
+            Self::Tls(why) => f.write_str(why),
             Self::Failed(error) => error.fmt(f),
             Self::NoMac(why) => write!(
                 f,
@@ -454,7 +460,7 @@ impl Tvs {
     async fn ready(&self, name: &TvName, tv: &Tv) -> Result<(Hold, Arc<Client>), Error> {
         let session = self.session(name, tv);
         let hold = Hold::new(&session);
-        let client = session.client().await.map_err(Error::Unreachable)?;
+        let client = session.client().await?;
         Ok((hold, client))
     }
 
@@ -522,7 +528,8 @@ impl Tvs {
             macs = self.pairings.get(name).macs;
             match reached {
                 Ok(_) => return Ok(()),
-                Err(why) if macs.is_empty() => return Err(Error::NoMac(why)),
+                Err(Error::Unreachable(why)) if macs.is_empty() => return Err(Error::NoMac(why)),
+                Err(error) if macs.is_empty() => return Err(error),
                 Err(_) => {}
             }
         }
@@ -543,10 +550,11 @@ impl Tvs {
         .await;
         match on {
             Ok(Ok(_)) => Ok(()),
-            _ => Err(Error::DidNotWake(match &*session.state.borrow() {
-                Link::Off { why } => why.clone(),
-                _ => "it didn't answer in time".to_owned(),
-            })),
+            _ => Err(match &*session.state.borrow() {
+                Link::TlsFailed { why } => Error::Tls(why.clone()),
+                Link::Off { why } => Error::DidNotWake(why.clone()),
+                _ => Error::DidNotWake("it didn't answer in time".to_owned()),
+            }),
         }
     }
 }
@@ -589,12 +597,19 @@ enum Link {
         client: Arc<Client>,
         inputs: Vec<Input>,
     },
+    TlsFailed {
+        why: String,
+    },
     Off {
         why: String,
     },
 }
 
 impl Link {
+    fn failed(&self) -> bool {
+        matches!(self, Self::Off { .. } | Self::TlsFailed { .. })
+    }
+
     fn state(&self) -> TvState {
         match self {
             Link::Idle | Link::Connecting => TvState::Connecting,
@@ -602,6 +617,7 @@ impl Link {
             Link::On { inputs, .. } => TvState::On {
                 inputs: inputs.clone(),
             },
+            Link::TlsFailed { why } => TvState::TlsFailed { why: why.clone() },
             Link::Off { why } => TvState::Off { why: why.clone() },
         }
     }
@@ -630,7 +646,10 @@ impl Session {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
-        if matches!(*self.state.borrow(), Link::Idle | Link::Off { .. }) {
+        if matches!(
+            *self.state.borrow(),
+            Link::Idle | Link::Off { .. } | Link::TlsFailed { .. }
+        ) {
             self.state.send_replace(Link::Connecting);
         }
         let session = self.clone();
@@ -648,11 +667,11 @@ impl Session {
     /// Has the task, if it is waiting to connect again, try now.
     fn retry(&self) {
         let retrying = self.state.send_if_modified(|link| {
-            let off = matches!(link, Link::Off { .. });
-            if off {
+            let failed = link.failed();
+            if failed {
                 *link = Link::Connecting;
             }
-            off
+            failed
         });
         if retrying {
             self.retry_now.notify_one();
@@ -661,18 +680,19 @@ impl Session {
 
     /// The connection, once ready, connecting if needed: if the last try
     /// failed, it tries again rather than give its old reason. Fails
-    /// saying why the TV is off.
-    async fn client(self: &Arc<Self>) -> Result<Arc<Client>, String> {
+    /// saying why the connection failed.
+    async fn client(self: &Arc<Self>) -> Result<Arc<Client>, Error> {
         self.start();
         self.retry();
         let mut states = self.state.subscribe();
         let settled = states
-            .wait_for(|link| matches!(link, Link::On { .. } | Link::Off { .. }))
+            .wait_for(|link| matches!(link, Link::On { .. }) || link.failed())
             .await
             .expect("the session holds its sender");
         match &*settled {
             Link::On { client, .. } => Ok(client.clone()),
-            Link::Off { why } => Err(why.clone()),
+            Link::Off { why } => Err(Error::Unreachable(why.clone())),
+            Link::TlsFailed { why } => Err(Error::Tls(why.clone())),
             _ => unreachable!("waited for one of these"),
         }
     }
@@ -718,9 +738,14 @@ impl Session {
                     self.state.send_replace(Link::Off { why });
                     false
                 }
-                Err((why, paused)) => {
+                Err(error) => {
+                    let paused = error.is_unanswered_prompt();
+                    let why = describe(self.ip, &error);
                     tracing::debug!(tv = %self.name, %why, "can't connect to the TV");
-                    self.state.send_replace(Link::Off { why });
+                    self.state.send_replace(match error {
+                        webos::Error::Tls { .. } => Link::TlsFailed { why },
+                        _ => Link::Off { why },
+                    });
                     paused
                 }
             };
@@ -742,20 +767,17 @@ impl Session {
 
     /// Connects and pairs, saving what the TV gives, and makes the
     /// connection the session's.
-    /// Fails saying why, and whether to wait to be asked before trying
-    /// again.
-    async fn connect(&self) -> Result<Arc<Client>, (String, bool)> {
+    async fn connect(&self) -> Result<Arc<Client>, webos::Error> {
         let key = self.pairings.get(&self.name).key;
-        if !matches!(*self.state.borrow(), Link::Off { .. }) {
+        if !self.state.borrow().failed() {
             self.state.send_replace(Link::Connecting);
         }
         let prompted = || {
             tracing::info!(tv = %self.name, "the TV shows its pairing prompt");
             self.state.send_replace(Link::Pairing);
         };
-        let paired = webos::connect(&self.transport, self.ip.into(), key.as_deref(), prompted)
-            .await
-            .map_err(|error| (describe(self.ip, &error), error.is_unanswered_prompt()))?;
+        let paired =
+            webos::connect(&self.transport, self.ip.into(), key.as_deref(), prompted).await?;
         let client = Arc::new(paired.client);
         self.pairings
             .update(&self.name, |pairing| pairing.key = Some(paired.key));
@@ -773,7 +795,7 @@ impl Session {
             }
         }
         if client.in_standby().await {
-            return Err((IN_STANDBY.to_owned(), false));
+            return Err(webos::Error::Closed(IN_STANDBY.to_owned()));
         }
         let inputs = match client.inputs().await {
             Ok(inputs) => inputs,
@@ -784,7 +806,7 @@ impl Session {
         };
         // A request that timed out closed it.
         if client.is_closed() {
-            return Err((client.closed().await, false));
+            return Err(webos::Error::Closed(client.closed().await));
         }
         tracing::info!(tv = %self.name, "connected to the TV");
         self.state.send_replace(Link::On {

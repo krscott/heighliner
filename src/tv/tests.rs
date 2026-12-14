@@ -446,3 +446,31 @@ fn pairings_saved_after_a_failed_write() {
     let reopened = Pairings::open(&state_dir);
     assert_eq!(reopened.get(&name).key.as_deref(), Some("k"));
 }
+
+#[tokio::test]
+async fn a_failed_tls_handshake_does_not_report_the_tv_as_off() {
+    use tokio::io::AsyncWriteExt;
+    let f = fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tvs = Tvs::with_transport(
+        f.state_dir.path(),
+        Transport::tls_on(listener.local_addr().unwrap().port()),
+    );
+    let rejecting = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        }
+    });
+    let mut watcher = tvs.watch(&f.name, &f.declared);
+    tokio::time::timeout(WAIT, async {
+        while !matches!(watcher.changed().await, TvState::TlsFailed { .. }) {}
+        let error = tvs.inputs(&f.name, &f.declared).await.unwrap_err();
+        assert!(
+            error.to_string().starts_with("TLS handshake with "),
+            "{error}"
+        );
+    })
+    .await
+    .unwrap();
+    rejecting.abort();
+}

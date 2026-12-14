@@ -21,13 +21,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
-use tokio_rustls::rustls::crypto::{self, CryptoProvider};
-use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use tokio_rustls::rustls::{self, ClientConfig, DigitallySignedStruct, SignatureScheme};
+use tokio_native_tls::{TlsConnector, native_tls};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{self, Message, http::Uri};
 
@@ -52,38 +46,18 @@ pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 const MANIFEST: &str = include_str!("manifest.json");
 
 /// How the client reaches a TV.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Transport {
-    /// TLS, or none for a test's fake TV.
-    tls: Option<TlsConnector>,
+    /// Only test servers may use plain websockets.
+    tls: bool,
     port: u16,
-}
-
-impl fmt::Debug for Transport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Transport")
-            .field("tls", &self.tls.is_some())
-            .field("port", &self.port)
-            .finish()
-    }
 }
 
 impl Transport {
     /// TLS on [`PORT`], as TVs serve it.
     pub fn tls() -> Self {
-        // Deprecated for lacking post-quantum key exchange, which TVs don't
-        // offer, and which wouldn't help a session whose certificate isn't
-        // checked; ring builds without the C toolchain aws-lc needs.
-        #[allow(deprecated)]
-        let provider = Arc::new(crypto::ring::default_provider());
-        let config = ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .expect("ring supports the default protocol versions")
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
-            .with_no_client_auth();
         Self {
-            tls: Some(TlsConnector::from(Arc::new(config))),
+            tls: true,
             port: PORT,
         }
     }
@@ -91,12 +65,12 @@ impl Transport {
     /// Plain websockets on `port`, as a test's fake TV serves them.
     #[cfg(test)]
     pub fn plain(port: u16) -> Self {
-        Self { tls: None, port }
+        Self { tls: false, port }
     }
 
     /// TLS on `port`, as a test's server serves it.
     #[cfg(test)]
-    fn tls_on(port: u16) -> Self {
+    pub(super) fn tls_on(port: u16) -> Self {
         Self {
             port,
             ..Self::tls()
@@ -105,81 +79,52 @@ impl Transport {
 
     /// Opens a websocket to `path` at `ip`, on this transport's port.
     async fn open(&self, ip: IpAddr, path: &str) -> Result<Ws, Error> {
-        let scheme = if self.tls.is_some() { "wss" } else { "ws" };
+        let scheme = if self.tls { "wss" } else { "ws" };
         let addr = SocketAddr::new(ip, self.port);
         let url = format!("{scheme}://{addr}{path}");
-        let opening = async {
-            let tcp = TcpStream::connect(addr)
-                .await
-                .map_err(|source| Error::Connect { addr, source })?;
-            let stream: Box<dyn Io> = match &self.tls {
-                Some(tls) => Box::new(
-                    tls.connect(ServerName::IpAddress(ip.into()), tcp)
-                        .await
-                        .map_err(|source| Error::Connect { addr, source })?,
-                ),
-                None => Box::new(tcp),
-            };
-            let (ws, _) = tokio_tungstenite::client_async(url.as_str(), stream)
-                .await
-                .map_err(Error::Websocket)?;
-            Ok(ws)
-        };
-        tokio::time::timeout(CONNECT_TIMEOUT, opening)
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
             .await
             .map_err(|_| Error::Timeout("connecting"))?
+            .map_err(|source| Error::Connect { addr, source })?;
+        let stream: Box<dyn Io> = if self.tls {
+            let tls = tokio::time::timeout_at(deadline, connect_tls(ip, tcp))
+                .await
+                .map_err(|_| Error::Tls {
+                    addr,
+                    why: "timed out".to_owned(),
+                })?
+                .map_err(|error| Error::Tls {
+                    addr,
+                    why: error.to_string(),
+                })?;
+            Box::new(tls)
+        } else {
+            Box::new(tcp)
+        };
+        let (ws, _) = tokio::time::timeout_at(
+            deadline,
+            tokio_tungstenite::client_async(url.as_str(), stream),
+        )
+        .await
+        .map_err(|_| Error::Timeout("opening the websocket"))?
+        .map_err(Error::Websocket)?;
+        Ok(ws)
     }
 }
 
-/// Accepts any certificate: TVs present self-signed ones that don't name
-/// their address. Signatures are still checked, so the session is with the
-/// holder of the certificate's key.
-#[derive(Debug)]
-struct AnyCertificate(Arc<CryptoProvider>);
-
-impl ServerCertVerifier for AnyCertificate {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
+// Older webOS TVs serve self-signed X.509 v1 certificates over TLS 1.2.
+// OpenSSL can verify the handshake signature even with these certificates.
+async fn connect_tls(
+    ip: IpAddr,
+    tcp: TcpStream,
+) -> Result<tokio_native_tls::TlsStream<TcpStream>, native_tls::Error> {
+    let tls = native_tls::TlsConnector::builder()
+        .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
+        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_hostnames(true)
+        .build()?;
+    TlsConnector::from(tls).connect(&ip.to_string(), tcp).await
 }
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -194,6 +139,10 @@ pub enum Error {
     Connect {
         addr: SocketAddr,
         source: io::Error,
+    },
+    Tls {
+        addr: SocketAddr,
+        why: String,
     },
     Websocket(tungstenite::Error),
     /// It didn't answer in time, while doing what's named.
@@ -214,10 +163,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connect { addr, source } => write!(f, "can't connect to {addr}: {source}"),
+            Self::Tls { addr, why } => write!(f, "TLS handshake with {addr} failed: {why}"),
             Self::Websocket(error) => write!(f, "the websocket failed: {error}"),
             Self::Timeout(what) => write!(f, "the TV didn't answer in time {what}"),
             Self::PromptTimeout => f.write_str("no one accepted the TV's pairing prompt in time"),
-            Self::Closed(why) => write!(f, "the connection ended: {why}"),
+            Self::Closed(why) => f.write_str(why),
             Self::Denied(why) => write!(f, "the TV turned down pairing: {why}"),
             Self::Refused(why) => write!(f, "the TV refused: {why}"),
             Self::Unexpected(what) => write!(f, "the TV answered something unexpected: {what}"),
@@ -408,7 +358,7 @@ async fn next_frame(ws: &mut Ws) -> Result<Frame, Error> {
                     .map_err(|error| Error::Unexpected(error.to_string()));
             }
             Some(Ok(Message::Close(_))) | None => {
-                return Err(Error::Closed("the TV closed it".to_owned()));
+                return Err(Error::Closed("the TV closed the connection".to_owned()));
             }
             Some(Ok(_)) => {}
             Some(Err(error)) => return Err(Error::Websocket(error)),
@@ -442,7 +392,7 @@ async fn read(
     if turning_off.load(Ordering::SeqCst) {
         end(&ended, TURNED_OFF);
     } else {
-        end(&ended, "the TV closed it");
+        end(&ended, "the TV closed the connection");
     }
     // Their requests fail now rather than at their timeout.
     pending.lock().unwrap().clear();
@@ -516,12 +466,11 @@ impl Client {
         }
         match answered.await {
             Ok(frame) => frame.answer(),
-            Err(_) => Err(Error::Closed(
-                self.ended
-                    .borrow()
-                    .clone()
-                    .unwrap_or_else(|| "the TV closed it".to_owned()),
-            )),
+            Err(_) => {
+                Err(Error::Closed(self.ended.borrow().clone().unwrap_or_else(
+                    || "the TV closed the connection".to_owned(),
+                )))
+            }
         }
     }
 
@@ -724,30 +673,55 @@ impl Pointer {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
+    use openssl::{
+        asn1::Asn1Time,
+        hash::MessageDigest,
+        pkey::PKey,
+        rsa::Rsa,
+        x509::{X509, X509Name},
+    };
     use tokio::net::TcpListener;
-    use tokio_rustls::TlsAcceptor;
-    use tokio_rustls::rustls::ServerConfig;
-    use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+    use tokio_native_tls::TlsAcceptor;
 
     use super::*;
 
-    /// A TV's self-signed certificate, naming neither its address nor any
-    /// authority, is accepted, and the session pairs over it.
     #[tokio::test]
-    async fn pairs_over_tls_with_a_self_signed_certificate() {
-        let cert = rcgen::generate_simple_self_signed(["lgwebostv".to_owned()]).unwrap();
-        let key = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-        #[allow(deprecated)]
-        let provider = Arc::new(crypto::ring::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.cert.der().clone()], key)
+    async fn a_stalled_tls_handshake_is_a_tls_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let transport = Transport::tls_on(addr.port());
+        // The TCP backlog accepts the connection but no server answers the ClientHello.
+        let result = transport.open(addr.ip(), "/").await;
+        assert!(matches!(result, Err(Error::Tls { why, .. }) if why == "timed out"));
+    }
+
+    #[tokio::test]
+    async fn pairs_with_a_self_signed_v1_certificate_over_tls12() {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509Name::builder().unwrap();
+        name.append_entry_by_text("CN", "lgwebostv").unwrap();
+        let name = name.build();
+        let mut cert = X509::builder().unwrap();
+        cert.set_version(0).unwrap();
+        cert.set_subject_name(&name).unwrap();
+        cert.set_issuer_name(&name).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
             .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(config));
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        let identity = native_tls::Identity::from_pkcs8(
+            &cert.build().to_pem().unwrap(),
+            &key.private_key_to_pem_pkcs8().unwrap(),
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(
+            native_tls::TlsAcceptor::builder(identity)
+                .max_protocol_version(Some(native_tls::Protocol::Tlsv12))
+                .build()
+                .unwrap(),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {

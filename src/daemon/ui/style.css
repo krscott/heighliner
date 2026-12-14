@@ -770,6 +770,7 @@ form.stack button {
 }
 
 .tv-remote[data-tv="off"] .tv-state,
+.tv-remote[data-tv="tls-failed"] .tv-state,
 .tv-remote[data-tv="pairing"] .tv-state {
   color: var(--warn);
 }

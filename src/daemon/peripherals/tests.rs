@@ -341,6 +341,46 @@ async fn disconnecting_and_forgetting_act_on_one_node() {
 }
 
 #[tokio::test]
+async fn disconnect_reports_an_automatic_reconnection() {
+    let local = FakeBluetooth::with([paired(HOME, "Headset", true)]);
+    let remote = FakeBluetooth::with([paired(HOME, "Headset", true)]);
+    let fleet = Fleet::start(vec![
+        ("127.0.0.1", local.clone()),
+        ("127.0.0.2", remote.clone()),
+    ])
+    .await;
+    let client = fleet.client().await;
+
+    let check = async |stack: FakeBluetooth, ip: &str| {
+        let action = PeripheralAction::Disconnect { node: node(ip) };
+        let request = client.act_on_peripheral(HOME, &action);
+        tokio::pin!(request);
+        let reconnect = async {
+            while stack.get(HOME).unwrap().connected {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            stack
+                .bluetooth()
+                .connect(&HOME.parse().unwrap())
+                .await
+                .unwrap();
+        };
+        tokio::select! {
+            result = &mut request => panic!("disconnect finished before verification: {result:?}"),
+            () = reconnect => {}
+        }
+        let message = refused(request.await);
+        assert!(
+            message.contains(&format!("Headset is still connected to {ip}")),
+            "{message}"
+        );
+        assert!(message.contains("reconnected automatically"), "{message}");
+    };
+    tokio::join!(check(local, "127.0.0.1"), check(remote, "127.0.0.2"));
+}
+
+#[tokio::test]
 async fn nodes_take_commands_only_as_json() {
     let a = FakeBluetooth::with([paired(HOME, "Q20 Home", false)]);
     let fleet = Fleet::start(vec![("127.0.0.1", a.clone())]).await;

@@ -196,6 +196,10 @@ for one that needs no PIN or passkey, such as a headset. Each Node's daemon
 reaches BlueZ on the system bus as its user, which BlueZ allows by default; a
 Node without BlueZ just lists no Peripherals.
 
+Disconnect keeps the pairing and checks the selected Node again after three
+seconds. If any Bluetooth link remains, including Low Energy, it reports an
+error. A Peripheral can reconnect automatically later.
+
 An Item is **Fully Replicated** only once every Replica has been confirmed
 current within one connected window; until then, the UI and `status` show the
 oldest confirmation instead. Files that sync replaced or deleted are kept in

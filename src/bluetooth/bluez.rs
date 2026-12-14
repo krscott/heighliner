@@ -231,6 +231,32 @@ fn is_bluez(error: &Error, name: &str) -> bool {
 }
 
 impl Objects {
+    // A Peripheral paired on one adapter can have a link on another
+    // without a second pairing.
+    fn links(&self, address: &Address) -> impl Iterator<Item = &Device> {
+        self.devices.iter().filter(move |device| {
+            device.peripheral.connected && device.peripheral.address == *address
+        })
+    }
+
+    fn peripherals(&self) -> Vec<Paired> {
+        let mut paired: BTreeMap<&Address, Paired> = self
+            .devices
+            .iter()
+            .rev()
+            .filter(|device| device.paired)
+            .map(|device| (&device.peripheral.address, device.peripheral.clone()))
+            .collect();
+        for device in &self.devices {
+            if device.peripheral.connected
+                && let Some(known) = paired.get_mut(&device.peripheral.address)
+            {
+                known.connected = true;
+            }
+        }
+        paired.into_values().collect()
+    }
+
     fn paired(&self, address: &Address) -> Option<&Device> {
         self.devices
             .iter()
@@ -427,15 +453,7 @@ impl Bluez {
             Err(Error::NoAdapter) => return Ok(None),
             Err(error) => return Err(error),
         };
-        // One per address, should it be paired on two adapters.
-        let paired: BTreeMap<&Address, &Paired> = objects
-            .devices
-            .iter()
-            .rev()
-            .filter(|device| device.paired)
-            .map(|device| (&device.peripheral.address, &device.peripheral))
-            .collect();
-        Ok(Some(paired.into_values().cloned().collect()))
+        Ok(Some(objects.peripherals()))
     }
 
     async fn adapter_proxy(&self, path: &OwnedObjectPath) -> Result<Adapter1Proxy<'static>, Error> {
@@ -503,15 +521,19 @@ impl Bluez {
 
     pub async fn disconnect(&self, address: &Address) -> Result<(), Error> {
         let objects = self.objects().await?;
-        let device = objects.paired(address).ok_or(Error::NotPaired)?;
-        if !device.peripheral.connected {
-            return Ok(());
-        }
-        let proxy = self.device_proxy(&device.path).await?;
-        match proxy.disconnect().await.map_err(bluez_error) {
-            Err(error) if !is_bluez(&error, "NotConnected") => Err(error),
-            _ => Ok(()),
-        }
+        objects.paired(address).ok_or(Error::NotPaired)?;
+        let disconnects = objects.links(address).map(async |device| {
+            let proxy = self.device_proxy(&device.path).await?;
+            match proxy.disconnect().await.map_err(bluez_error) {
+                Err(error) if !is_bluez(&error, "NotConnected") => Err(error),
+                _ => Ok(()),
+            }
+        });
+        // Finish every attempt even if another adapter fails.
+        futures_util::future::join_all(disconnects)
+            .await
+            .into_iter()
+            .collect()
     }
 
     pub async fn forget(&self, address: &Address) -> Result<(), Error> {
@@ -657,4 +679,29 @@ impl Bluez {
         }
         paired
     }
+}
+
+#[test]
+fn a_link_on_the_second_adapter_counts() {
+    use super::fake::paired;
+
+    let address = "00:11:22:33:44:55";
+    let device = |adapter: &str, is_paired, connected| Device {
+        path: OwnedObjectPath::try_from(format!("/{adapter}/dev")).unwrap(),
+        adapter: OwnedObjectPath::try_from(format!("/{adapter}")).unwrap(),
+        paired: is_paired,
+        seen: false,
+        peripheral: paired(address, adapter, connected),
+    };
+    let mut objects = Objects {
+        adapters: Vec::new(),
+        devices: vec![
+            device("first", true, false),
+            device("second", false, true),
+            device("third", true, true),
+        ],
+    };
+    assert_eq!(objects.links(&address.parse().unwrap()).count(), 2);
+    objects.devices.pop();
+    assert_eq!(objects.peripherals(), [paired(address, "first", true)]);
 }

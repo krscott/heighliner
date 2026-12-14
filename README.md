@@ -121,8 +121,12 @@ new input first. Mute applies to that device alone. WirePlumber routes streams
 that follow the default and handles Bluetooth profiles. Connect a Bluetooth
 headset through Peripherals first.
 
-Audio appears automatically when the configured user's PipeWire session has
-audio devices. The module supplies `pw-dump` and `wpctl`. The CLI uses
+Enable audio on each Node with `services.heighliner.audio.enable = true;`.
+The menu and CLI follow the active Wayland or X11 desktop on `seat0`, even
+while locked. This lets the owner's Tailscale devices control any normal
+NixOS user's audio, including unmuting their microphone. The menu hides at
+the login screen, on a text console, or when there are no audio devices.
+The module supplies `pw-dump` and `wpctl`. The CLI uses
 `GET /api/v1/audio` to list devices and `POST /api/v1/audio` to change them.
 
 Remote Input turns the web UI into a touchpad and keyboard for a Node, such as

@@ -207,6 +207,12 @@ in
       };
     };
 
+    audio.enable = lib.mkEnableOption ''
+      control of the active desktop's PipeWire devices on seat0. The owner's
+      Tailscale devices can select, mute, unmute and adjust outputs and
+      microphones for any local desktop user, even while locked
+    '';
+
     remoteInput.enable = lib.mkEnableOption ''
       Remote Input: the web UI's touchpad and keyboard for this Node. The
       daemon gets write access to /dev/uinput, to create a virtual keyboard
@@ -266,7 +272,44 @@ in
       };
     };
 
+    # Only the daemon can reach the socket. Start a helper on demand as
+    # the desktop user, without sharing their PipeWire socket or home.
+    users.groups.heighliner-audio = lib.mkIf cfg.audio.enable { };
+    systemd.sockets = lib.mkIf cfg.audio.enable (
+      lib.mapAttrs' (
+        _: user:
+        lib.nameValuePair "heighliner-audio@${user.name}" {
+          wantedBy = [ "sockets.target" ];
+          socketConfig = {
+            ListenStream = "/run/heighliner-audio/${user.name}.sock";
+            SocketGroup = "heighliner-audio";
+            SocketMode = "0660";
+            RemoveOnStop = true;
+          };
+        }
+      ) (lib.filterAttrs (_: user: user.isNormalUser) config.users.users)
+    );
+
+    systemd.services."heighliner-audio@" = lib.mkIf cfg.audio.enable {
+      description = "Heighliner audio controls for %i";
+      path = [
+        pkgs.pipewire
+        pkgs.wireplumber
+      ];
+      serviceConfig = {
+        User = "%i";
+        ExecStart = "${lib.getExe cfg.package} audio-service";
+        StandardInput = "socket";
+        StandardOutput = "journal";
+        NoNewPrivileges = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        ProtectSystem = "strict";
+        ProtectHome = "read-only";
+      };
+    };
+
     systemd.services.heighliner = {
+      environment.HEIGHLINER_AUDIO = lib.mkIf cfg.audio.enable "1";
       description = "heighliner";
       wantedBy = [ "multi-user.target" ];
       # The config file may be on a mount, as a home may be.
@@ -289,8 +332,6 @@ in
       # restic takes Backups' snapshots, rest-server receives them, and
       # systemd-analyze reads their schedules.
       path = [
-        pkgs.pipewire
-        pkgs.wireplumber
         pkgs.restic
         pkgs.restic-rest-server
         config.systemd.package
@@ -329,7 +370,8 @@ in
         );
         # /dev/uinput is the daemon's alone; the user's own sessions don't
         # get it.
-        SupplementaryGroups = lib.optional cfg.remoteInput.enable "uinput";
+        SupplementaryGroups =
+          lib.optional cfg.remoteInput.enable "uinput" ++ lib.optional cfg.audio.enable "heighliner-audio";
         # TVs, on the LAN, and Wake-on-LAN's broadcast, for the daemon only.
         IPAddressAllow =
           service.IPAddressAllow ++ cfg.tvNetworks ++ lib.optional (cfg.tvNetworks != [ ]) "255.255.255.255";

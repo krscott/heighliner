@@ -1413,6 +1413,7 @@ async fn open_when_ready(
 
 mod api;
 mod audio;
+pub use audio::serve_audio;
 mod conflicts;
 mod peripherals;
 mod tvs;

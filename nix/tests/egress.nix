@@ -13,8 +13,10 @@ pkgs.testers.runNixOSTest {
       services.heighliner = {
         enable = true;
         user = "alice";
+        audio.enable = true;
       };
       users.users.alice.isNormalUser = true;
+      users.users.bob.isNormalUser = true;
       environment.systemPackages = [
         pkgs.curl
         # Runs a command inside a unit's cgroup, under its IP filters.
@@ -46,6 +48,16 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("heighliner-syncthing.service")
     machine.wait_until_succeeds("test -S /run/heighliner/syncthing.sock")
     machine.wait_for_unit("heighliner.service")
+
+    with subtest("Only the daemon can ask for another user's audio, and a console has none"):
+        socket = "/run/heighliner-audio/bob.sock"
+        machine.wait_for_unit("heighliner-audio@bob.socket")
+        request = f"curl -sS --max-time 10 --unix-socket {socket} http://localhost/api/v1/audio"
+        machine.fail(f"runuser -u alice -- {request}")
+        result = machine.succeed(f"runuser -u alice -G heighliner-audio -- {request} -w '%{{http_code}}'")
+        assert result.endswith("503") and "Can't access this Node's audio" in result, result
+        machine.wait_for_unit("heighliner-audio@bob.service")
+        machine.succeed("test $(systemctl show -p MainPID --value heighliner-audio@bob.service | xargs ps -o user= -p) = bob")
 
     with subtest("Syncthing's first configuration is hardened"):
         config = machine.succeed("cat /var/lib/heighliner/syncthing/config.xml")

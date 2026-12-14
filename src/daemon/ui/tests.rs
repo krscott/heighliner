@@ -1205,7 +1205,7 @@ async fn remote_input_goes_from_the_page_to_the_virtual_keyboard_and_pointer() {
 }
 
 #[tokio::test]
-async fn remote_input_processes_queued_messages_before_a_quick_close() {
+async fn remote_input_defers_first_ping_and_completes_close_handshake() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 
@@ -1229,9 +1229,9 @@ async fn remote_input_processes_queued_messages_before_a_quick_close() {
         .insert(header::ORIGIN, format!("http://{addr}").parse().unwrap());
     let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
 
-    // No unsolicited Ping on connect: a client that sends a burst and closes
-    // without reading would otherwise reset the TCP connection with unread
-    // data and drop queued messages on the server.
+    // No unsolicited Ping on connect: a client that sends a burst and exits
+    // without reading would otherwise close with unread bytes in its receive
+    // buffer, sending a TCP RST and discarding unsent frames on the client.
     assert!(
         tokio::time::timeout(Duration::from_millis(50), socket.next())
             .await
@@ -1239,30 +1239,8 @@ async fn remote_input_processes_queued_messages_before_a_quick_close() {
         "the server sent a frame before the first ping interval elapsed"
     );
 
-    socket
-        .send(tungstenite::Message::text(r#"{"type":"text","text":"Hi"}"#))
-        .await
-        .unwrap();
-    // Wait until the server is mid-message (sleeping STROKE_GAP before 'i'),
-    // then send the remaining frames and close without reading.
-    let mut all = Vec::new();
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            all.extend(virtual_input.take());
-            if all
-                .iter()
-                .flatten()
-                .any(|e| *e == Event::Press(evdev::KeyCode::KEY_H))
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("H is emitted");
-
     for message in [
+        r#"{"type":"text","text":"Hi"}"#,
         r#"{"type":"keys","keys":["ctrl","escape"]}"#,
         r#"{"type":"move","x":5,"y":-3}"#,
         r#"{"type":"button","button":"left","down":true}"#,
@@ -1272,25 +1250,24 @@ async fn remote_input_processes_queued_messages_before_a_quick_close() {
             .await
             .unwrap();
     }
-    let _ = socket.send(tungstenite::Message::Close(None)).await;
-    drop(socket);
+    socket
+        .send(tungstenite::Message::Close(None))
+        .await
+        .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            all.extend(virtual_input.take());
-            if all
-                .iter()
-                .flatten()
-                .any(|e| *e == Event::Release(evdev::KeyCode::BTN_LEFT))
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for BTN_LEFT release; recorded: {all:?}"));
+    // The server processes every queued message, releases held buttons, and
+    // flushes its Close reply before shutting down the connection.
+    let reply = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("the server answered Close")
+        .expect("stream yielded a frame")
+        .expect("Close frame read cleanly");
+    assert!(
+        matches!(reply, tungstenite::Message::Close(_)),
+        "expected Close reply, got {reply:?}"
+    );
 
+    let all = virtual_input.take();
     for expected in [
         Event::Press(evdev::KeyCode::KEY_LEFTSHIFT),
         Event::Press(evdev::KeyCode::KEY_H),

@@ -224,7 +224,8 @@ pkgs.testers.runNixOSTest {
             # The URL first: -H takes every argument after it. Without -E,
             # websocat sends Close on stdin EOF and waits for the server to
             # finish closing rather than exiting with unread frames.
-            f" | websocat {url} -H 'Origin: http://alpha.tailnet:7130'"
+            f" | websocat {url} -H 'Origin: http://alpha.tailnet:7130'",
+            timeout=30,
         )
         for seen in [
             "(KEY_LEFTSHIFT), value 1",

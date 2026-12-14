@@ -305,13 +305,13 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
                 popovertarget="peripherals" title=(here.connected.title()) {
                 (icon(BLUETOOTH))
             }
-            button #audio-button .icon-button type="button" hidden popovertarget="audio" title="Audio" {
+            button #audio-button .icon-button type="button" disabled popovertarget="audio" title="Audio" {
                 span.silent { (icon(SPEAKER_MUTED)) }
                 span.low { (icon(&["M3 9h4l5-4v14l-5-4H3z", "M16 9q3 3 0 6"])) }
                 span.high { (icon(SPEAKER)) }
             }
             // Shown where the browser can make the page fullscreen.
-            button.icon-button.fullscreen type="button" hidden title="Fullscreen"
+            button.icon-button.fullscreen type="button" title="Fullscreen"
                 aria-pressed="false" {
                 span.enter { (icon(ENTER_FULLSCREEN)) }
                 span.exit { (icon(EXIT_FULLSCREEN)) }

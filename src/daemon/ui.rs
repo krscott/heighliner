@@ -303,7 +303,7 @@ fn any_page(
                 title { (title) " · heighliner on " (me) }
                 link rel="icon" type="image/svg+xml" href=(LOGO);
                 link rel="stylesheet" href="/ui/style.css";
-                script src="/ui/bar.js" defer {}
+                script src="/ui/bar.js" {}
                 @match kind {
                     Kind::Live => {
                         script src="/ui/live.js" defer {}

@@ -444,6 +444,11 @@ form.stack button {
   color: var(--bad);
 }
 
+:root:not([data-audio]) #audio-button,
+:root:not([data-audio="silent"]) #audio-button .silent,
+:root:not([data-audio="low"]) #audio-button .low,
+:root:not([data-audio="high"]) #audio-button .high,
+:root:not([data-fullscreen]) .fullscreen,
 .fullscreen[aria-pressed="true"] .enter,
 .fullscreen[aria-pressed="false"] .exit {
   display: none;

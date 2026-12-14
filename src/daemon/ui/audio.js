@@ -1,5 +1,14 @@
 // The current Node's audio session can appear or disappear after login.
-(() => {
+// Restore only the icon before first paint. Device names, controls and the
+// desktop session always come from this page's own request.
+try {
+  const icon = sessionStorage.getItem("audio-icon");
+  if (["silent", "low", "high"].includes(icon)) document.documentElement.dataset.audio = icon;
+} catch {
+  // Storage may be disabled.
+}
+
+document.addEventListener("readystatechange", () => {
   const button = document.getElementById("audio-button");
   const menu = document.getElementById("audio");
   const error = menu.querySelector(".failed");
@@ -84,17 +93,24 @@
   const input = controls(menu.querySelector('[data-kind="input"]'));
 
   function show(devices) {
+    button.disabled = false;
     const speaker = output(devices);
     const mic = input(devices);
     const silent = !speaker || speaker.muted || speaker.volume === 0;
-    button.querySelector(".silent").hidden = !silent;
-    button.querySelector(".low").hidden = silent || speaker.volume > 50;
-    button.querySelector(".high").hidden = silent || speaker.volume <= 50;
+    const icon = silent ? "silent" : speaker.volume > 50 ? "high" : "low";
+    const root = document.documentElement;
+    if (devices.length || open()) root.dataset.audio = icon;
+    else delete root.dataset.audio;
+    try {
+      if (devices.length) sessionStorage.setItem("audio-icon", icon);
+      else sessionStorage.removeItem("audio-icon");
+    } catch {
+      // Live updates work without storage.
+    }
     const level = speaker?.volume == null ? "" : speaker.volume + "%";
     button.title = ["Audio", speaker?.description, level, speaker?.muted && "Output muted",
       mic?.muted && "Microphone muted"].filter(Boolean).join(" · ");
     button.setAttribute("aria-label", button.title);
-    button.hidden = !devices.length && !open();
   }
 
   async function refresh() {
@@ -156,4 +172,4 @@
   });
   document.addEventListener("visibilitychange", refresh);
   refresh();
-})();
+}, { once: true });

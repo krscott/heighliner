@@ -43,7 +43,11 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
 async fn script() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        concat!(include_str!("bar.js"), "\n", include_str!("audio.js")),
+        if crate::daemon::audio::enabled() {
+            concat!(include_str!("bar.js"), "\n", include_str!("audio.js"))
+        } else {
+            include_str!("bar.js")
+        },
     )
 }
 

@@ -109,6 +109,10 @@ _Avoid_: Transfer, move, switch
 
 ## Audio
 
+**Active Desktop**:
+The user session on a **Node**’s main screen, including while locked.
+The login screen and text consoles have no **Active Desktop**.
+
 **Audio Output**:
 A destination for playback on a **Node**, such as a speaker or headset.
 
@@ -145,7 +149,7 @@ _Avoid_: Display, screen, device, Peripheral (a Peripheral is Bluetooth)
 - A **Data Conflict** is resolved by keeping one side and making the other a **Displaced Version**, which can be reversed within the **Retention Window**.
 - A **Peripheral** can be handed off only to a **Node** it is paired with; a **Handoff** leaves it connected to that **Node** alone.
 - A **Peripheral** may have a different name on each **Node** until one name is chosen for all of them.
-- A **Node** can have a default **Audio Output** and a default **Audio Input**.
+- A **Node**'s **Active Desktop** can have a default **Audio Output** and a default **Audio Input**.
 - A connected **Peripheral** can provide an **Audio Output**, an **Audio Input**, or both.
 - A **Node** takes **Remote Input** only once it is enabled on that **Node**.
 - A **TV** is reached only through the **Node** whose config file declares it.

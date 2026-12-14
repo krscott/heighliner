@@ -1,10 +1,13 @@
-//! The serving user's PipeWire session. WirePlumber owns routing, including
+//! The active desktop's PipeWire session. WirePlumber owns routing, including
 //! moving streams that follow a default and leaving pinned streams alone.
 
+mod desktop;
+
+use std::os::fd::AsFd;
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::Value;
@@ -14,8 +17,34 @@ use tokio::sync::Mutex;
 use super::api::{Answer, Refusal, invalid, rejected};
 use crate::api::{AUDIO, AudioAction, AudioDevice, AudioKind};
 
+pub(super) fn enabled() -> bool {
+    std::env::var("HEIGHLINER_AUDIO").as_deref() == Ok("1")
+}
+
 pub(super) fn router() -> Router {
-    Router::new().route(AUDIO, get(list).post(change))
+    if enabled() {
+        Router::new().route(AUDIO, get(desktop::list).post(desktop::change))
+    } else {
+        Router::new().route(
+            AUDIO,
+            axum::routing::any(|| async {
+                Refusal(
+                    StatusCode::FORBIDDEN,
+                    "Audio is disabled. Enable services.heighliner.audio.enable on this Node."
+                        .into(),
+                )
+            }),
+        )
+    }
+}
+
+/// Serve only the audio API on the listening socket supplied by systemd.
+pub async fn serve_audio() -> std::io::Result<()> {
+    let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let listener = std::os::unix::net::UnixListener::from(fd);
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::UnixListener::from_std(listener)?;
+    axum::serve(listener, Router::new().route(AUDIO, get(list).post(change))).await
 }
 
 fn unavailable(error: impl std::fmt::Display) -> Refusal {
@@ -109,7 +138,8 @@ async fn snapshot() -> Result<Vec<Device>, Refusal> {
     Ok(devices(&objects))
 }
 
-async fn list() -> Answer<Vec<AudioDevice>> {
+async fn list(headers: HeaderMap) -> Answer<Vec<AudioDevice>> {
+    desktop::verify(&headers).await?;
     Ok(Json(
         snapshot().await?.into_iter().map(|d| d.view).collect(),
     ))
@@ -122,11 +152,12 @@ fn conflict() -> Refusal {
     )
 }
 
-async fn change(body: Result<Json<AudioAction>, JsonRejection>) -> Answer<()> {
+async fn change(headers: HeaderMap, body: Result<Json<AudioAction>, JsonRejection>) -> Answer<()> {
     let Json(action) = body.map_err(rejected)?;
     // Serialize across listeners so two clients can't interleave a mute and switch.
     static EDIT: Mutex<()> = Mutex::const_new(());
     let _guard = EDIT.lock().await;
+    desktop::verify(&headers).await?;
     let devices = snapshot().await?;
     let current = |kind| {
         devices
@@ -140,6 +171,7 @@ async fn change(body: Result<Json<AudioAction>, JsonRejection>) -> Answer<()> {
         }
         Ok(d.id.to_string())
     };
+    desktop::verify(&headers).await?;
     match action {
         AudioAction::Select { kind, name } => {
             let target = devices
@@ -160,6 +192,7 @@ async fn change(body: Result<Json<AudioAction>, JsonRejection>) -> Answer<()> {
                     ));
                 }
             }
+            desktop::verify(&headers).await?;
             run("wpctl", &["set-default", &id]).await?;
         }
         AudioAction::Volume {

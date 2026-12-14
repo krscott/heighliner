@@ -7,6 +7,7 @@
   let timer;
   const edits = [];
   let reading;
+  let session;
 
   function controls(field) {
     const { kind } = field.dataset;
@@ -106,6 +107,8 @@
       const data = await response.json();
       if (controller.signal.aborted || menu.querySelector("input:active")) return;
       if (!response.ok) throw Error(data.error);
+      session = response.headers.get("X-Heighliner-Session");
+      if (!session) throw Error("Missing desktop session. Reload this page.");
       show(data);
     } catch (e) {
       if (controller.signal.aborted) return;
@@ -131,7 +134,9 @@
     while (edits.length) {
       try {
         const response = await fetch(menu.dataset.src, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(edits[0]),
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Heighliner-Session": session },
+          body: JSON.stringify(edits[0]),
         });
         if (!response.ok) {
           const reason = await response.json().catch(() => null);

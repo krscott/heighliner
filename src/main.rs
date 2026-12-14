@@ -35,6 +35,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    AudioService,
     /// Run this Node's daemon.
     Daemon {
         /// Where the daemon keeps its state.
@@ -253,6 +255,9 @@ fn main() -> ExitCode {
     let (port, tailscale_socket, on) = (cli.port, cli.tailscale_socket, cli.on);
     let daemon = matches!(cli.command, Command::Daemon { .. });
     let result = match cli.command {
+        Command::AudioService => runtime()
+            .block_on(daemon::serve_audio())
+            .map_err(|e| e.to_string()),
         Command::Daemon {
             state_dir,
             config_file,
@@ -329,7 +334,7 @@ async fn run_command(
     let me = client.me().as_str().to_owned();
     let local = [me.as_str(), client.name()];
     let done = match command {
-        Command::Daemon { .. } => unreachable!("run apart"),
+        Command::AudioService | Command::Daemon { .. } => unreachable!("run apart"),
         Command::Track {
             path,
             name,

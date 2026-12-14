@@ -4,8 +4,12 @@
     :root { color: #1d1f23; }
     @media (prefers-color-scheme: dark) { :root { color: #e6e8eb; } }
   </style>
-  <!-- The hull. -->
-  <ellipse cx="16" cy="16" rx="14" ry="10" transform="rotate(-18 16 16)" fill="none" stroke="currentColor" stroke-width="2"/>
-  <!-- Its mouth, touching the hull at one point, with two stars cut out of it. -->
-  <path fill="currentColor" fill-rule="evenodd" d="M13.24 12.2a8 5.26 0 1 0 16 0a8 5.26 0 1 0-16 0ZM20.2 8.7l1.04 2.86l2.86 1.04l-2.86 1.04l-1.04 2.86l-1.04-2.86l-2.86-1.04l2.86-1.04ZM25.6 8.3l.45 1.25l1.25.45l-1.25.45l-.45 1.25l-.45-1.25l-1.25-.45l1.25-.45Z"/>
+  <g transform="rotate(-32 16 16)" fill="currentColor">
+    <path fill-rule="evenodd" d="M9 5H23A8 11 0 0 1 23 27H9A8 11 0 0 1 9 5ZM23 8A5 8 0 1 0 23 24A5 8 0 1 0 23 8Z"/>
+    <path d="M20 16L27.03 14.39A4.15 6.65 0 0 1 27.03 17.61Z
+      M20 16L23.65 9.43A4.15 6.65 0 0 1 26.13 11.64Z
+      M20 16L26.13 20.36A4.15 6.65 0 0 1 23.65 22.57Z
+      M20 16L19.21 13.3A4.15 6.65 0 0 1 22 9.55Z
+      M20 16L22 22.45A4.15 6.65 0 0 1 19.21 18.7Z"/>
+  </g>
 </svg>

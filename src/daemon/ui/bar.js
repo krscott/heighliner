@@ -7,6 +7,18 @@
 // its own part.
 "use strict";
 (() => {
+  // Keep wheel input from changing volume or a focused number field.
+  function preventWheel(event) {
+    if (event.target.matches(':focus, [type="range"]')) event.preventDefault();
+  }
+  function protectFields() {
+    for (const field of document.querySelectorAll('input[type="range"], input[type="number"]')) {
+      field.addEventListener("wheel", preventWheel, { passive: false });
+    }
+  }
+  protectFields();
+  document.addEventListener("refetched", protectFields);
+
   const connection = document.querySelector(".bar .connection");
   document.addEventListener("connection", (event) => {
     const { state, text } = event.detail;
@@ -26,7 +38,7 @@
 
   // Takes the bar's Back, which keeps focus, its menu of Nodes, unless
   // that is open, and its Peripherals connected from `page`, this page
-  // fetched again. A page's Back never turns into Apps, nor Apps into Back.
+  // fetched again.
   function swapBar(page) {
     const up = document.getElementById("up");
     const href = page.getElementById("up")?.getAttribute("href");
@@ -116,6 +128,7 @@
   // fetches the menu again, open or not, which on a page without live
   // updates names the Peripherals connected on the bar.
   const peripherals = document.querySelector("#peripherals");
+  const listBody = peripherals.querySelector(".peripheral-list");
   // Reopening during a refresh or Connect shares the work already under way.
   let busy = false;
   // Keep a Connect error until the menu closes having shown it.
@@ -123,7 +136,7 @@
 
   function start() {
     busy = true;
-    for (const button of peripherals.querySelectorAll("button")) {
+    for (const button of listBody.querySelectorAll("button")) {
       button.disabled = true;
     }
   }
@@ -160,9 +173,9 @@
     }
     busy = false;
     if (shown === null) {
-      peripherals.replaceChildren(paragraph("note", "Couldn't list this Node's Peripherals."));
+      listBody.replaceChildren(paragraph("note", "Couldn't list this Node's Peripherals."));
     } else {
-      peripherals.innerHTML = shown;
+      listBody.innerHTML = shown;
       // A live page's own updates name them, which a slow menu, one that
       // read them before waiting on the other Nodes, would undo.
       if (document.body.dataset.kind !== "live") {
@@ -170,7 +183,7 @@
       }
     }
     if (failed !== null) {
-      peripherals.prepend(paragraph("callout failed", failed));
+      listBody.prepend(paragraph("callout failed", failed));
     }
   }
 
@@ -186,7 +199,7 @@
     } else if (!busy) {
       start();
       if (!peripherals.querySelector("#connected-here")) {
-        peripherals.replaceChildren(paragraph("note", "Asking the Nodes…"));
+        listBody.replaceChildren(paragraph("note", "Asking the Nodes…"));
       }
       list();
     }

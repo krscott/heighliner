@@ -286,21 +286,14 @@ fn any_page(
     content: Markup,
 ) -> Response {
     let me = node_name(status, &status.node);
-    let controls = kind == Kind::Controls;
     let markup = html! {
         (DOCTYPE)
         html lang="en" {
             head {
                 meta charset="utf-8";
-                @if controls {
-                    // The phone's keyboard shrinks the page rather than
-                    // covering it, so the touchpad shrinks and the keys stay
-                    // in view.
-                    meta name="viewport"
-                        content="width=device-width, initial-scale=1, interactive-widget=resizes-content";
-                } @else {
-                    meta name="viewport" content="width=device-width, initial-scale=1";
-                }
+                // Keep controls above the phone keyboard when the browser can resize the page.
+                meta name="viewport"
+                    content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content";
                 title { (title) " · heighliner on " (me) }
                 link rel="icon" type="image/svg+xml" href=(LOGO);
                 link rel="stylesheet" href="/ui/style.css";
@@ -676,10 +669,10 @@ fn button(action: &str, fields: &[(&str, &str)], label: &str) -> Markup {
 
 /// An action that takes a second step: opening `summary` shows what it
 /// does and its button.
-fn confirmed(summary: &str, explanation: &str, button: Markup) -> Markup {
+fn confirmed(summary: Markup, explanation: &str, button: Markup) -> Markup {
     html! {
         details.confirm {
-            summary { (summary) }
+            (summary)
             p.note { (explanation) }
             (button)
         }
@@ -754,7 +747,7 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
         }
         section {
             h2 { "Nodes" }
-            ul.cards {
+            ul.cards.nodes {
                 @for node in &status.nodes {
                     li.card {
                         p.title {
@@ -766,7 +759,7 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                         p { (reach(now, node)) }
                         @if node.departed {
                             details.confirm {
-                                summary { "Forget Node" }
+                                summary.danger { "Forget Node" }
                                 p.note {
                                     "Remove all this Node's Replicas and Backups from the Fleet. Files and snapshots stay. If the Node returns, its configuration applies again."
                                 }
@@ -851,7 +844,7 @@ fn replica_actions(item: &ItemStatus, replica: &ReplicaStatus, back: &str) -> Ma
                 (pause_button(&actions::replica_paused(item.id, node), replica.paused, back))
             }
             (confirmed(
-                "Remove",
+                html! { summary.danger { "Remove" } },
                 "It stops syncing. Its files stay where they are.",
                 button(&actions::remove(item.id, node), &[], "Remove this replica"),
             ))
@@ -903,7 +896,7 @@ async fn item<T: LocalApi + Clone>(
                 }
             }
             (confirmed(
-                "Untrack",
+                html! { summary.danger { "Untrack" } },
                 "Every replica stops syncing. Their files stay where they are.",
                 button(&actions::untrack(item.id), &[], &format!("Untrack {}", item.name)),
             ))
@@ -1137,7 +1130,7 @@ fn peripheral_card(view: &Peripherals, peripheral: &Peripheral) -> Markup {
                             (button(actions::PERIPHERAL, &[("peripheral", address), ("action", "handoff"), node], "Connect"))
                         }
                         (confirmed(
-                            "Forget",
+                            html! { summary.danger { "Forget" } },
                             &match (peripheral.paired.len(), view.not_shown().next()) {
                                 (2.., _) => format!("It is unpaired from {name}. Pairing it again there needs it in pairing mode."),
                                 (_, None) => format!("It is unpaired from {name}, the only Node it is paired with, so heighliner can't pair it again."),
@@ -1155,7 +1148,7 @@ fn peripheral_card(view: &Peripherals, peripheral: &Peripheral) -> Markup {
                     (name) " " span.badge.unknown { "not paired" }
                     div.actions {
                         (confirmed(
-                            "Pair",
+                            html! { summary { "Pair" } },
                             &format!(
                                 "Put it in pairing mode first. It is disconnected from the other Nodes, then {name} looks for it for {} seconds, pairs it and connects it.",
                                 bluetooth::SCAN.as_secs()

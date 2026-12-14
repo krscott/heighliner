@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::actions::same_origin;
-use super::bar::{MENU, icon};
+use super::bar::{MENU, icon, sheet_heading};
 use super::input::{PING_EVERY, RECHECK_EVERY, SILENCE};
 use super::{Kind, any_page, node_name, node_url, page, respond};
 use crate::api::{FleetTvs, Status};
@@ -131,6 +131,7 @@ fn controls(tvs: &BTreeMap<TvName, Tv>, host: &str, requested: Option<&str>) -> 
                 span { (requested.unwrap_or("Choose a TV")) } (icon(MENU))
             }
             div #tvs .menu popover {
+                (sheet_heading("tvs", "Switch TV"))
                 h2 { (host) }
                 ul {
                     @for (name, tv) in tvs {
@@ -157,7 +158,10 @@ fn controls(tvs: &BTreeMap<TvName, Tv>, host: &str, requested: Option<&str>) -> 
                 button type="button" data-power="off" aria-pressed="false" { "Off" }
                 button type="button" popovertarget="inputs" disabled { "Input" (icon(MENU)) }
             }
-            div #inputs .menu popover aria-label="Inputs" {}
+            div #inputs .menu popover aria-label="Inputs" {
+                (sheet_heading("inputs", "Inputs"))
+                div.input-list {}
+            }
             div.dpad {
                 (press("up", icon(UP), "Up"))
                 (press("left", icon(LEFT), "Left"))

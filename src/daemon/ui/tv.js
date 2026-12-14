@@ -82,6 +82,7 @@
   const off = remote.querySelector(".tv-off");
   const inputPicker = remote.querySelector('[popovertarget="inputs"]');
   const inputs = document.getElementById("inputs");
+  const inputList = inputs.querySelector(".input-list");
   const typing = remote.querySelector(".typing");
   const power = remote.querySelectorAll("[data-power]");
   const note = document.querySelector(".bar-note");
@@ -111,7 +112,7 @@
   }
 
   function enableControls(state) {
-    inputPicker.disabled = state !== "on" || !inputs.childElementCount;
+    inputPicker.disabled = state !== "on" || !inputList.childElementCount;
     for (const control of remote.querySelectorAll("[data-power], [data-press], .typing")) {
       control.disabled = control.dataset.power === "on"
         ? state !== "off" && state !== "tls-failed"
@@ -124,7 +125,7 @@
     // The input list and typed text belong to the live connection.
     if (tv.state !== "on") {
       inputs.hidePopover();
-      inputs.replaceChildren();
+      inputList.replaceChildren();
       forget();
     }
     remote.dataset.tv = tv.state;
@@ -146,7 +147,7 @@
         said.textContent = "Accept the prompt on the TV to let heighliner control it.";
         break;
       case "on":
-        said.textContent = "";
+        said.textContent = "TV connected";
         fillInputs(tv.inputs);
         break;
       case "tls-failed":
@@ -185,7 +186,7 @@
   window.addEventListener("resize", fit);
 
   function fillInputs(list) {
-    inputs.replaceChildren(
+    inputList.replaceChildren(
       ...list.map((input) => {
         const button = document.createElement("button");
         button.type = "button";

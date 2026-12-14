@@ -151,9 +151,15 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         bar.contains(&format!("href=\"http://100.64.0.2:7130/items/{ITEM}\"")),
         "{bar}"
     );
-    // Within an app, Back leads up, in place of Apps.
+    // Detail pages keep quick access alongside Back.
     assert!(bar.contains("href=\"/items\" title=\"Back\""), "{bar}");
-    assert!(!bar.contains("popovertarget=\"apps\""), "{bar}");
+    assert!(bar.contains("popovertarget=\"apps\""), "{bar}");
+    for app in [App::Kbm, App::Tv] {
+        assert!(
+            bar.contains(&format!("href=\"{}\" title=\"{}\"", app.href(), app.name())),
+            "{bar}"
+        );
+    }
 
     let home = Place {
         path: "/",
@@ -219,24 +225,28 @@ Jellyfin = "http://media:8096/web/#/home"
     assert!(!body.contains("Jellyfin"));
 }
 
+fn assert_current_app(html: &str, href: &str, name: &str) {
+    let start = format!(r#"<a href="{href}" aria-current="page">"#);
+    let link = html
+        .split_once(&start)
+        .and_then(|(_, rest)| rest.split_once("</a>"));
+    assert!(
+        link.is_some_and(|(label, _)| label.ends_with(&format!("</svg>{name}"))),
+        "{html}"
+    );
+}
+
 #[test]
 fn the_sidebar_marks_the_pages_app() {
     let sidebar = bar::sidebar("/", &[]).into_string();
-    assert!(
-        sidebar.contains("<a href=\"/\" aria-current=\"page\">Home</a>"),
-        "{sidebar}"
-    );
+    assert_current_app(&sidebar, "/", "Home");
     assert!(
         sidebar.contains(&format!("data-src=\"{}\"", bar::APP_MENU)),
         "{sidebar}"
     );
-    // A page within an app, which has no Apps to open it on a narrow
-    // screen, still has it for a wide one.
+    // Detail pages still mark their app.
     let sidebar = bar::sidebar(&format!("/items/{ITEM}"), &[]).into_string();
-    assert!(
-        sidebar.contains("<a href=\"/items\" aria-current=\"page\">Data</a>"),
-        "{sidebar}"
-    );
+    assert_current_app(&sidebar, "/items", "Data");
 }
 
 #[test]
@@ -282,13 +292,13 @@ fn the_bar_names_the_peripherals_connected() {
         "{unknown}"
     );
     assert!(
-        unknown.contains("title=\"Peripherals: unavailable on this Node\"><svg"),
+        unknown.contains("title=\"Peripherals: unavailable on this Node\""),
         "{unknown}"
     );
 
     let none = bar(&[]);
     assert!(
-        none.contains("title=\"Peripherals: none connected\"><svg"),
+        none.contains("title=\"Peripherals: none connected\""),
         "{none}"
     );
 
@@ -438,10 +448,7 @@ async fn item_and_replica_pages_show_their_details() {
     assert!(body.contains("two-way"));
     // A page within an app has the Apps sidebar, marking the app, for a wide
     // screen to keep open beside it.
-    assert!(
-        body.contains("<a href=\"/items\" aria-current=\"page\">Data</a>"),
-        "{body}"
-    );
+    assert_current_app(&body, "/items", "Data");
     // A wide screen's breadcrumbs, above the content, lead to the pages
     // above it.
     assert!(body.contains(&crumbs(&[(ITEMS, "Data")])), "{body}");
@@ -620,9 +627,11 @@ async fn alerts_say_when_conflicts_cant_be_read() {
     let (code, _, menu) = get_page(&daemon, bar::APP_MENU).await;
     assert_eq!(code, StatusCode::OK);
     assert!(
-        menu.contains(
-            "<a href=\"/items\" aria-label=\"Data, 1 alert\">Data <span class=\"badge warn\">1</span></a>"
-        ),
+        menu.contains(r#"<a href="/items" aria-label="Data, 1 alert">"#),
+        "{menu}"
+    );
+    assert!(
+        menu.contains(r#"Data <span class="badge warn">1</span></a>"#),
         "{menu}"
     );
     assert!(!menu.contains("<html"), "{menu}");
@@ -1067,6 +1076,12 @@ async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
     assert!(controls.contains("<script src=\"/ui/bar.js\" defer>"));
     assert!(controls.contains("class=\"touchpad\""), "{controls}");
     assert!(controls.contains("interactive-widget=resizes-content"));
+    assert!(controls.contains(r#"title="KB/M" aria-current="page""#));
+    for id in ["apps", "nodes", "peripherals", "audio"] {
+        assert!(controls.contains(&format!(
+            r#"popovertarget="{id}" popovertargetaction="hide""#
+        )));
+    }
     // Its kind, which tells live.js to load it afresh in place of the page
     // saying Remote Input is off.
     assert!(
@@ -1210,10 +1225,7 @@ async fn the_tv_remote_opens_with_a_picker_or_says_how_to_declare_a_tv() {
         "{empty}"
     );
     assert!(empty.contains("[tvs.living-room]"), "{empty}");
-    assert!(
-        empty.contains("<a href=\"/tv\" aria-current=\"page\">TV Remote</a>"),
-        "{empty}"
-    );
+    assert_current_app(&empty, "/tv", "TV Remote");
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -1250,6 +1262,12 @@ async fn the_tv_remote_opens_with_a_picker_or_says_how_to_declare_a_tv() {
     let (code, _, remote) = get_page(&daemon, "/tv/living-room").await;
     assert_eq!(code, StatusCode::OK);
     assert!(remote.contains("<summary>Connection details</summary>"));
+    assert!(remote.contains(r#"title="TV Remote" aria-current="page""#));
+    for id in ["tvs", "inputs"] {
+        assert!(remote.contains(&format!(
+            r#"popovertarget="{id}" popovertargetaction="hide""#
+        )));
+    }
     assert!(remote.contains("Mobile TV On"));
     assert!(remote.contains(r#"popovertarget="inputs""#));
     let menu = remote

@@ -103,7 +103,7 @@ fn controls() -> Markup {
                     (key("escape", "Esc", "Escape"))
                     (key("super", "Super", "Super"))
                     (key("alt tab", "Alt+Tab", "Alt+Tab"))
-                    (modifier("super", "Super"))
+                    (key("tab", "Tab", "Tab"))
                     button.swap type="button" title="Every key, without the touchpad" { "Keys" }
                 }
             }

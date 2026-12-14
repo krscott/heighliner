@@ -474,32 +474,8 @@ form.stack button {
     padding: 0 0.5rem;
   }
 
-  /* Let long device names give way before the other buttons. */
-  .bar > * {
-    flex-shrink: 0;
-  }
-
-  .bar > .peripherals {
-    flex-shrink: 1;
-  }
-
   .bar > .host {
     max-width: 11rem;
-  }
-
-  .bar .peripherals .label {
-    display: flex;
-    min-width: 0;
-  }
-
-  .bar .peripherals .first {
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .bar .peripherals .more {
-    flex: none;
-    margin-left: 0.25rem;
   }
 }
 

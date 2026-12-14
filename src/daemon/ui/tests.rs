@@ -220,33 +220,14 @@ fn the_bar_names_the_peripherals_connected() {
         unknown.contains("title=\"Peripherals: unavailable on this Node\"><svg"),
         "{unknown}"
     );
-    assert!(
-        unknown.contains("<span class=\"label\">(unavailable)</span>"),
-        "{unknown}"
-    );
 
     let none = bar(&[]);
     assert!(
         none.contains("title=\"Peripherals: none connected\"><svg"),
         "{none}"
     );
-    assert!(
-        none.contains("<span class=\"label\">(none)</span>"),
-        "{none}"
-    );
 
-    let one = bar(&["Keyboard"]);
-    assert!(
-        one.contains("<span class=\"label\"><span class=\"first\">Keyboard</span></span>"),
-        "{one}"
-    );
-
-    // The first alphabetically, whatever its case, and how many more are.
     let three = bar(&["Pad", "Mouse", "keyboard"]);
-    assert!(
-        three.contains("<span class=\"first\">keyboard</span> <span class=\"more\">+2</span>"),
-        "{three}"
-    );
     assert!(
         three.contains("title=\"Peripherals: keyboard, Mouse, Pad connected\""),
         "{three}"
@@ -1064,14 +1045,13 @@ async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
     // do the pages.
     assert!(
         menu.contains(
-            "<span id=\"connected-here\" hidden title=\"Peripherals: Q20 Work connected\">\
-             <span class=\"label\"><span class=\"first\">Q20 Work</span></span></span>"
+            "<span id=\"connected-here\" hidden title=\"Peripherals: Q20 Work connected\">"
         ),
         "{menu}"
     );
     let (_, _, controls) = get_page(&daemon, input::PAGE).await;
     assert!(
-        controls.contains("<span class=\"first\">Q20 Work</span>"),
+        controls.contains("title=\"Peripherals: Q20 Work connected\""),
         "{controls}"
     );
 }

@@ -121,7 +121,6 @@ impl Driver {
         let senders = match (sending.is_empty(), connected.is_empty()) {
             (true, _) => Senders::None,
             (false, true) => Senders::Unconnected(behind_cause(
-                config.departed.contains(me),
                 sending.iter().map(|node| local.entry.replicas[node].paused),
             )),
             (false, false) => Senders::Connected,
@@ -148,12 +147,9 @@ impl Driver {
     }
 }
 
-/// Why a Replica is connected to none of its senders, given whether its
-/// Node has departed and whether each sender's Replica is paused.
-fn behind_cause(departed: bool, mut senders_paused: impl Iterator<Item = bool>) -> BehindCause {
-    if departed {
-        BehindCause::Departed
-    } else if senders_paused.all(|paused| paused) {
+/// Why a Replica is connected to none of its senders.
+fn behind_cause(mut senders_paused: impl Iterator<Item = bool>) -> BehindCause {
+    if senders_paused.all(|paused| paused) {
         BehindCause::SendersPaused
     } else {
         BehindCause::Unreachable
@@ -228,14 +224,11 @@ mod tests {
 
     #[test]
     fn being_behind_is_put_down_to_its_cause() {
-        let cause = |departed, paused: &[bool]| behind_cause(departed, paused.iter().copied());
-        assert_eq!(cause(false, &[false, false]), BehindCause::Unreachable);
+        let cause = |paused: &[bool]| behind_cause(paused.iter().copied());
+        assert_eq!(cause(&[false, false]), BehindCause::Unreachable);
         // Some paused, the others unreachable.
-        assert_eq!(cause(false, &[true, false]), BehindCause::Unreachable);
-        assert_eq!(cause(false, &[true, true]), BehindCause::SendersPaused);
-        // Its Node's departure comes first.
-        assert_eq!(cause(true, &[true]), BehindCause::Departed);
-        assert_eq!(cause(true, &[false]), BehindCause::Departed);
+        assert_eq!(cause(&[true, false]), BehindCause::Unreachable);
+        assert_eq!(cause(&[true, true]), BehindCause::SendersPaused);
     }
 
     #[test]

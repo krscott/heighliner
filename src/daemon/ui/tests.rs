@@ -719,7 +719,6 @@ async fn a_directory_is_tracked_and_edited_through_forms() {
     nas_db
         .add_replica(Timestamp::now(), id, &nas_node, nas)
         .unwrap();
-    nas_db.leave(Timestamp::now()).unwrap();
     daemon
         .db()
         .lock()
@@ -778,10 +777,10 @@ async fn a_refused_action_says_why() {
     let (code, _, body) = post_form(&daemon, actions::TRACK, "node=n-laptop", OURS).await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
 
-    // Leaving needs its box checked.
-    let (code, _, body) = post_form(&daemon, actions::LEAVE, "", OURS).await;
+    // Forgetting needs its box checked.
+    let (code, _, body) = post_form(&daemon, actions::FORGET, "node=n-gone", OURS).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
-    assert!(body.contains("confirm it"), "{body}");
+    assert!(body.contains("confirm removal"), "{body}");
 }
 
 #[tokio::test]
@@ -806,7 +805,9 @@ async fn coming_back_stays_on_the_daemons_pages() {
 #[tokio::test]
 async fn pages_offer_their_actions() {
     let dir = tempfile::tempdir().unwrap();
-    let daemon = daemon(dir.path()).await;
+    let fake = Fake::new(device("laptop", UserId::new(1), "127.0.0.1"));
+    fake.add_device(device("nas", UserId::new(1), "127.0.0.2"));
+    let daemon = Daemon::open(fake.clone(), dir.path(), 1).await.unwrap();
     track(&daemon, "docs");
     let (_, _, data) = get_page(&daemon, ITEMS).await;
     assert!(
@@ -814,7 +815,7 @@ async fn pages_offer_their_actions() {
         "{data}"
     );
     let (_, _, home) = get_page(&daemon, "/").await;
-    assert!(home.contains(&format!("action=\"{}\"", actions::LEAVE)));
+    assert!(!home.contains(actions::FORGET));
     let (_, _, item) = get_page(&daemon, &format!("/items/{ITEM}")).await;
     for action in [
         actions::item_paused(ITEM),
@@ -879,18 +880,7 @@ async fn pages_offer_their_actions() {
     assert_eq!(item_buttons(&daemon).await, ["Resume"]);
 
     // A departed Node's paused Replica doesn't count.
-    nas_db
-        .publish(
-            Timestamp::now(),
-            crate::model::DeviceId::new(
-                "MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD",
-            )
-            .unwrap(),
-            None,
-        )
-        .unwrap();
-    nas_db.leave(Timestamp::now()).unwrap();
-    merge(&nas_db);
+    fake.remove_device(&nas);
     daemon.api().pause_item("docs", false).await.unwrap();
     assert_eq!(item_buttons(&daemon).await, ["Pause"]);
 
@@ -901,6 +891,11 @@ async fn pages_offer_their_actions() {
         .await
         .unwrap();
     assert!(item_buttons(&daemon).await.is_empty());
+    let (_, _, home) = get_page(&daemon, "/").await;
+    assert!(home.contains(actions::FORGET));
+    let (code, _, body) = post_form(&daemon, actions::FORGET, "node=n-nas&confirm=on", OURS).await;
+    assert_eq!(code, StatusCode::SEE_OTHER, "{body}");
+    assert!(daemon.api().status().await.items.is_empty());
 }
 
 #[tokio::test]

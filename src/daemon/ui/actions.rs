@@ -27,7 +27,7 @@ use crate::tailscale::LocalApi;
 pub(super) const TRACK: &str = "/ui/track";
 pub(super) const KEEP: &str = "/ui/conflicts/keep";
 pub(super) const SWAP: &str = "/ui/conflicts/swap";
-pub(super) const LEAVE: &str = "/ui/leave";
+pub(super) const FORGET: &str = "/ui/forget";
 pub(super) const PERIPHERAL: &str = "/ui/peripherals";
 
 pub(super) fn item_paused(item: ItemId) -> String {
@@ -66,7 +66,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
         )
         .route(KEEP, post(keep::<T>))
         .route(SWAP, post(swap::<T>))
-        .route(LEAVE, post(leave::<T>))
+        .route(FORGET, post(forget::<T>))
         .route(PERIPHERAL, post(peripheral::<T>))
         .layer(middleware::from_fn(same_origin))
         .with_state(api)
@@ -338,20 +338,26 @@ where
 }
 
 #[derive(Deserialize)]
-struct LeaveForm {
+struct ForgetForm {
+    node: crate::model::NodeId,
     confirm: Checkbox,
 }
 
-async fn leave<T: LocalApi + Clone>(
+async fn forget<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
-    form: Result<Form<LeaveForm>, FormRejection>,
+    form: Result<Form<ForgetForm>, FormRejection>,
 ) -> Response {
-    let result = fields(form).and_then(|form| {
-        api.leave(&api::Leave {
-            confirm: form.confirm.is_some(),
-        })
-    });
-    done(&api, "leave the Fleet", result, "/".to_owned()).await
+    let result = match fields(form) {
+        Ok(form) => {
+            api.forget(&api::Forget {
+                node: form.node,
+                confirm: form.confirm.is_some(),
+            })
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    done(&api, "forget Node", result, "/".to_owned()).await
 }
 
 #[derive(Deserialize)]

@@ -16,8 +16,8 @@ One member of the Fleet, identified by its Tailscale identity.
 _Avoid_: Host, peer, device, machine
 
 **Departed Node**:
-A former Node that has left the tailnet or was explicitly removed from the
-Fleet. Unlike an offline Node, it is not expected to come back.
+A **Node** that no longer appears among the owner's tailnet devices.
+An offline **Node** that still appears there remains a Fleet member.
 _Avoid_: Removed node, dead node
 
 ## Data
@@ -48,12 +48,13 @@ _Avoid_: Sync mode, sync type
 **Replica State**:
 What a Replica knows about its own freshness: **current** (has everything its
 reachable senders have), **syncing**, **behind** (connected to none of its
-senders, because they are unreachable or paused or its Node is a Departed Node;
+senders, because they are unreachable or paused;
 last confirmed current at a known time), **error**, or **paused**.
 _Avoid_: Sync status, health
 
 **Fully Replicated**:
-An Item whose every Replica was confirmed current within one connected window.
+An **Item** with at least one **Replica** in the **Fleet**, all of whose
+Replicas in the Fleet were confirmed current within one connected window.
 _Avoid_: In sync, synced (ambiguous when part of the Fleet is unreachable)
 
 ## Conflicts and history
@@ -138,8 +139,8 @@ _Avoid_: Display, screen, device, Peripheral (a Peripheral is Bluetooth)
 - An **Item** exists while it has a **Replica**; removing its last **Replica** untracks it.
 - Each **Replica** gives its **Item** a name, excludes and retention, which every **Replica** of the **Item** should give alike; where they differ, each **Node** uses its own.
 - An **Item**'s **Direction** follows from its **Replicas**' **Roles**; a source alongside another **Replica** that sends fits neither **Direction**.
-- Each **Node** declares its **Replicas** in its own config file, and only that **Node** edits them, except that any **Node** may remove a **Departed Node**'s.
-- The **Replicas** of a **Departed Node** stay until they are removed explicitly.
+- Each **Node** declares its own **Replicas** and **Backups**. Only that **Node** edits them while it belongs to the **Fleet**.
+- A **Departed Node**'s **Replicas** and **Backups** stay until a **Node** explicitly removes them.
 - Removing a **Replica** or untracking an **Item** never deletes files.
 - Every data movement is ongoing replication between **Replicas**; there is no one-shot copy or move.
 - A **Data Conflict** is resolved by keeping one side and making the other a **Displaced Version**, which can be reversed within the **Retention Window**.

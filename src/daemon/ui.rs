@@ -742,19 +742,19 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                             }
                         }
                         p { (reach(now, node)) }
-                        @if node.reach == Reach::Here && !node.departed {
+                        @if node.departed {
                             details.confirm {
-                                summary { "Leave the Fleet" }
+                                summary { "Forget Node" }
                                 p.note {
-                                    "No Node will sync with this one any more, and it can't rejoin. "
-                                    "Its replicas' files stay where they are."
+                                    "Remove all this Node's Replicas and Backups from the Fleet. Files and snapshots stay. If the Node returns, its configuration applies again."
                                 }
-                                form method="post" action=(actions::LEAVE) {
+                                form method="post" action=(actions::FORGET) {
+                                    input type="hidden" name="node" value=(node.node);
                                     label.check {
                                         input type="checkbox" name="confirm" required;
-                                        " I understand this can't be undone"
+                                        " Remove all Replicas and Backups on this Node"
                                     }
-                                    button { "Leave" }
+                                    button { "Forget Node" }
                                 }
                             }
                         }
@@ -1148,7 +1148,7 @@ fn peripheral_card(view: &Peripherals, peripheral: &Peripheral) -> Markup {
 }
 
 async fn peripherals<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
-    let status = api.status().await;
+    let status = api.peripheral_status().await;
     let view = api.peripherals(status.clone()).await;
     let without: Vec<&str> = view
         .without_bluetooth()

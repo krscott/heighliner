@@ -105,7 +105,7 @@ pub struct Problem {
 #[serde(rename_all = "lowercase")]
 pub enum Subject {
     /// The Fleet as a whole, as a Node's config file or a record of a
-    /// Node or its departure.
+    /// Node.
     Fleet,
     /// One or more Items or their Replicas, or a Replica's record.
     Item,
@@ -326,8 +326,8 @@ pub const KEEP: &str = "/api/v1/conflicts/keep";
 /// content again.
 pub const SWAP: &str = "/api/v1/conflicts/swap";
 
-/// POST to have this Node leave the Fleet.
-pub const LEAVE: &str = "/api/v1/leave";
+/// POST a [`Forget`] to remove a departed Node's declarations.
+pub const FORGET: &str = "/api/v1/forget";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conflicts {
@@ -374,10 +374,10 @@ pub struct Conflict {
     pub expires_at: Timestamp,
 }
 
-/// Leaves the Fleet.
+/// Removes a departed Node's Replicas and Backups.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Leave {
-    /// That it can't be undone.
+pub struct Forget {
+    pub node: NodeId,
     pub confirm: bool,
 }
 

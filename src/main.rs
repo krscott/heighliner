@@ -159,10 +159,12 @@ enum Command {
     },
     /// Open this Node's web UI, or another's with --on, in a browser.
     Ui,
-    /// Leave the Fleet: no Node syncs with this one any more. Its replicas
-    /// stay until they're removed, and nothing is deleted.
-    Leave {
-        /// Confirm it; a Node that leaves isn't expected back.
+    /// Forget a departed Node's Replicas and Backups. Files and snapshots stay.
+    Forget {
+        /// Node ID shown by status.
+        #[arg(value_parser = |s: &str| heighliner::model::NodeId::new(s))]
+        node: heighliner::model::NodeId,
+        /// Confirm removal of all its declarations.
         #[arg(long)]
         yes: bool,
     },
@@ -482,11 +484,13 @@ async fn run_command(
             }
             Err(error) => Err(error),
         },
-        Command::Leave { yes: false } => {
-            return Err("leaving can't be undone: no Node will sync with this one any more; run it again with --yes to leave".into());
+        Command::Forget { node, yes: false } => {
+            return Err(format!(
+                "forgetting {node} removes all its replicas and backups; run it again with --yes to confirm"
+            ));
         }
-        Command::Leave { yes: true } => client.leave().await.map(|()| {
-            println!("{} has left the Fleet.", client.name());
+        Command::Forget { node, yes: true } => client.forget(node.clone()).await.map(|()| {
+            println!("Forgot {node}.");
         }),
     };
     done.map_err(|error| error.to_string())

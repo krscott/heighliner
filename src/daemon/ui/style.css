@@ -356,6 +356,7 @@ form.stack button {
 
 /* The Node's name, which opens the menu of Nodes. */
 .bar .host {
+  anchor-name: --host;
   display: flex;
   align-items: center;
   gap: 0.25rem;
@@ -497,8 +498,19 @@ form.stack button {
   box-shadow: 0 0.25rem 1rem rgb(0 0 0 / 0.25);
 }
 
-#nodes {
+#nodes,
+#node-switch {
   left: var(--edge);
+}
+
+#node-switch {
+  position: fixed;
+  z-index: 1;
+  position-anchor: --host;
+  left: clamp(0.5rem, anchor(left, var(--edge)), 100% - 24.5rem);
+  max-width: min(24rem, 100% - 1rem);
+  overflow-wrap: anywhere;
+  font-weight: normal;
 }
 
 /* The Apps sidebar, down the screen's left side. */

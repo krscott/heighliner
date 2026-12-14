@@ -157,23 +157,6 @@ impl Connected {
         self.0.is_none()
     }
 
-    /// The Peripherals button's label: the first alphabetically, which
-    /// gives way on a crowded bar, and how many more are connected.
-    fn label(&self) -> Markup {
-        html! {
-            span.label {
-                @match self.0.as_deref() {
-                    None => "(unavailable)",
-                    Some([]) => "(none)",
-                    Some([first, more @ ..]) => {
-                        span.first { (first) }
-                        @if !more.is_empty() { " " span.more { "+" (more.len()) } }
-                    }
-                }
-            }
-        }
-    }
-
     /// The Peripherals button's title, naming every one connected.
     fn title(&self) -> String {
         match self.0.as_deref() {
@@ -316,7 +299,7 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
             button #peripherals-button .icon-button.peripherals type="button"
                 data-unavailable[here.connected.unavailable()]
                 popovertarget="peripherals" title=(here.connected.title()) {
-                (icon(BLUETOOTH)) (here.connected.label())
+                (icon(BLUETOOTH))
             }
             button #audio-button .icon-button type="button" hidden popovertarget="audio" title="Audio" {
                 span.silent { (icon(SPEAKER_MUTED)) }
@@ -328,7 +311,6 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
                 aria-pressed="false" {
                 span.enter { (icon(ENTER_FULLSCREEN)) }
                 span.exit { (icon(EXIT_FULLSCREEN)) }
-                span.label { "Fullscreen" }
             }
             // Notices from the page's script.
             p.note.bar-note role="status" {}
@@ -436,8 +418,7 @@ fn node_menu(status: &Status, port: u16, path: &str) -> Markup {
 
 /// The Peripherals paired with this Node, `me`, each with a button to
 /// connect it here unless it is, which disconnects it from the others,
-/// and, hidden, the bar's Peripherals button's label and title as just
-/// read, which bar.js takes.
+/// and a hidden copy of the button title and availability for bar.js.
 pub(super) fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Markup {
     let here: Vec<_> = view
         .peripherals
@@ -463,7 +444,7 @@ pub(super) fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Marku
     };
     html! {
         span #connected-here hidden data-unavailable[connected.unavailable()]
-            title=(connected.title()) { (connected.label()) }
+            title=(connected.title()) {}
         @if let Some(problem) = problem {
             p.note { "This Node " (problem) "." }
         } @else if here.is_empty() {

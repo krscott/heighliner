@@ -860,6 +860,11 @@ form.stack button {
   grid-area: down;
 }
 
+/* A tap that dismisses a menu mustn't also press a TV button. */
+body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
+  pointer-events: none;
+}
+
 .keys [popovertarget="inputs"] {
   display: flex;
   align-items: center;

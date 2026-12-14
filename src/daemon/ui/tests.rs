@@ -60,9 +60,17 @@ async fn home_shows_the_nodes_and_data_the_items() {
     let (code, headers, home) = get_page(&daemon, "/").await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_SECURITY_POLICY], POLICY);
+    let icons = include_str!("icons.js");
+    let hash = openssl::base64::encode_block(&openssl::sha::sha256(icons.as_bytes()));
+    assert!(
+        POLICY.contains(&format!("'sha256-{hash}'")),
+        "Allow icons.js with 'sha256-{hash}'"
+    );
+    assert!(home.contains(&format!(
+        ">{icons}</script><script src=\"/ui/bar.js\" defer>"
+    )));
     assert!(home.contains("this Node"), "{home}");
     assert!(home.contains("<script src=\"/ui/live.js\" defer>"));
-    assert!(home.contains("<script src=\"/ui/bar.js\">"));
     assert!(home.contains("<body data-kind=\"live\">"), "{home}");
     assert!(home.contains(r#"disabled popovertarget="audio""#));
     assert!(home.contains(api::AUDIO));
@@ -1056,7 +1064,7 @@ async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
     assert_eq!(headers[header::CONTENT_SECURITY_POLICY], POLICY);
     assert!(controls.contains("data-socket=\"/ui/input\""), "{controls}");
     assert!(controls.contains("<script src=\"/ui/input.js\" defer>"));
-    assert!(controls.contains("<script src=\"/ui/bar.js\">"));
+    assert!(controls.contains("<script src=\"/ui/bar.js\" defer>"));
     assert!(controls.contains("class=\"touchpad\""), "{controls}");
     assert!(controls.contains("interactive-widget=resizes-content"));
     // Its kind, which tells live.js to load it afresh in place of the page

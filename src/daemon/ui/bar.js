@@ -6,10 +6,7 @@
 // live page, the page's script fetches the page again, and the bar takes
 // its own part.
 "use strict";
-// Set the bar's layout before the browser can paint it. Bind its controls
-// once parsing finishes, before the deferred page script reports its state.
-document.documentElement.toggleAttribute("data-fullscreen", document.fullscreenEnabled === true);
-document.addEventListener("readystatechange", () => {
+(() => {
   const connection = document.querySelector(".bar .connection");
   document.addEventListener("connection", (event) => {
     const { state, text } = event.detail;
@@ -51,6 +48,7 @@ document.addEventListener("readystatechange", () => {
 
   const fullscreen = document.querySelector(".fullscreen");
   if (document.fullscreenEnabled) {
+    fullscreen.disabled = false;
     fullscreen.addEventListener("click", () => {
       if (document.fullscreenElement) {
         document.exitFullscreen();
@@ -221,4 +219,4 @@ document.addEventListener("readystatechange", () => {
     // without live updates, such as KB/M's, which learn it no other way.
     list();
   });
-}, { once: true });
+})();

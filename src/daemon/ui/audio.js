@@ -1,14 +1,5 @@
 // The current Node's audio session can appear or disappear after login.
-// Restore only the icon before first paint. Device names, controls and the
-// desktop session always come from this page's own request.
-try {
-  const icon = sessionStorage.getItem("audio-icon");
-  if (["silent", "low", "high"].includes(icon)) document.documentElement.dataset.audio = icon;
-} catch {
-  // Storage may be disabled.
-}
-
-document.addEventListener("readystatechange", () => {
+(() => {
   const button = document.getElementById("audio-button");
   const menu = document.getElementById("audio");
   const error = menu.querySelector(".failed");
@@ -172,4 +163,4 @@ document.addEventListener("readystatechange", () => {
   });
   document.addEventListener("visibilitychange", refresh);
   refresh();
-}, { once: true });
+})();

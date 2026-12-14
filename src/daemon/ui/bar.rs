@@ -311,7 +311,7 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
                 span.high { (icon(SPEAKER)) }
             }
             // Shown where the browser can make the page fullscreen.
-            button.icon-button.fullscreen type="button" title="Fullscreen"
+            button.icon-button.fullscreen type="button" disabled title="Fullscreen"
                 aria-pressed="false" {
                 span.enter { (icon(ENTER_FULLSCREEN)) }
                 span.exit { (icon(EXIT_FULLSCREEN)) }

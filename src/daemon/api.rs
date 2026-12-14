@@ -837,7 +837,12 @@ impl<T: LocalApi + Clone> Api<T> {
                     // the next round.
                     match protocol::pull(addr, &protocol::Hello::ours(), EDIT_TIMEOUT).await {
                         Ok((store, _)) => {
-                            super::merge(&self.declarations, &self.db, &store);
+                            super::merge(
+                                &self.declarations,
+                                &self.db,
+                                self.backups.as_ref(),
+                                &store,
+                            );
                         }
                         Err(error) => {
                             tracing::warn!(node = %name, %error, "can't pull the records of a Node just edited");

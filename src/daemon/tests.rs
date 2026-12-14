@@ -1199,7 +1199,12 @@ async fn a_config_file_unusable_from_the_start_keeps_the_replicas_held() {
     fs::write(config_file(dir.path()), "[replicas.docs]\n").unwrap();
     let reopened = reopen(fake, dir.path()).await.unwrap();
     let store = reopened.db().lock().unwrap().store().clone();
-    merge(&reopened.declarations, &reopened.db, &store);
+    merge(
+        &reopened.declarations,
+        &reopened.db,
+        reopened.backups.as_ref(),
+        &store,
+    );
     assert!(
         reopened
             .db()
@@ -1631,4 +1636,101 @@ fn backups_show_how_they_went_and_their_problems() {
     assert_eq!(backups[1].read_at, None);
     assert!(!backups[1].reported);
     assert_eq!(backups[1].destinations[0].run, None);
+}
+
+#[tokio::test]
+async fn backup_config_changes_signal_backups_on_reload_and_pull() {
+    use crate::record::{Content, RecordKey, Store};
+
+    let port = free_port().await;
+    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = Daemon::open(tailnet("127.0.0.1", &["127.0.0.2"]), a_dir.path(), port)
+        .await
+        .unwrap();
+    let _a_servers = a.listen().await.unwrap();
+    let backups = Backups::open(b_dir.path(), crate::backup::DEFAULT_PORT, None).unwrap();
+    let mut woke = backups.subscribe_config_changed();
+    let b = Daemon::open(tailnet("127.0.0.2", &["127.0.0.1"]), b_dir.path(), port)
+        .await
+        .unwrap()
+        .with_backups(backups);
+
+    // Reloading a config file that only changes replicas doesn't wake Backups.
+    fs::write(
+        config_file(b_dir.path()),
+        format!("[replicas.{ITEM}]\nname = \"docs\"\npath = \"/srv/docs\"\nrole = \"peer\"\n"),
+    )
+    .unwrap();
+    assert!(settle(&b));
+    assert!(!woke.has_changed().unwrap());
+
+    // Reloading a Backup change wakes Backups.
+    fs::write(
+        config_file(b_dir.path()),
+        format!(
+            "[replicas.{ITEM}]\nname = \"docs\"\npath = \"/srv/docs\"\nrole = \"peer\"\n\n[backups.local]\npaths = [\"/srv/docs\"]\ndestinations = [\"nas:/srv/bak\"]\n"
+        ),
+    )
+    .unwrap();
+    assert!(settle(&b));
+    assert!(woke.has_changed().unwrap());
+    woke.borrow_and_update();
+
+    // Pulling when the peer has no Backup changes doesn't wake Backups.
+    track(&a, "docs");
+    b.pull_round().await.unwrap();
+    assert!(!woke.has_changed().unwrap());
+
+    // Pulling a peer's new Backup wakes Backups.
+    fs::write(
+        config_file(a_dir.path()),
+        "[backups.docs]\npaths = [\"/srv/a\"]\ndestinations = [\"nas:/srv/bak\"]\n",
+    )
+    .unwrap();
+    assert!(settle(&a));
+    b.pull_round().await.unwrap();
+    assert!(woke.has_changed().unwrap());
+    woke.borrow_and_update();
+
+    // Pulling again with no change stays quiet.
+    b.pull_round().await.unwrap();
+    assert!(!woke.has_changed().unwrap());
+
+    // Merging an unreadable Backup record and later tombstoning it both wake Backups.
+    let key = RecordKey {
+        kind: BACKUP_KIND.to_owned(),
+        id: "n-127.0.0.1/future".to_owned(),
+    };
+    let mut store = Store::default();
+    let t1 = Timestamp::now().saturating_add(Duration::from_secs(1));
+    let t2 = Timestamp::now().saturating_add(Duration::from_secs(2));
+    store.insert(
+        key.clone(),
+        Hlc {
+            wall: t1,
+            counter: 0,
+            node: NodeId::new("n-127.0.0.1").unwrap(),
+        },
+        Content::Live {
+            schema: crate::config::SCHEMA + 1,
+            fields: serde_json::Map::new(),
+        },
+    );
+    merge(&b.declarations, &b.db, b.backups.as_ref(), &store);
+    assert!(b.db.lock().unwrap().config().has_unreadable_backups());
+    assert!(woke.has_changed().unwrap());
+    woke.borrow_and_update();
+
+    store.insert(
+        key,
+        Hlc {
+            wall: t2,
+            counter: 0,
+            node: NodeId::new("n-127.0.0.1").unwrap(),
+        },
+        Content::Deleted,
+    );
+    merge(&b.declarations, &b.db, b.backups.as_ref(), &store);
+    assert!(!b.db.lock().unwrap().config().has_unreadable_backups());
+    assert!(woke.has_changed().unwrap());
 }

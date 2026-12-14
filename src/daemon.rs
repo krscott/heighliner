@@ -23,14 +23,14 @@ use tokio::task::JoinSet;
 use crate::auth::{self, Authorizer};
 use crate::backup::Backups;
 use crate::bluetooth::{Bluetooth, Bluez};
-use crate::config::{Config, ConfigDb};
+use crate::config::{BACKUP_KIND, Config, ConfigDb};
 use crate::config_file::{self, ConfigFile, Declared};
 use crate::discovery;
 use crate::hlc::{Hlc, Timestamp};
 use crate::input::RemoteInput;
 use crate::model::{AbsPath, ItemId, NodeId, ReplicaState};
 use crate::protocol::{self, Hello};
-use crate::record::Store;
+use crate::record::{Content, Store};
 use crate::syncthing::{self, Driver, Outcome};
 use crate::tailscale::{self, Client, LocalApi, Owner, Tailnet};
 use crate::tv::{Tv, TvName, Tvs};
@@ -799,11 +799,6 @@ impl<T: LocalApi + Clone> Daemon<T> {
                 }
             }
         }
-        let backups_before = self.backups.is_some().then(|| {
-            let config = self.db.lock().unwrap().config();
-            let unreadable = config.has_unreadable_backups();
-            (config.backups, unreadable)
-        });
         // Merge each Node's records as they arrive, so a slow Node doesn't
         // hold up the rest.
         let mut read = BTreeMap::new();
@@ -821,7 +816,8 @@ impl<T: LocalApi + Clone> Daemon<T> {
                             "skipped records or versions that can't be read"
                         );
                     }
-                    let rejected = merge(&self.declarations, &self.db, &store);
+                    let rejected =
+                        merge(&self.declarations, &self.db, self.backups.as_ref(), &store);
                     if rejected > 0 {
                         tracing::warn!(
                             from = %device.name,
@@ -837,19 +833,19 @@ impl<T: LocalApi + Clone> Daemon<T> {
                 }
             }
         }
-        let changed = {
+        let (changed, backups_changed) = {
             let mut declarations = self.declarations.lock().unwrap();
-            declarations.pulled(&mut self.db.lock().unwrap())
+            let mut db = self.db.lock().unwrap();
+            let before = self.backups.as_ref().map(|_| backup_versions(&db));
+            let changed = declarations.pulled(&mut db);
+            let backups_changed = before.is_some_and(|before| backup_versions(&db) != before);
+            (changed, backups_changed)
         };
         if changed {
             signal(&self.changes);
         }
-        if let (Some(backups), Some(before)) = (&self.backups, backups_before) {
-            let config = self.db.lock().unwrap().config();
-            let unreadable = config.has_unreadable_backups();
-            if (config.backups, unreadable) != before {
-                backups.config_changed();
-            }
+        if backups_changed && let Some(backups) = &self.backups {
+            backups.config_changed();
         }
         // Published together, so that what is live is all from this round.
         // States are only shown, so a Node that can't answer keeps its
@@ -1062,16 +1058,20 @@ impl<T: LocalApi + Clone> Daemon<T> {
     /// two reads find the same change. Returns whether what the API shows
     /// changed.
     pub fn reload(&self) -> Result<bool, Error> {
-        let changed = {
+        let (changed, backups_changed) = {
             let mut declarations = self.declarations.lock().unwrap();
-            declarations.reload(&mut self.db.lock().unwrap(), false)
+            let mut db = self.db.lock().unwrap();
+            let before = self.backups.as_ref().map(|_| backup_versions(&db));
+            let changed = declarations.reload(&mut db, false);
+            let backups_changed = before.is_some_and(|before| backup_versions(&db) != before);
+            (changed, backups_changed)
         };
         if changed {
             self.save()?;
             signal(&self.changes);
-            if let Some(backups) = &self.backups {
-                backups.config_changed();
-            }
+        }
+        if backups_changed && let Some(backups) = &self.backups {
+            backups.config_changed();
         }
         Ok(changed)
     }
@@ -1098,15 +1098,41 @@ impl<T: LocalApi + Clone> Daemon<T> {
     }
 }
 
+/// The winning version of every Backup record in `db` — live, unreadable, or
+/// tombstoned — for detecting changes without rebuilding the full [`Config`].
+fn backup_versions(db: &ConfigDb) -> Vec<(String, Hlc, Content)> {
+    db.store()
+        .records()
+        .filter(|(key, _)| key.kind == BACKUP_KIND)
+        .map(|(key, record)| {
+            let (hlc, content) = record.latest();
+            (key.id.clone(), hlc.clone(), content.clone())
+        })
+        .collect()
+}
+
 /// Merges `store`, another Node's records, into `db`, and returns how many
 /// versions were left out for being from too far ahead. What this Node's
 /// config file declares wins over any other version of its records the
-/// merge brought in.
-fn merge(declarations: &Mutex<Declarations>, db: &Mutex<ConfigDb>, store: &Store) -> usize {
+/// merge brought in. Signals `backups` if any Backup record's winning version
+/// changed.
+fn merge(
+    declarations: &Mutex<Declarations>,
+    db: &Mutex<ConfigDb>,
+    backups: Option<&Arc<Backups>>,
+    store: &Store,
+) -> usize {
     let declarations = declarations.lock().unwrap();
     let mut db = db.lock().unwrap();
+    let before = backups.map(|_| backup_versions(&db));
     let rejected = db.merge(store, Timestamp::now());
     declarations.declare(&mut db);
+    let backups_changed = before.is_some_and(|before| backup_versions(&db) != before);
+    drop(db);
+    drop(declarations);
+    if backups_changed && let Some(backups) = backups {
+        backups.config_changed();
+    }
     rejected
 }
 

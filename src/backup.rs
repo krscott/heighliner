@@ -82,9 +82,9 @@ pub struct Backups {
     /// Whether this Node has pulled another Node's records, so that it
     /// knows a `keep` changed while it was down.
     pulled: tokio::sync::watch::Sender<bool>,
-    /// Bumped when Backup declarations change, so receivers and retention
+    /// Signalled when Backup declarations change, so receivers and retention
     /// recheck right away rather than waiting for their next tick.
-    config_changed: tokio::sync::watch::Sender<u64>,
+    config_changed: tokio::sync::watch::Sender<()>,
 }
 
 impl Backups {
@@ -99,7 +99,7 @@ impl Backups {
             retention: retention::Retention::open(state_dir, password_file)?,
             unscheduled: Mutex::default(),
             pulled: tokio::sync::watch::Sender::new(false),
-            config_changed: tokio::sync::watch::Sender::new(0),
+            config_changed: tokio::sync::watch::Sender::new(()),
         })
     }
 
@@ -111,7 +111,12 @@ impl Backups {
     /// Signals that Backup declarations may have changed, waking receivers
     /// and retention without waiting for their next tick.
     pub fn config_changed(&self) {
-        self.config_changed.send_modify(|n| *n = n.wrapping_add(1));
+        self.config_changed.send_replace(());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscribe_config_changed(&self) -> tokio::sync::watch::Receiver<()> {
+        self.config_changed.subscribe()
     }
 
     /// How this Node's part in Backups goes.

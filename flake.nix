@@ -61,7 +61,8 @@
         checks.package = package;
 
         # NixOS VM tests, apart from `checks` since they need KVM and take
-        # minutes: `just vm-test`.
+        # minutes: `just vm-test` runs `vmTests` against the default release
+        # package; CI passes a Cargo-built debug binary via `vmTestsWithBinary`.
         legacyPackages = {
           vmTests = vmTestsFor null;
           vmTestsWithBinary = binary: vmTestsFor (prebuiltPackage binary);

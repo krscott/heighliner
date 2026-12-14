@@ -501,7 +501,7 @@ pub(super) fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Marku
                 }
             }
         }
-        p.note { a href=(PERIPHERALS) { "Pair, forget or rename them" } }
+        p.note { a href=(PERIPHERALS) { "Manage" } }
     }
 }
 

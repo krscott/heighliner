@@ -240,7 +240,7 @@ pkgs.testers.runNixOSTest {
         page = beta.succeed("curl -sf http://alpha.tailnet:7130/input")
         assert 'data-socket="/ui/input"' in page, page
         menu = beta.succeed("curl -sf http://alpha.tailnet:7130/ui/peripheral-menu")
-        assert "Pair, forget or rename them" in menu, menu
+        assert '<a href="/peripherals">Manage</a>' in menu, menu
 
     with subtest("A Backup keeps snapshots on the Node it names, which only adds to them"):
         as_alice(

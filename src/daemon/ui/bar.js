@@ -116,13 +116,17 @@
   // fetches the menu again, open or not, which on a page without live
   // updates names the Peripherals connected on the bar.
   const peripherals = document.querySelector("#peripherals");
-  // Only the latest fetch fills the menu.
-  let fetches = 0;
-  // What went wrong connecting a Peripheral, shown atop the menu until it
-  // closes having shown it.
+  // Reopening during a refresh or Connect shares the work already under way.
+  let busy = false;
+  // Keep a Connect error until the menu closes having shown it.
   let failed = null;
-  // Whether a Connect is under way.
-  let connecting = false;
+
+  function start() {
+    busy = true;
+    for (const button of peripherals.querySelectorAll("button")) {
+      button.disabled = true;
+    }
+  }
 
   function paragraph(className, text) {
     const said = document.createElement("p");
@@ -146,7 +150,6 @@
   // connected as the menu just read them, on a page without live updates.
   // The menu covers the bar's notices.
   async function list() {
-    const fetched = ++fetches;
     let shown;
     try {
       const response = await fetch(peripherals.dataset.src);
@@ -155,9 +158,7 @@
     } catch {
       shown = null;
     }
-    if (fetched !== fetches) {
-      return;
-    }
+    busy = false;
     if (shown === null) {
       peripherals.replaceChildren(paragraph("note", "Couldn't list this Node's Peripherals."));
     } else {
@@ -173,25 +174,31 @@
     }
   }
 
-  // Before the menu changes, so a close sees what was on show. A Connect
-  // under way leaves its menu as it is, and fetches it once done.
+  // Keep the last list visible while refreshing, with Connect disabled
+  // until we know which Peripherals are still paired and connected.
   peripherals.addEventListener("beforetoggle", (event) => {
     if (event.newState === "closed") {
-      if (peripherals.querySelector(".failed")) {
+      const error = peripherals.querySelector(".failed");
+      if (error) {
         failed = null;
+        error.remove();
       }
-    } else if (!connecting) {
-      peripherals.replaceChildren(paragraph("note", "Asking the Nodes…"));
+    } else if (!busy) {
+      start();
+      if (!peripherals.querySelector("#connected-here")) {
+        peripherals.replaceChildren(paragraph("note", "Asking the Nodes…"));
+      }
       list();
     }
   });
 
   peripherals.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const form = event.target;
-    for (const button of peripherals.querySelectorAll("button")) {
-      button.disabled = true;
+    if (busy) {
+      return;
     }
+    start();
+    const form = event.target;
     form.querySelector("button").textContent = "Connecting…";
     // Its field named action hides the form's own.
     const action = form.getAttribute("action");
@@ -200,7 +207,6 @@
     // says what went wrong.
     failed = null;
     peripherals.querySelector(".failed")?.remove();
-    connecting = true;
     try {
       const response = await fetch(action, { method: "POST", body, redirect: "manual" });
       if (response.type !== "opaqueredirect") {
@@ -209,7 +215,6 @@
     } catch {
       failed = "Couldn't reach this Node's daemon.";
     }
-    connecting = false;
     // Even if closed by now, so the bar names what is connected on pages
     // without live updates, such as KB/M's, which learn it no other way.
     list();

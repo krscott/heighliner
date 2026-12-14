@@ -1,5 +1,6 @@
 {
   lib,
+  openssl,
   pkg-config,
   rustPlatform,
   restic,
@@ -41,7 +42,10 @@ rustPlatform.buildRustPackage {
 
   # rusqlite links SQLite, found through pkg-config.
   nativeBuildInputs = [ pkg-config ];
-  buildInputs = [ sqlite ];
+  buildInputs = [
+    openssl
+    sqlite
+  ];
 
   # The Syncthing driver's tests run real Syncthing instances, and the
   # Backup tests real restic, REST servers and systemd-analyze.

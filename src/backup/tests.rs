@@ -216,3 +216,89 @@ fn retention_is_restics_keep_options() {
     none.keep.monthly = None;
     assert!(none.check().unwrap_err().starts_with("keep: "));
 }
+
+#[tokio::test]
+async fn config_changed_wakes_receiver_and_retention() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::record::Store;
+    use crate::tailscale::{Device, Error, Identity, Tailnet, UserId, fake};
+
+    struct CountingApi {
+        inner: fake::Fake,
+        calls: Arc<AtomicUsize>,
+        woke: Arc<tokio::sync::Notify>,
+    }
+
+    impl LocalApi for CountingApi {
+        async fn this_device(&self) -> Result<Device, Error> {
+            self.inner.this_device().await
+        }
+
+        async fn status(&self) -> Result<Tailnet, Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.woke.notify_waiters();
+            self.inner.status().await
+        }
+
+        async fn whois(&self, remote: std::net::SocketAddr) -> Result<Option<Identity>, Error> {
+            self.inner.whois(remote).await
+        }
+    }
+
+    async fn wait_for_calls(calls: &AtomicUsize, woke: &tokio::sync::Notify, target: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = woke.notified();
+                if calls.load(Ordering::SeqCst) >= target {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("task should wake promptly");
+    }
+
+    let state = tempfile::tempdir().unwrap();
+    let backups = Arc::new(Backups::open(state.path(), DEFAULT_PORT, None).unwrap());
+    let me = fake::device("nas", UserId::new(1), "100.64.0.1");
+    let db = Arc::new(Mutex::new(ConfigDb::new(me.id.clone(), Store::default())));
+
+    let receive_calls = Arc::new(AtomicUsize::new(0));
+    let receive_woke = Arc::new(tokio::sync::Notify::new());
+    let receive_api = CountingApi {
+        inner: fake::Fake::new(me.clone()),
+        calls: receive_calls.clone(),
+        woke: receive_woke.clone(),
+    };
+    let receive_task = {
+        let (backups, db) = (backups.clone(), db.clone());
+        tokio::spawn(async move { backups.receive(&receive_api, &db).await })
+    };
+
+    let retain_calls = Arc::new(AtomicUsize::new(0));
+    let retain_woke = Arc::new(tokio::sync::Notify::new());
+    let retain_api = CountingApi {
+        inner: fake::Fake::new(me),
+        calls: retain_calls.clone(),
+        woke: retain_woke.clone(),
+    };
+    let retain_task = {
+        let (backups, db) = (backups.clone(), db.clone());
+        tokio::spawn(async move { backups.retain(&retain_api, &db).await })
+    };
+
+    // Wait for both tasks' initial tick.
+    backups.pulled();
+    wait_for_calls(&receive_calls, &receive_woke, 1).await;
+    wait_for_calls(&retain_calls, &retain_woke, 1).await;
+
+    // A config change wakes both immediately, well before the 15s / 60s intervals.
+    backups.config_changed();
+    wait_for_calls(&receive_calls, &receive_woke, 2).await;
+    wait_for_calls(&retain_calls, &retain_woke, 2).await;
+
+    receive_task.abort();
+    retain_task.abort();
+}

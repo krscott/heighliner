@@ -6,9 +6,15 @@ on:
   pull_request:
     branches: ["main"]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
 
     steps:
       - uses: actions/checkout@v4
@@ -16,17 +22,36 @@ jobs:
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check
-        run: nix develop -c just check
+      - name: Expose Nix toolchain
+        run: |
+          nix develop --no-update-lock-file -c bash -euo pipefail -c '
+            {
+              dirname "$(command -v rustc)"
+              dirname "$(command -v cargo)"
+            } >> "$GITHUB_PATH"
+          '
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+          key: ${{ hashFiles('flake.lock') }}
+
+      - name: Format and lint
+        run: nix develop --no-update-lock-file -c bash -euo pipefail -c 'just format-check && just lint'
 
       - name: Test
-        run: nix develop -c just test
+        run: nix develop --no-update-lock-file -c just test
 
-      - name: Run
-        run: nix run -L . -- --version
+      - name: Build and smoke test
+        run: nix develop --no-update-lock-file -c bash -euo pipefail -c 'just build && ./target/debug/heighliner --version'
+
+      - name: Evaluate flake
+        run: nix flake check --no-build --no-update-lock-file
 
   vm-test:
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
 
     steps:
       - uses: actions/checkout@v4
@@ -44,5 +69,24 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
           extra_nix_config: system-features = nixos-test benchmark big-parallel kvm
 
+      - name: Expose Nix toolchain
+        run: |
+          nix develop --no-update-lock-file -c bash -euo pipefail -c '
+            {
+              dirname "$(command -v rustc)"
+              dirname "$(command -v cargo)"
+            } >> "$GITHUB_PATH"
+          '
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: vm-build
+          key: ${{ hashFiles('flake.lock') }}
+
+      - name: Build
+        run: nix develop --no-update-lock-file -c just build
+
       - name: VM tests
-        run: nix develop -c just vm-test
+        run: >-
+          nix build -L --no-link --max-jobs 2 --impure --expr
+          'builtins.attrValues ((builtins.getFlake (toString ./.)).legacyPackages.${builtins.currentSystem}.vmTestsWithBinary ./target/debug/heighliner)'

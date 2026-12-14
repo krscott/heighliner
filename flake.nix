@@ -25,6 +25,32 @@
         pkgs = nixpkgs.legacyPackages.${system};
 
         package = pkgs.callPackage ./default.nix { };
+
+        prebuiltPackage =
+          binary:
+          pkgs.stdenvNoCC.mkDerivation {
+            inherit (package) pname version;
+            dontUnpack = true;
+            nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+            buildInputs = package.buildInputs ++ [ pkgs.stdenv.cc.cc.lib ];
+            installPhase = ''
+              install -Dm755 ${binary} $out/bin/heighliner
+            '';
+            meta.mainProgram = "heighliner";
+          };
+
+        vmTestsFor = vmPackage: {
+          egress = import ./nix/tests/egress.nix {
+            inherit pkgs;
+            module = ./nix/module.nix;
+            package = vmPackage;
+          };
+          fleet = import ./nix/tests/fleet.nix {
+            inherit pkgs;
+            module = ./nix/module.nix;
+            package = vmPackage;
+          };
+        };
       in
       {
         packages = {
@@ -36,15 +62,9 @@
 
         # NixOS VM tests, apart from `checks` since they need KVM and take
         # minutes: `just vm-test`.
-        legacyPackages.vmTests = {
-          egress = import ./nix/tests/egress.nix {
-            inherit pkgs;
-            module = ./nix/module.nix;
-          };
-          fleet = import ./nix/tests/fleet.nix {
-            inherit pkgs;
-            module = ./nix/module.nix;
-          };
+        legacyPackages = {
+          vmTests = vmTestsFor null;
+          vmTestsWithBinary = binary: vmTestsFor (prebuiltPackage binary);
         };
 
         devShells.default = pkgs.mkShell {

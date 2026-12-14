@@ -1,7 +1,11 @@
 # One Node, not yet on a tailnet, and a host outside it: the machine can
 # reach the host, but neither of heighliner's services can, and the first
 # Syncthing configuration is hardened.
-{ pkgs, module }:
+{
+  pkgs,
+  module,
+  package ? null,
+}:
 
 pkgs.testers.runNixOSTest {
   name = "heighliner-egress";
@@ -14,7 +18,8 @@ pkgs.testers.runNixOSTest {
         enable = true;
         user = "alice";
         audio.enable = true;
-      };
+      }
+      // pkgs.lib.optionalAttrs (package != null) { inherit package; };
       users.users.alice.isNormalUser = true;
       users.users.bob.isNormalUser = true;
       environment.systemPackages = [

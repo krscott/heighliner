@@ -101,9 +101,11 @@ vm-test *names:
         all=$(nix eval --raw .#vmTests --apply 'tests: toString (builtins.attrNames tests)')
         read -ra names <<<"$all"
     fi
+    installables=()
     for name in "${names[@]}"; do
-        nix build -L --no-link --no-update-lock-file ".#vmTests.$name"
+        installables+=(".#vmTests.$name")
     done
+    nix build -L --no-link --no-update-lock-file "${installables[@]}"
 
 # Format staged files for git pre-commit.
 pre-commit:

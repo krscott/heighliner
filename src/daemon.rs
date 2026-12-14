@@ -799,6 +799,11 @@ impl<T: LocalApi + Clone> Daemon<T> {
                 }
             }
         }
+        let backups_before = self.backups.is_some().then(|| {
+            let config = self.db.lock().unwrap().config();
+            let unreadable = config.has_unreadable_backups();
+            (config.backups, unreadable)
+        });
         // Merge each Node's records as they arrive, so a slow Node doesn't
         // hold up the rest.
         let mut read = BTreeMap::new();
@@ -838,6 +843,13 @@ impl<T: LocalApi + Clone> Daemon<T> {
         };
         if changed {
             signal(&self.changes);
+        }
+        if let (Some(backups), Some(before)) = (&self.backups, backups_before) {
+            let config = self.db.lock().unwrap().config();
+            let unreadable = config.has_unreadable_backups();
+            if (config.backups, unreadable) != before {
+                backups.config_changed();
+            }
         }
         // Published together, so that what is live is all from this round.
         // States are only shown, so a Node that can't answer keeps its
@@ -1057,6 +1069,9 @@ impl<T: LocalApi + Clone> Daemon<T> {
         if changed {
             self.save()?;
             signal(&self.changes);
+            if let Some(backups) = &self.backups {
+                backups.config_changed();
+            }
         }
         Ok(changed)
     }

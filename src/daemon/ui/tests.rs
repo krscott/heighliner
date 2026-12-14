@@ -457,6 +457,12 @@ async fn pages_hear_of_changes() {
         "text/event-stream"
     );
     let mut body = response.into_body();
+    let opening = tokio::time::timeout(Duration::from_secs(1), body.frame())
+        .await
+        .expect("the stream opens without waiting for a change")
+        .unwrap()
+        .unwrap();
+    assert_eq!(opening.into_data().unwrap(), ": connected\n\n");
     track(&daemon, "docs");
     crate::daemon::signal(&daemon.changes);
     let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())

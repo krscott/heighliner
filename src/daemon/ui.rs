@@ -13,7 +13,7 @@ use axum::http::{StatusCode, Uri, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt, stream};
 use maud::{DOCTYPE, Markup, html};
 
 use self::bar::{App, Here, Place};
@@ -120,7 +120,7 @@ async fn events<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let changes = api.changes.subscribe();
-    let stream = futures_util::stream::unfold(changes, |mut changes| async move {
+    let updates = stream::unfold(changes, |mut changes| async move {
         tokio::select! {
             changed = changes.changed() => {
                 // The daemon is stopping.
@@ -134,7 +134,10 @@ async fn events<T: LocalApi + Clone>(
         let event = Event::default().event("changed").data("changed");
         Some((Ok(event), changes))
     });
-    Sse::new(stream)
+    // Some browsers wait for body bytes before reporting the stream open.
+    // A comment starts it without asking the page to fetch itself again.
+    let opening = stream::once(async { Ok(Event::default().comment("connected")) });
+    Sse::new(opening.chain(updates))
 }
 
 /// What a page is, which decides what its head loads and how its

@@ -116,11 +116,19 @@ impl Fake {
         })
     }
 
-    pub(super) fn disconnect(&self, address: &Address) -> Result<(), Error> {
-        self.with_paired("disconnect", address, |peripheral, _| {
-            peripheral.connected = false;
-            Ok(())
-        })
+    pub(super) fn disconnect(&self, address: &Address, retry: bool) -> Result<(), Error> {
+        self.with_paired(
+            if retry {
+                "retry disconnect"
+            } else {
+                "disconnect"
+            },
+            address,
+            |peripheral, _| {
+                peripheral.connected = false;
+                Ok(())
+            },
+        )
     }
 
     pub(super) fn set_alias(&self, address: &Address, alias: &str) -> Result<(), Error> {

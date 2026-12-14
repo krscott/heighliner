@@ -93,6 +93,8 @@ pub enum Error {
     /// BlueZ isn't running, or manages no adapter.
     NoAdapter,
     NotPaired,
+    /// The device was trusted before a disconnect retry.
+    RestoreTrust(Address),
     AlreadyPaired,
     /// It didn't show up while this Node scanned for it.
     NotSeen,
@@ -115,6 +117,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoAdapter => f.write_str("it has no Bluetooth adapter, or BlueZ isn't running"),
+            Self::RestoreTrust(address) => write!(
+                f,
+                "couldn't confirm Bluetooth trust was restored for {address}. Check the device and run `bluetoothctl trust {address}` on that Node"
+            ),
             Self::NotPaired => f.write_str("the Peripheral isn't paired with it"),
             Self::AlreadyPaired => f.write_str("the Peripheral is already paired with it"),
             Self::NotSeen => write!(
@@ -194,11 +200,11 @@ impl Bluetooth {
 
     /// Disconnects `address`, which must be paired; one that isn't
     /// connected stays so.
-    pub async fn disconnect(&self, address: &Address) -> Result<(), Error> {
+    pub async fn disconnect(&self, address: &Address, retry: bool) -> Result<(), Error> {
         match self {
-            Self::Bluez(bluez) => bluez.disconnect(address).await,
+            Self::Bluez(bluez) => bluez.disconnect(address, retry).await,
             #[cfg(test)]
-            Self::Fake(fake) => fake.disconnect(address),
+            Self::Fake(fake) => fake.disconnect(address, retry),
         }
     }
 

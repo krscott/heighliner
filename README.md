@@ -196,9 +196,17 @@ for one that needs no PIN or passkey, such as a headset. Each Node's daemon
 reaches BlueZ on the system bus as its user, which BlueZ allows by default; a
 Node without BlueZ just lists no Peripherals.
 
-Disconnect keeps the pairing and checks the selected Node again after three
-seconds. If any Bluetooth link remains, including Low Energy, it reports an
-error. A Peripheral can reconnect automatically later.
+Disconnect keeps the pairing and checks the selected Node after three seconds.
+If a link remains, it retries once and checks again after three seconds.
+During the retry, heighliner temporarily clears Bluetooth trust on trusted
+links to stop BlueZ from automatically reconnecting over Low Energy. It
+restores and verifies trust immediately, even if disconnecting fails.
+An explicit Connect can enable automatic reconnection again.
+
+If the Node shuts down during the retry or restoring trust fails, check
+`bluetoothctl info ADDRESS` on that Node. For a previously trusted Peripheral
+that now shows `Trusted: no`, run `bluetoothctl trust ADDRESS`. With multiple
+adapters, select the affected controller in `bluetoothctl` first.
 
 An Item is **Fully Replicated** only once every Replica has been confirmed
 current within one connected window; until then, the UI and `status` show the

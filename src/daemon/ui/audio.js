@@ -18,14 +18,24 @@
     for (const control of [select, range]) {
       control.addEventListener("wheel", (event) => event.preventDefault(), { passive: false });
     }
-    select.addEventListener("change", () => save({ action: "select", kind, name: select.value }));
+    select.addEventListener("change", () => {
+      // The level and mute still belong to the previous default until refresh.
+      range.disabled = true;
+      mute.disabled = true;
+      save({ action: "select", kind, name: select.value });
+    });
     range.addEventListener("input", () => { level.value = range.value + "%"; });
     range.addEventListener("change", () => save({
       action: "volume", kind, device: current.name, percent: range.valueAsNumber,
     }));
-    mute.addEventListener("click", () => save({
-      action: "mute", kind, device: current.name, muted: !current.muted,
-    }));
+    mute.addEventListener("click", () => {
+      // Keep focus, but don't claim the microphone is muted before confirmation.
+      if (mute.ariaDisabled === "true") return;
+      mute.ariaDisabled = "true";
+      mute.textContent = current.muted ? "Unmuting…" : "Muting…";
+      mute.setAttribute("aria-label", mute.textContent + " " + kind);
+      save({ action: "mute", kind, device: current.name, muted: !current.muted });
+    });
 
     return (devices) => {
       const choices = devices.filter((d) => d.kind === kind);
@@ -44,6 +54,7 @@
       range.disabled = current?.volume == null;
       range.value = current?.volume ?? 0;
       level.value = range.disabled ? "—" : current.volume + "%";
+      mute.removeAttribute("aria-disabled");
       mute.disabled = current?.muted == null;
       mute.textContent = current?.muted ? "Unmute" : "Mute";
       mute.setAttribute("aria-label", mute.textContent + " " + kind);

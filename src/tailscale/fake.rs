@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
-use super::{Device, Error, Identity, LocalApi, Tailnet, UserId};
+use super::{Device, Error, Identity, LocalApi, Presence, Tailnet, UserId};
 use crate::model::NodeId;
 
 /// What status reports.
@@ -22,7 +22,7 @@ pub(crate) fn device(name: &str, user: UserId, ip: &str) -> Device {
         user,
         tagged: false,
         ips: vec![ip.parse().unwrap()],
-        online: Some(true),
+        presence: Presence::Online,
         caches_network_maps: true,
     }
 }

@@ -18,7 +18,7 @@ use super::sqlite::{self, Staged};
 use super::{Backup, BackupName, Destination, REPOSITORY_MARKER, schedule, snapshot_tag};
 use crate::hlc::Timestamp;
 use crate::model::{AbsPath, NodeId};
-use crate::tailscale::Tailnet;
+use crate::tailscale::{Presence, Tailnet};
 
 /// The exit code with which restic says it saved a snapshot without some
 /// files it couldn't read.
@@ -313,9 +313,9 @@ impl Runner {
     ) -> Runs {
         tracing::info!(backup = %name, "taking a backup's snapshots");
         let keep = |destination: &Destination, taken, next_due| {
-            let offline = tailnet
-                .owned_devices()
-                .any(|device| device.name == destination.node && device.online == Some(false));
+            let offline = tailnet.owned_devices().any(|device| {
+                device.name == destination.node && device.presence == Presence::Offline
+            });
             self.keep(name, destination, taken, next_due, offline)
         };
         let mut tried = Runs::new();
@@ -1408,7 +1408,7 @@ mod tests {
         let runner = open();
         let online = tailnet();
         let mut nas = online.others()[0].clone();
-        nas.online = Some(false);
+        nas.presence = Presence::Offline;
         let offline = Tailnet::new(online.me().clone(), vec![nas]).unwrap();
         let dest = "nas:/b".parse::<Destination>().unwrap();
         let backup = Backup::new(vec![AbsPath::new("/a").unwrap()], vec![dest.clone()]);

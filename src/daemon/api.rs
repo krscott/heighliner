@@ -109,7 +109,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
 const SNAPSHOT_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 fn offline(device: &tailscale::Device, me: &NodeId) -> bool {
-    device.id != *me && device.online == Some(false)
+    device.id != *me && device.presence == tailscale::Presence::Offline
 }
 
 /// Every Node's Backups, as their Nodes and receivers last said, by their

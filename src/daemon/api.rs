@@ -685,10 +685,7 @@ impl<T: LocalApi + Clone> Api<T> {
         } else {
             None
         };
-        let left = |node: &NodeId| {
-            matches!(&tailnet, Some(Ok(tailnet))
-                    if *node != me && !tailnet.owned_devices().any(|device| device.id == *node))
-        };
+        let left = |node: &NodeId| matches!(&tailnet, Some(Ok(net)) if net.has_departed(node));
         let (mut leaving, staying): (BTreeMap<_, _>, BTreeMap<_, _>) =
             by_node.into_iter().partition(|(node, _)| left(node));
         // A Node that has left syncs nothing, so it only matters that its

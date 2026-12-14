@@ -212,13 +212,12 @@ impl ItemEntry {
 impl Config {
     /// Departure is local to one successful view of the tailnet.
     pub fn on_tailnet(mut self, tailnet: &crate::tailscale::Tailnet) -> Self {
-        let owned: BTreeSet<_> = tailnet.owned_devices().map(|device| &device.id).collect();
         self.departed = self
             .items
             .values()
             .flat_map(|entry| entry.replicas.keys())
             .chain(self.backups.keys())
-            .filter(|node| **node != tailnet.me().id && !owned.contains(*node))
+            .filter(|node| tailnet.has_departed(node))
             .cloned()
             .collect();
         self

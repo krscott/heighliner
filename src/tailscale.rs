@@ -79,6 +79,7 @@ pub struct Tailnet {
     me: Device,
     owner: Owner,
     others: Vec<Device>,
+    complete: bool,
 }
 
 impl Tailnet {
@@ -91,6 +92,7 @@ impl Tailnet {
             owner: Owner(me.user),
             me,
             others,
+            complete: true,
         })
     }
 
@@ -100,6 +102,13 @@ impl Tailnet {
 
     pub fn owner(&self) -> Owner {
         self.owner
+    }
+
+    /// A partial peer list can establish presence, never absence.
+    pub fn has_departed(&self, node: &NodeId) -> bool {
+        self.complete
+            && *node != self.me.id
+            && !self.owned_devices().any(|device| device.id == *node)
     }
 
     pub fn others(&self) -> &[Device] {
@@ -332,6 +341,8 @@ struct StatusResponse {
     me: serde_json::Value,
     /// Keyed by node key. Each is decoded on its own, since tailscaled can
     /// list a device it knows only partly, without a stable ID.
+    /// Require the field, even though an empty peer map can be null.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     peer: Option<BTreeMap<String, serde_json::Value>>,
 }
 
@@ -391,6 +402,7 @@ impl StatusResponse {
 
     fn into_tailnet(mut self, path: &str) -> Result<Tailnet, Error> {
         let me = self.take_me(path)?;
+        let mut complete = true;
         let others = self
             .peer
             .unwrap_or_default()
@@ -403,13 +415,16 @@ impl StatusResponse {
                 match serde_json::from_value::<PeerStatus>(peer) {
                     Ok(peer) => Some(peer.into_device()),
                     Err(error) => {
+                        complete = false;
                         tracing::warn!(%node_key, %error, "skipping a tailnet device tailscaled describes unexpectedly");
                         None
                     }
                 }
             })
             .collect();
-        Tailnet::new(me, others)
+        let mut tailnet = Tailnet::new(me, others)?;
+        tailnet.complete = complete;
+        Ok(tailnet)
     }
 }
 

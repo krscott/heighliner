@@ -16,6 +16,10 @@
     const level = field.querySelector("output");
     const mute = field.querySelector(".controls button");
     let current;
+    function labelMute(action) {
+      mute.title = action + " " + kind;
+      mute.setAttribute("aria-label", mute.title);
+    }
     range.addEventListener("wheel", (event) => event.preventDefault(), { passive: false });
     list.addEventListener("click", (event) => {
       const choice = event.target.closest("button");
@@ -35,8 +39,7 @@
       // Keep focus, but don't claim the microphone is muted before confirmation.
       if (mute.ariaDisabled === "true") return;
       mute.ariaDisabled = "true";
-      mute.textContent = current.muted ? "Unmuting…" : "Muting…";
-      mute.setAttribute("aria-label", mute.textContent + " " + kind);
+      labelMute(current.muted ? "Unmuting" : "Muting");
       save({ action: "mute", kind, device: current.name, muted: !current.muted });
     });
 
@@ -70,8 +73,8 @@
       level.value = range.disabled ? "—" : current.volume + "%";
       mute.removeAttribute("aria-disabled");
       mute.disabled = current?.muted == null;
-      mute.textContent = current?.muted ? "Unmute" : "Mute";
-      mute.setAttribute("aria-label", mute.textContent + " " + kind);
+      mute.toggleAttribute("data-muted", current?.muted === true);
+      labelMute(current?.muted ? "Unmute" : "Mute");
       return current;
     };
   }

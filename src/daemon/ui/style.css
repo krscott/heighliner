@@ -985,7 +985,24 @@ form.stack button {
 }
 
 #audio .controls button {
-  min-width: 5.5rem;
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+}
+
+#audio button[data-muted] {
+  color: var(--bad);
+}
+
+#audio button[data-muted] .on,
+#audio button:not([data-muted]) .off {
+  display: none;
+}
+
+#audio .controls button:is(:disabled, [aria-disabled="true"]) {
+  opacity: 0.55;
+  cursor: default;
 }
 
 #audio .failed:empty {

@@ -1137,7 +1137,7 @@ async fn daemon_with_tv(dir: &std::path::Path, tv: &crate::tv::fake::FakeTv) -> 
 }
 
 #[tokio::test]
-async fn the_tv_remote_lists_the_tvs_and_says_how_to_declare_one() {
+async fn the_tv_remote_opens_with_a_picker_or_says_how_to_declare_a_tv() {
     let dir = tempfile::tempdir().unwrap();
     let (_, _, empty) = get_page(&daemon(dir.path()).await, tv::PAGE).await;
     assert!(
@@ -1151,13 +1151,35 @@ async fn the_tv_remote_lists_the_tvs_and_says_how_to_declare_one() {
     );
 
     let dir = tempfile::tempdir().unwrap();
-    let fake = crate::tv::fake::FakeTv::start().await;
-    let daemon = daemon_with_tv(dir.path(), &fake).await;
-    let (code, _, list) = get_page(&daemon, tv::PAGE).await;
+    std::fs::write(
+        dir.path().join(crate::config_file::DEFAULT_NAME),
+        "[tvs.living-room]\naddress = \"192.168.1.50\"\n[tvs.bedroom]\naddress = \"192.168.1.51\"\n",
+    ).unwrap();
+    let fake = Fake::new(device("laptop", UserId::new(1), "127.0.0.1"));
+    fake.add_device(device("nas", UserId::new(1), "127.0.0.2"));
+    let port = crate::syncthing::test_instance::free_port();
+    let daemon = Daemon::open(fake, dir.path(), port).await.unwrap();
+    let peer = Fake::new(device("nas", UserId::new(1), "127.0.0.2"));
+    peer.add_device(device("laptop", UserId::new(1), "127.0.0.1"));
+    let peer_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        peer_dir.path().join(crate::config_file::DEFAULT_NAME),
+        "[tvs.office]\naddress = \"192.168.1.52\"\n",
+    )
+    .unwrap();
+    let nas = Daemon::open(peer, peer_dir.path(), port).await.unwrap();
+    let _servers = nas.listen().await.unwrap();
+    daemon.pull_round().await.unwrap();
+    let (code, _, app) = get_page(&daemon, tv::PAGE).await;
     assert_eq!(code, StatusCode::OK);
+    assert!(app.contains(r#"class="tv-remote""#), "{app}");
     assert!(
-        list.contains("<a href=\"/tv/living-room\">living-room</a>"),
-        "{list}"
+        app.contains(r#"href="/tv/bedroom" data-socket="/ui/tv/bedroom""#),
+        "{app}"
+    );
+    assert!(
+        app.contains(r#"href="/tv/living-room" data-socket="/ui/tv/living-room""#),
+        "{app}"
     );
 
     let (code, _, remote) = get_page(&daemon, "/tv/living-room").await;
@@ -1171,18 +1193,30 @@ async fn the_tv_remote_lists_the_tvs_and_says_how_to_declare_one() {
         remote.contains("data-socket=\"/ui/tv/living-room\""),
         "{remote}"
     );
-    assert!(remote.contains("href=\"/tv\" title=\"Back\""), "{remote}");
     assert!(
-        remote.contains(&crumbs(&[("/tv", "TV Remote")])),
+        remote.contains(r#"popovertarget="apps" title="Apps""#),
         "{remote}"
+    );
+    assert!(
+        remote.contains(r#"href="/tv/living-room" aria-current="page""#),
+        "{remote}"
+    );
+
+    assert!(
+        remote.contains(&format!(r#"href="http://127.0.0.2:{port}/tv""#)),
+        "{remote}"
+    );
+    let (code, _, others) = get_page(&daemon, "/ui/other-tvs").await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(!others.contains("living-room"), "{others}");
+    assert!(
+        others.contains(&format!(r#"href="http://127.0.0.2:{port}/tv/office""#)),
+        "{others}"
     );
 
     let (code, _, missing) = get_page(&daemon, "/tv/den").await;
     assert_eq!(code, StatusCode::NOT_FOUND);
-    assert!(
-        missing.contains("no Node that could be asked declares a TV named den"),
-        "{missing}"
-    );
+    assert!(missing.contains("No TV den on"), "{missing}");
 }
 
 /// The next JSON message on a page's WebSocket.

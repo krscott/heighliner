@@ -1,7 +1,9 @@
-//! The TV Remote app: a page listing the Fleet's TVs, each linking to its
-//! remote, served by the Node that declares the TV (ADR-0009). The remote's
-//! buttons and typing go over a WebSocket, which `ui/tv.js` keeps, and
+//! Each TV's remote is served by the Node that declares it (ADR-0009).
+//! The selector lists local TVs immediately and asks the other Nodes
+//! when opened. The remote's buttons and typing go over a WebSocket,
 //! which tells the page how the TV's connection stands.
+
+use std::collections::BTreeMap;
 
 use axum::Router;
 use axum::extract::ws::{self, WebSocket, WebSocketUpgrade};
@@ -15,17 +17,17 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::actions::same_origin;
-use super::bar::icon;
+use super::bar::{MENU, icon};
 use super::input::{PING_EVERY, RECHECK_EVERY, SILENCE};
-use super::{Kind, any_page, node_name, node_url, page};
-use crate::api::Status;
+use super::{Kind, any_page, node_name, node_url, page, respond};
+use crate::api::{FleetTvs, Status};
 use crate::auth::Recheck;
 use crate::daemon::api::Api;
 use crate::model::NodeId;
 use crate::tailscale::LocalApi;
 use crate::tv::{Action, MAX_TEXT, Tv, TvName};
 
-/// The TV Remote app's page, of the Fleet's TVs.
+const OTHER_TVS: &str = "/ui/other-tvs";
 pub(super) const PAGE: &str = "/tv";
 
 /// The largest message a page may send: text up to [`MAX_TEXT`]
@@ -37,7 +39,8 @@ const QUEUE: usize = 64;
 
 pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
     Router::new()
-        .route(PAGE, get(list::<T>))
+        .route(PAGE, get(remote::<T>))
+        .route(OTHER_TVS, get(other_tvs::<T>))
         .route("/tv/{tv}", get(remote::<T>))
         .route("/ui/tv.js", get(script))
         .route(
@@ -61,60 +64,41 @@ fn remote_path(name: &TvName) -> String {
 
 /// Where the remote of `node`'s TV `name` is: on that Node's own UI.
 fn remote_href(status: &Status, port: u16, node: &NodeId, name: &TvName) -> Option<String> {
-    if *node == status.node {
-        return Some(remote_path(name));
-    }
     let known = status.nodes.iter().find(|known| known.node == *node)?;
     Some(format!("{}tv/{name}", node_url(known, port)?))
 }
 
-async fn list<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
+async fn other_tvs<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let status = api.status().await;
     let view = api.fleet_tvs(status.clone()).await;
-    let unknown: Vec<(&str, &str)> = view
-        .nodes
-        .iter()
-        .filter_map(|node| Some((view.node_name(&node.node), node.problem.as_deref()?)))
-        .collect();
-    let main = html! {
-        h1 { "TVs" }
-        p.note {
-            "Smart TVs on the Nodes' LANs. Each is controlled through the Node whose "
-            "config file declares it."
-        }
-        @if view.tvs.is_empty() {
-            p.note {
-                "No Node that could be asked declares a TV. Declare one in its config file:"
-            }
-            pre { "[tvs.living-room]\naddress = \"192.168.1.50\"" }
-        }
-        ul.cards {
-            @for tv in &view.tvs {
-                li.card {
-                    @match remote_href(&status, api.port, &tv.node, &tv.name) {
-                        Some(href) => a href=(href) { (tv.name) },
-                        None => span { (tv.name) },
+    respond(StatusCode::OK, elsewhere(&view, &status, api.port))
+}
+
+fn elsewhere(view: &FleetTvs, status: &Status, port: u16) -> Markup {
+    html! {
+        @for node in &view.nodes {
+            @if node.node != status.node {
+                @let mut tvs = view.tvs.iter().filter(|tv| tv.node == node.node).peekable();
+                @if tvs.peek().is_some() || node.problem.is_some() {
+                    h2 { (view.node_name(&node.node)) }
+                    @if let Some(problem) = &node.problem {
+                        p.note { (problem) }
                     }
-                    " "
-                    span.note { "on " (view.node_name(&tv.node)) " · " (tv.tv.address) }
+                    ul {
+                        @for tv in tvs {
+                            li {
+                                @match remote_href(status, port, &tv.node, &tv.name) {
+                                    Some(href) => a href=(href) { (tv.name) },
+                                    None => span { (tv.name) },
+                                }
+                                span.note { (tv.tv.address) }
+                            }
+                        }
+                    }
                 }
             }
         }
-        @if !unknown.is_empty() {
-            h2 { "Nodes not shown" }
-            ul {
-                @for (name, problem) in &unknown { li { (name) " " (problem) } }
-            }
-        }
-    };
-    page(
-        &status,
-        &api.here(),
-        super::place(&status, PAGE),
-        "TV Remote",
-        StatusCode::OK,
-        main,
-    )
+    }
 }
 
 /// A button that presses `button` on the TV, labelled `label`.
@@ -135,10 +119,27 @@ const FAST_FORWARD: &[&str] = &["M13 19l9-7-9-7z", "M2 19l9-7-9-7z"];
 
 /// The remote: the TV's state, power, the arrows around OK, the other
 /// buttons, its inputs, and a field to type into the TV's.
-fn controls(name: &TvName) -> Markup {
+fn controls(tvs: &BTreeMap<TvName, Tv>, host: &str, requested: Option<&str>) -> Markup {
     html! {
-        section.tv-remote data-socket={ "/ui/tv/" (name) } data-max-text=(MAX_TEXT) {
+        section.tv-remote data-max-text=(MAX_TEXT) {
             noscript { p.callout { "The TV Remote needs JavaScript." } }
+            button.tv-picker type="button" popovertarget="tvs" title="Switch TV" {
+                span {} (icon(MENU))
+            }
+            div #tvs .menu popover {
+                h2 { (host) }
+                ul {
+                    @for (name, tv) in tvs {
+                        li {
+                            a href=(remote_path(name))
+                                aria-current=[(requested == Some(name.as_str())).then_some("page")]
+                                data-socket={ "/ui/tv/" (name) } { (name) }
+                            span.note { (tv.address) }
+                        }
+                    }
+                }
+                div #other-tvs data-src=(OTHER_TVS) {}
+            }
             div.tv-status {
                 p.tv-state role="status" { "Connecting to the TV…" }
             }
@@ -179,30 +180,53 @@ fn controls(name: &TvName) -> Markup {
 
 async fn remote<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
-    Path(tv): Path<String>,
+    requested: Option<Path<String>>,
 ) -> Response {
     let status = api.status().await;
-    let path = format!("{PAGE}/{tv}");
-    let place = super::place(&status, &path);
-    match api.own_tv(&tv).await {
-        Ok((name, _)) => any_page(
+    let place = super::place(&status, PAGE);
+    let host = node_name(&status, &status.node);
+    let tvs = api.own_tvs();
+    let requested = requested.as_ref().map(|Path(tv)| tv.as_str());
+    if let Some(tv) = requested
+        && !tvs.keys().any(|name| name.as_str() == tv)
+    {
+        let main = html! {
+            h1 { "No TV " (tv) " on " (host) }
+            p { a href=(PAGE) { "Open TV Remote" } }
+        };
+        return page(
             &status,
             &api.here(),
             place,
-            &format!("{name} · TV Remote"),
-            StatusCode::OK,
-            Kind::Remote,
-            controls(&name),
-        ),
-        Err(refusal) => {
-            let main = html! {
-                h1 { "No TV " (tv) " on " (node_name(&status, &status.node)) }
-                p.callout { (refusal.1) }
-                p { a href=(PAGE) { "The Fleet's TVs" } }
-            };
-            page(&status, &api.here(), place, "TV Remote", refusal.0, main)
-        }
+            "TV Remote",
+            StatusCode::NOT_FOUND,
+            main,
+        );
     }
+    let main = if tvs.is_empty() {
+        let view = api.fleet_tvs(status.clone()).await;
+        html! {
+            section #available-tvs {
+                h1 { "Choose a TV" }
+                (elsewhere(&view, &status, api.port))
+                @if view.tvs.is_empty() {
+                    p.note { "No Node that could be asked declares a TV. Declare one in its config file:" }
+                    pre { "[tvs.living-room]\naddress = \"192.168.1.50\"" }
+                }
+            }
+        }
+    } else {
+        controls(&tvs, &host, requested)
+    };
+    any_page(
+        &status,
+        &api.here(),
+        place,
+        "TV Remote",
+        StatusCode::OK,
+        Kind::Remote,
+        main,
+    )
 }
 
 async fn socket<T: LocalApi + Clone>(

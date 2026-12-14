@@ -466,12 +466,11 @@ impl Client {
         }
         match answered.await {
             Ok(frame) => frame.answer(),
-            Err(_) => Err(Error::Closed(
-                self.ended
-                    .borrow()
-                    .clone()
-                    .unwrap_or_else(|| "the TV closed the connection".to_owned()),
-            )),
+            Err(_) => {
+                Err(Error::Closed(self.ended.borrow().clone().unwrap_or_else(
+                    || "the TV closed the connection".to_owned(),
+                )))
+            }
         }
     }
 

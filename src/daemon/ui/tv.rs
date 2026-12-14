@@ -122,6 +122,9 @@ const FAST_FORWARD: &[&str] = &["M13 19l9-7-9-7z", "M2 19l9-7-9-7z"];
 /// buttons, its inputs, and a field to type into the TV's.
 fn controls(tvs: &BTreeMap<TvName, Tv>, host: &str, requested: Option<&str>) -> Markup {
     html! {
+        button #node-switch .menu type="button" hidden {
+            "Switched from " strong {} " to " strong { (host) }
+        }
         section.tv-remote data-max-text=(MAX_TEXT) {
             noscript { p.callout { "The TV Remote needs JavaScript." } }
             button.tv-picker type="button" popovertarget="tvs" title="Switch TV" {

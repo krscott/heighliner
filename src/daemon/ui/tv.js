@@ -23,13 +23,16 @@
     const links = [...document.querySelectorAll("#available-tvs a")];
     const chosen = links.length === 1 ? links[0] : links.find(link => link.href === saved);
     if (chosen && location.hash !== "#available-tvs") {
-      location.replace(chosen.href);
+      const host = document.querySelector(".host span").textContent;
+      location.replace(chosen.href + "#switched-from=" + encodeURIComponent(host));
     }
     for (const link of links) {
       link.addEventListener("click", () => remember(link));
     }
     return;
   }
+
+  const NOTICE_MS = 5000;
 
   const menu = document.getElementById("tvs");
   const local = [...menu.querySelectorAll("a[data-socket]")];
@@ -38,8 +41,19 @@
   selected.setAttribute("aria-current", "page");
   remote.querySelector(".tv-picker span").textContent = selected.textContent;
   document.title = selected.textContent + " · " + document.title;
-  if (location.pathname !== selected.pathname) {
+  // Consume the automatic switch once, keeping bookmarks and reloads quiet.
+  const from = new URLSearchParams(location.hash.slice(1)).get("switched-from");
+  if (location.pathname !== selected.pathname || from) {
     history.replaceState(null, "", selected.pathname);
+  }
+  const switched = document.getElementById("node-switch");
+  if (from) {
+    switched.querySelector("strong").textContent = from;
+    switched.hidden = false;
+    const dismiss = () => switched.remove();
+    switched.addEventListener("click", dismiss);
+    window.addEventListener("pagehide", dismiss, { once: true });
+    setTimeout(dismiss, NOTICE_MS);
   }
   remember(selected);
 
@@ -74,8 +88,6 @@
 
   // How long a connection waits before trying again.
   const RETRY_MS = 1000;
-  // How long a notice stays.
-  const NOTICE_MS = 5000;
   // The most text one message may type, as the daemon allows.
   const MAX_TEXT = Number(remote.dataset.maxText);
 
@@ -90,6 +102,7 @@
   let noticed = null;
 
   function notice(text) {
+    switched.remove();
     note.textContent = text;
     clearTimeout(noticed);
     noticed = setTimeout(() => {

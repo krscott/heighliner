@@ -60,7 +60,7 @@ fn check(headers: &HeaderMap, id: &str) -> Result<(), Refusal> {
     if headers.get(SESSION).is_some_and(|expected| expected != id) {
         return Err(Refusal(
             StatusCode::CONFLICT,
-            "The desktop changed. Your edit was skipped.".into(),
+            "The desktop changed. Check the current audio settings.".into(),
         ));
     }
     Ok(())

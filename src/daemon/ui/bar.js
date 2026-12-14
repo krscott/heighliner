@@ -7,12 +7,17 @@
 // its own part.
 "use strict";
 (() => {
-  // Scrolling through a form must not change a focused number field.
-  document.addEventListener("wheel", (event) => {
-    if (event.target.matches('input[type="number"]:focus')) {
-      event.preventDefault();
+  // Keep wheel input from changing volume or a focused number field.
+  function preventWheel(event) {
+    if (event.target.matches(':focus, [type="range"]')) event.preventDefault();
+  }
+  function protectFields() {
+    for (const field of document.querySelectorAll('input[type="range"], input[type="number"]')) {
+      field.addEventListener("wheel", preventWheel, { passive: false });
     }
-  }, { passive: false });
+  }
+  protectFields();
+  document.addEventListener("refetched", protectFields);
 
   const connection = document.querySelector(".bar .connection");
   document.addEventListener("connection", (event) => {

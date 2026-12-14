@@ -13,15 +13,20 @@
   const note = document.querySelector(".bar-note");
 
   // Some phone keyboards shrink only the visual viewport. Reserve the
-  // covered space for them, leaving pinch zoom to the browser.
+  // covered space above and below as the browser pans to the typing
+  // field. Leave pinch zoom to the browser.
   const viewport = window.visualViewport;
   function fitKeyboard() {
-    const covered = viewport.scale === 1 ? Math.max(0, document.documentElement.clientHeight - viewport.height) : 0;
-    document.body.style.setProperty("--keyboard", covered + "px");
+    const covered = viewport.scale === 1
+      ? Math.max(0, document.documentElement.clientHeight - viewport.height) : 0;
+    const pan = Math.min(covered, Math.max(0, viewport.offsetTop));
+    document.body.style.setProperty("--pan", pan + "px");
+    document.body.style.setProperty("--keyboard", (covered - pan) + "px");
     document.body.toggleAttribute("data-overlay-keyboard", covered > 1);
   }
   if (viewport) {
     viewport.addEventListener("resize", fitKeyboard);
+    viewport.addEventListener("scroll", fitKeyboard);
     fitKeyboard();
   }
 

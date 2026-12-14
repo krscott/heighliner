@@ -1,6 +1,7 @@
 //! Shared navigation. A narrow screen keeps Apps, KB/M, TV and the
 //! Bluetooth and Audio menus at the bottom. A wide screen keeps Apps
-//! open beside the page and the menus in the top bar.
+//! open beside the page and the menus in the top bar. Breadcrumbs
+//! replace Back on wide screens.
 
 use axum::Router;
 use axum::extract::State;
@@ -330,7 +331,9 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
                 button #peripherals-button .icon-button.peripherals type="button"
                     data-unavailable[here.connected.unavailable()]
                     popovertarget="peripherals" title=(here.connected.title()) {
-                    (icon(BLUETOOTH)) span.caption { "Bluetooth" }
+                    span.available { (icon(BLUETOOTH)) }
+                    span.unavailable { (icon(&["M12 8V2l5 5-2 2M7 17l3-3M12 12l5 5-5 5V12M3 3l18 18"])) }
+                    span.caption { "Bluetooth" }
                 }
                 button #audio-button .icon-button type="button" disabled popovertarget="audio" title="Audio" {
                     span.silent { (icon(SPEAKER_MUTED)) }

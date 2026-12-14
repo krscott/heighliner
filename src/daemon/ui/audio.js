@@ -21,7 +21,6 @@
       mute.title = action + " " + kind;
       mute.setAttribute("aria-label", mute.title);
     }
-    range.addEventListener("wheel", (event) => event.preventDefault(), { passive: false });
     list.addEventListener("click", (event) => {
       const choice = event.target.closest("button");
       if (!choice || choice.ariaDisabled === "true") return;

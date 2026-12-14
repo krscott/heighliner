@@ -14,6 +14,7 @@
   --bar-height: calc(3.25rem + 1px + env(safe-area-inset-top));
   --quick-height: calc(4rem + env(safe-area-inset-bottom));
   --keyboard: 0px;
+  --pan: 0px;
   --gutter: max(1rem, env(safe-area-inset-left), env(safe-area-inset-right));
 }
 
@@ -428,7 +429,8 @@ form.stack button {
   display: flex;
   flex-direction: column;
   height: 100vh;
-  height: calc(100dvh - var(--keyboard));
+  margin-top: var(--pan);
+  height: calc(100dvh - var(--keyboard) - var(--pan));
   overflow: hidden;
   overscroll-behavior: none;
 }
@@ -498,8 +500,9 @@ form.stack button {
   color: var(--muted);
 }
 
-.bar .peripherals[data-unavailable] {
-  opacity: 0.7;
+.peripherals:not([data-unavailable]) .unavailable,
+.peripherals[data-unavailable] .available {
+  display: none;
 }
 
 .icon {
@@ -1116,7 +1119,8 @@ form.stack button {
   grid-area: down;
 }
 
-/* A tap that dismisses a menu mustn't also press a TV button. */
+/* Desktop popovers allow clicks elsewhere. Never send a TV command
+   with the click that dismisses one. */
 body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
   pointer-events: none;
 }
@@ -1153,7 +1157,7 @@ body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
     margin: 0 auto;
     width: min(100%, 32rem);
     max-width: 100%;
-    max-height: calc(100dvh - var(--bar-height) - var(--keyboard));
+    max-height: calc(100dvh - var(--bar-height) - var(--keyboard) - var(--pan));
     padding: 0 var(--gutter) max(1rem, env(safe-area-inset-bottom));
     border: none;
     border-radius: 1.5rem 1.5rem 0 0;

@@ -147,7 +147,7 @@
         said.textContent = "Accept the prompt on the TV to let heighliner control it.";
         break;
       case "on":
-        said.textContent = "Connected";
+        said.textContent = "TV connected";
         fillInputs(tv.inputs);
         break;
       case "tls-failed":

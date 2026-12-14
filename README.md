@@ -284,7 +284,14 @@ out; a schedule systemd can't read; retention that failed on a Receiver; a
 Backup with no Destination on another Node; and a Backup with no recent snapshot
 on another Node, that is, one whose next snapshot is over a day overdue at each
 of its Destinations on other Nodes, or, where it never took one, that failed
-twice in a row. Another Node's Backups are judged as of when its states were
+twice in a row. While Tailscale reports the source or Receiver
+offline, Status shows unanswered attempts as waiting and keeps the last
+snapshot time. An unanswered try at an offline Receiver stays waiting until
+the next try, even after reconnection. These tries back off as usual and
+reset the failure count. Refusals and other failures still count. The overdue
+alert waits while the source is offline or every remote Destination is
+offline or waiting for a retry.
+Another Node's Backups are judged as of when its states were
 last read, so a Node that is off doesn't fall behind. A Destination on the Node
 itself guards against deleted or damaged files, but not against losing its disk.
 The web UI counts these, with the Items' problems, as the Data app's alerts.

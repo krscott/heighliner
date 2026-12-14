@@ -1,7 +1,6 @@
 //! Serving the daemon's API (see [`crate::api`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::rejection::JsonRejection;
@@ -109,8 +108,12 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
 /// latest is no longer recent, so that a slow run isn't a problem.
 const SNAPSHOT_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+fn offline(device: &tailscale::Device, me: &NodeId) -> bool {
+    device.id != *me && device.online == Some(false)
+}
+
 /// Every Node's Backups, as their Nodes and receivers last said, by their
-/// Nodes' `names` on the tailnet, and the problems that shows. `mine` is
+/// Nodes' names on the tailnet, and the problems that shows. `mine` is
 /// how this Node, `me`, takes part, at `now`; another Node's Backups are
 /// judged as of when its states were read, so one that is off isn't a
 /// problem for it.
@@ -119,7 +122,7 @@ pub(super) fn backup_status(
     me: &NodeId,
     mine: Option<&BackupStates>,
     remote: &Remote,
-    names: &BTreeMap<NodeId, String>,
+    devices: &BTreeMap<NodeId, &tailscale::Device>,
     now: Timestamp,
 ) -> (Vec<BackupStatus>, Vec<String>) {
     // Each Node's states, and when they were read: never for this Node's.
@@ -133,17 +136,19 @@ pub(super) fn backup_status(
     if let Some(mine) = mine {
         states.insert(me, (None, mine));
     }
-    let by_name: BTreeMap<&str, &NodeId> = names
-        .iter()
-        .map(|(node, name)| (name.as_str(), node))
+    let by_name: BTreeMap<_, _> = devices
+        .values()
+        .map(|device| (device.name.as_str(), *device))
         .collect();
-    let shown = |node: &NodeId| names.get(node).cloned().unwrap_or_else(|| node.to_string());
+    let name_of = |node: &NodeId| devices.get(node).map(|device| device.name.clone());
+    let shown = |node: &NodeId| name_of(node).unwrap_or_else(|| node.to_string());
     let mut backups = Vec::new();
     let mut problems = Vec::new();
     for (node, declared) in &config.backups {
         let departed = config.departed.contains(node);
         let read = states.get(node);
-        let node_name = names.get(node).cloned();
+        let node_name = name_of(node);
+        let source_offline = devices.get(node).is_some_and(|device| offline(device, me));
         for (name, backup) in declared {
             let runs = read.and_then(|(_, read)| read.runs.get(name));
             let unscheduled = read.and_then(|(_, read)| read.unscheduled.get(name).cloned());
@@ -152,14 +157,16 @@ pub(super) fn backup_status(
                 .iter()
                 .map(|destination| {
                     let repository = AbsPath::new(destination.repository(node)).ok();
-                    let retention = by_name
-                        .get(destination.node.as_str())
-                        .and_then(|receiver| states.get(*receiver))
+                    let receiver = by_name.get(destination.node.as_str());
+                    let retention = receiver
+                        .and_then(|receiver| states.get(&receiver.id))
                         .zip(repository)
                         .and_then(|((_, read), repository)| read.retention.get(&repository))
                         .cloned();
                     DestinationStatus {
                         destination: destination.to_string(),
+                        receiver_offline: receiver
+                            .is_some_and(|receiver| receiver.id != *node && offline(receiver, me)),
                         // Unless its name is known, a destination is taken
                         // to be elsewhere, so no problem is made up.
                         off_node: node_name.as_deref() != Some(destination.node.as_str()),
@@ -171,47 +178,54 @@ pub(super) fn backup_status(
             // Only what its Node said is a problem, as it last said it.
             if let Some((read_at, _)) = read.filter(|_| !departed) {
                 let as_of = read_at.unwrap_or(now);
-                let backup = format!("backup {name} on {}", shown(node));
+                let label = format!("backup {name} on {}", shown(node));
                 if let Some(error) = &unscheduled {
-                    problems.push(format!("{backup} can't run: {error}"));
+                    problems.push(format!("{label} can't run: {error}"));
                 }
                 for shown in &destinations {
                     let Some(run) = &shown.run else { continue };
                     // A first try often comes before the receiver has heard
                     // of the Backup, and is tried again a minute later.
-                    if let Some(error) = run.error.as_ref().filter(|_| run.failures > 1) {
+                    if let Some(error) = run
+                        .error
+                        .as_ref()
+                        .filter(|_| !shown.waiting(source_offline) && run.failures > 1)
+                    {
                         problems.push(format!(
-                            "{backup} couldn't take a snapshot at {} ({} tries in a row): {error}",
+                            "{label} couldn't take a snapshot at {} ({} tries in a row): {error}",
                             shown.destination, run.failures
                         ));
                     }
                     if let Some(missing) = &run.missing {
                         problems.push(format!(
-                            "{backup}'s latest snapshot at {} is missing files: {missing}",
+                            "{label}'s latest snapshot at {} is missing files: {missing}",
                             shown.destination
                         ));
                     }
                 }
                 if !destinations.iter().any(|shown| shown.off_node) {
                     problems.push(format!(
-                        "{backup} keeps its snapshots only on {}, so they'd be lost with it; add a destination on another Node",
+                        "{label} keeps its snapshots only on {}, so they'd be lost with it; add a destination on another Node",
                         shown(node)
                     ));
-                } else if !destinations.iter().any(|shown| {
-                    shown.off_node
-                        && match &shown.run {
-                            // Not tried yet, or its first snapshot is being
-                            // taken.
-                            None => true,
-                            Some(run) => match run.snapshot_at {
-                                Some(_) => run
-                                    .next_due
-                                    .is_none_or(|due| as_of <= due.saturating_add(SNAPSHOT_GRACE)),
-                                None => run.failures < 2,
-                            },
-                        }
-                }) {
-                    problems.push(format!("{backup} has no recent snapshot on another Node"));
+                } else if !source_offline
+                    && destinations.iter().any(|shown| {
+                        shown.off_node && !shown.receiver_offline && !shown.waiting(source_offline)
+                    })
+                    && !destinations.iter().any(|shown| {
+                        shown.off_node
+                            && match &shown.run {
+                                None => !shown.waiting(source_offline),
+                                Some(run) => match run.snapshot_at {
+                                    Some(_) => run.next_due.is_none_or(|due| {
+                                        as_of <= due.saturating_add(SNAPSHOT_GRACE)
+                                    }),
+                                    None => !shown.waiting(source_offline) && run.failures < 2,
+                                },
+                            }
+                    })
+                {
+                    problems.push(format!("{label} has no recent snapshot on another Node"));
                 }
             }
             backups.push(BackupStatus {
@@ -306,23 +320,13 @@ impl<T: LocalApi + Clone> Api<T> {
     pub(super) async fn status(&self) -> Status {
         // Names are a convenience; without Tailscale, IDs do.
         // None if Tailscale can't be asked.
-        let devices: Option<BTreeMap<NodeId, (String, Option<IpAddr>)>> =
-            self.tailscale.status().await.ok().map(|tailnet| {
-                std::iter::once(tailnet.me())
-                    .chain(tailnet.owned_devices())
-                    .map(|device| {
-                        let ip = device
-                            .ips
-                            .iter()
-                            .find(|ip| ip.is_ipv4())
-                            .or(device.ips.first())
-                            .copied();
-                        (device.id.clone(), (device.name.clone(), ip))
-                    })
-                    .collect()
-            });
-        let device = |node: &NodeId| devices.as_ref().and_then(|devices| devices.get(node));
-        let name_of = |node: &NodeId| device(node).map(|(name, _)| name.clone());
+        let tailnet = self.tailscale.status().await.ok();
+        let devices: BTreeMap<_, _> = tailnet
+            .iter()
+            .flat_map(|tailnet| std::iter::once(tailnet.me()).chain(tailnet.owned_devices()))
+            .map(|device| (device.id.clone(), device))
+            .collect();
+        let name_of = |node: &NodeId| devices.get(node).map(|device| device.name.clone());
         let file_error = self
             .declarations
             .lock()
@@ -438,16 +442,18 @@ impl<T: LocalApi + Clone> Api<T> {
                     .values()
                     .flat_map(|entry| entry.replicas.keys()),
             )
+            .chain(config.backups.keys())
             .chain(&config.departed)
             .chain(remote.incompatible.keys())
             // A Node that answered, even one that hasn't published its
             // record yet or holds no Replica, unless Tailscale says it has
             // left the tailnet.
-            .chain(remote.states.keys().filter(|node| {
-                devices
-                    .as_ref()
-                    .is_none_or(|devices| devices.contains_key(*node))
-            }))
+            .chain(
+                remote
+                    .states
+                    .keys()
+                    .filter(|node| tailnet.is_none() || devices.contains_key(*node)),
+            )
             .chain([&me])
             .collect();
         let mut nodes: Vec<NodeStatus> = named
@@ -468,7 +474,15 @@ impl<T: LocalApi + Clone> Api<T> {
                 NodeStatus {
                     node: node.clone(),
                     name: name_of(node),
-                    ip: device(node).and_then(|(_, ip)| *ip),
+                    offline: devices.get(node).is_some_and(|device| offline(device, &me)),
+                    ip: devices.get(node).and_then(|device| {
+                        device
+                            .ips
+                            .iter()
+                            .find(|ip| ip.is_ipv4())
+                            .or(device.ips.first())
+                            .copied()
+                    }),
                     departed: config.departed.contains(node),
                     reach,
                 }
@@ -484,18 +498,13 @@ impl<T: LocalApi + Clone> Api<T> {
             };
             key(a).cmp(&key(b))
         });
-        let names: BTreeMap<NodeId, String> = devices
-            .iter()
-            .flatten()
-            .map(|(node, (name, _))| (node.clone(), name.clone()))
-            .collect();
         let mine = self.backups.as_ref().map(|backups| backups.states());
         let (backups, backup_problems) = backup_status(
             &config,
             &me,
             mine.as_ref(),
             &remote,
-            &names,
+            &devices,
             Timestamp::now(),
         );
         Status {

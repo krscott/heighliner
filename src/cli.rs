@@ -415,6 +415,9 @@ pub fn format_status(status: &Status) -> String {
             if replica.departed {
                 line.push_str(", departed");
             }
+            if status.offline(&replica.node) {
+                line.push_str(", offline");
+            }
             if replica.paused {
                 line.push_str(", paused");
             }
@@ -439,7 +442,11 @@ pub fn format_status(status: &Status) -> String {
     }
     for backup in &status.backups {
         let node = backup.node_name.as_deref().unwrap_or(backup.node.as_str());
+        let offline = status.offline(&backup.node);
         let mut flags = String::new();
+        if offline {
+            flags.push_str(", offline");
+        }
         if backup.departed {
             flags.push_str(", departed");
         }
@@ -458,6 +465,23 @@ pub fn format_status(status: &Status) -> String {
         ));
         for shown in &backup.destinations {
             let state = match &shown.run {
+                run if shown.waiting(offline) => {
+                    let mut state = if shown.receiver_offline {
+                        "waiting for receiver to come online"
+                    } else if offline {
+                        "waiting for source to come online"
+                    } else {
+                        "waiting for retry"
+                    }
+                    .to_owned();
+                    if let Some(at) = run.as_ref().and_then(|run| run.snapshot_at) {
+                        state.push_str(&format!("; last snapshot at {at}"));
+                    }
+                    if run.as_ref().is_some_and(|run| run.missing.is_some()) {
+                        state.push_str("; missing files");
+                    }
+                    state
+                }
                 None if !backup.reported => "unknown".to_owned(),
                 None => "not tried yet".to_owned(),
                 Some(run) => {
@@ -488,6 +512,7 @@ pub fn format_status(status: &Status) -> String {
     for node in &status.nodes {
         let name = node.name.as_deref().unwrap_or(node.node.as_str());
         let reach = match &node.reach {
+            _ if node.offline && !node.departed => "offline".to_owned(),
             Reach::Here => "this Node".to_owned(),
             Reach::Live { .. } => "reachable".to_owned(),
             Reach::Unreachable { read_at: Some(at) } => format!("unreachable; last read at {at}"),

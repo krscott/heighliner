@@ -1369,12 +1369,8 @@ fn backups_show_how_they_went_and_their_problems() {
         node("n-old"),
         node("n-away"),
     );
-    let names = BTreeMap::from([
-        (alpha.clone(), "alpha".to_owned()),
-        (nas.clone(), "nas".to_owned()),
-        (old.clone(), "old".to_owned()),
-        (away.clone(), "away".to_owned()),
-    ]);
+    let peers = ["alpha", "nas", "old", "away"].map(|name| device(name, OWNER, "127.0.0.1"));
+    let mut devices: BTreeMap<_, _> = peers.iter().map(|peer| (peer.id.clone(), peer)).collect();
     let name = |name: &str| BackupName::new(name).unwrap();
     let backup = |destinations: &[&str]| {
         let destinations = destinations.iter().map(|d| d.parse().unwrap()).collect();
@@ -1389,7 +1385,7 @@ fn backups_show_how_they_went_and_their_problems() {
             (name("local"), backup(&["alpha:/local"])),
             (name("new"), backup(&["nas:/b"])),
             (name("slow"), backup(&["nas:/b"])),
-            (name("stale"), backup(&["nas:/b"])),
+            (name("stale"), backup(&["nas:/b", "old:/b"])),
         ]),
     );
     for node in [&old, &away] {
@@ -1408,6 +1404,7 @@ fn backups_show_how_they_went_and_their_problems() {
     let at = Timestamp::from_millis(1_000_000_000);
     let now = at.saturating_add(48 * hour);
     let ok = DestinationRun {
+        miss: None,
         at,
         error: None,
         missing: None,
@@ -1458,7 +1455,10 @@ fn backups_show_how_they_went_and_their_problems() {
             ),
             (
                 name("stale"),
-                BTreeMap::from([("nas:/b".parse().unwrap(), ok.clone())]),
+                BTreeMap::from([
+                    ("nas:/b".parse().unwrap(), ok.clone()),
+                    ("old:/b".parse().unwrap(), ok.clone()),
+                ]),
             ),
         ]),
         unscheduled: BTreeMap::from([(name("new"), "schedule \"x\" isn't one".into())]),
@@ -1498,7 +1498,7 @@ fn backups_show_how_they_went_and_their_problems() {
     remote.states.insert(away.clone(), (at, away_states));
 
     let (backups, problems) =
-        api::backup_status(&config, &alpha, Some(&mine), &remote, &names, now);
+        api::backup_status(&config, &alpha, Some(&mine), &remote, &devices, now);
     assert_eq!(
         problems,
         [
@@ -1510,6 +1510,66 @@ fn backups_show_how_they_went_and_their_problems() {
             "nas couldn't apply retention in /b/n-alpha: permission denied",
         ]
     );
+    // An offline receiver still shows its runs and retention problems.
+    let mut offline = peers[1].clone();
+    offline.online = Some(false);
+    devices.insert(nas.clone(), &offline);
+    let (offline_backups, offline_problems) =
+        api::backup_status(&config, &alpha, Some(&mine), &remote, &devices, now);
+    assert!(offline_backups[1].destinations[0].receiver_offline);
+    assert_eq!(offline_backups[1].destinations[0].run, Some(failed.clone()));
+    assert_eq!(
+        offline_problems,
+        [
+            "backup docs on alpha couldn't take a snapshot at nas:/b (2 tries in a row): the receiver refused",
+            "backup local on alpha keeps its snapshots only on alpha, so they'd be lost with it; add a destination on another Node",
+            "backup new on alpha can't run: schedule \"x\" isn't one",
+            "backup stale on alpha has no recent snapshot on another Node",
+            "nas couldn't apply retention in /b/n-alpha: permission denied",
+        ]
+    );
+    let mut unanswered = mine.clone();
+    let run = unanswered
+        .runs
+        .get_mut(&name("docs"))
+        .unwrap()
+        .get_mut(&"nas:/b".parse().unwrap())
+        .unwrap();
+    run.error = Some("the receiver at 127.0.0.1:7131 isn't answering".into());
+    let (_, waiting) =
+        api::backup_status(&config, &alpha, Some(&unanswered), &remote, &devices, now);
+    assert_eq!(waiting, offline_problems[1..]);
+    let mut unknown = peers[1].clone();
+    unknown.online = None;
+    devices.insert(nas.clone(), &unknown);
+    assert_eq!(
+        api::backup_status(&config, &alpha, Some(&mine), &remote, &devices, now).1,
+        problems
+    );
+    let (_, resumed) =
+        api::backup_status(&config, &alpha, Some(&unanswered), &remote, &devices, now);
+    assert!(resumed[0].contains("isn't answering"));
+    devices.insert(nas.clone(), &peers[1]);
+    let run = unanswered
+        .runs
+        .get_mut(&name("docs"))
+        .unwrap()
+        .get_mut(&"nas:/b".parse().unwrap())
+        .unwrap();
+    run.miss = Some(crate::backup::run::Miss::Offline { tries: 2 });
+    run.failures = 0;
+    let (_, rejoined) =
+        api::backup_status(&config, &alpha, Some(&unanswered), &remote, &devices, now);
+    assert_eq!(rejoined, waiting);
+    // A waiting receiver with no snapshot cannot cover for a stale one.
+    let stale = unanswered.runs.get_mut(&name("stale")).unwrap();
+    let nas_run = stale.get_mut(&"nas:/b".parse().unwrap()).unwrap();
+    nas_run.error = Some("timeout".into());
+    nas_run.miss = Some(crate::backup::run::Miss::Offline { tries: 2 });
+    nas_run.snapshot_at = None;
+    nas_run.next_due = None;
+    let (_, mixed) = api::backup_status(&config, &alpha, Some(&unanswered), &remote, &devices, now);
+    assert_eq!(mixed, waiting);
     // Every Backup is shown, a departed Node's too, with no problem.
     let shown: Vec<(&str, &str)> = backups
         .iter()
@@ -1550,7 +1610,7 @@ fn backups_show_how_they_went_and_their_problems() {
 
     // Another Node's Backups are shown as last read, and a Node never read
     // makes no problem.
-    let (backups, problems) = api::backup_status(&config, &nas, None, &remote, &names, now);
+    let (backups, problems) = api::backup_status(&config, &nas, None, &remote, &devices, now);
     assert_eq!(
         problems,
         ["nas couldn't apply retention in /b/n-alpha: permission denied"]

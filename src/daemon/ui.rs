@@ -391,6 +391,7 @@ fn ago(now: Timestamp, then: Timestamp) -> String {
         0..60 => "just now".to_owned(),
         60..3600 => format!("{} min ago", secs / 60),
         3600..86_400 => format!("{} h ago", secs / 3600),
+        86_400..172_800 => "1 day ago".to_owned(),
         _ => format!("{} days ago", secs / 86_400),
     }
 }
@@ -446,10 +447,12 @@ fn is_stale(status: &Status, replica: &ReplicaStatus) -> bool {
 
 /// A Replica's state, as a badge with what it means.
 fn state(now: Timestamp, status: &Status, replica: &ReplicaStatus) -> Markup {
+    let offline = status.offline(&replica.node);
     let stale = is_stale(status, replica);
     html! {
         span.state {
             @match &replica.state {
+                None if offline => span.badge.idle { "waiting" },
                 None => span.badge.unknown { "unknown" },
                 Some(ReplicaState::Current) => {
                     span.badge.good { "current" }
@@ -474,7 +477,12 @@ fn state(now: Timestamp, status: &Status, replica: &ReplicaStatus) -> Markup {
                 }
                 Some(ReplicaState::Paused) => span.badge.idle { "paused" },
             }
-            @if stale {
+            @if offline {
+                " " span.note {
+                    "Node offline"
+                    @if let Some(at) = replica.state_read_at { ", as of " (time_ago(now, at)) }
+                }
+            } @else if stale {
                 " "
                 span.stale {
                     @match replica.state_read_at {
@@ -488,9 +496,25 @@ fn state(now: Timestamp, status: &Status, replica: &ReplicaStatus) -> Markup {
 }
 
 /// How a Backup last went at a destination, as a badge with what it means.
-fn destination_state(now: Timestamp, reported: bool, shown: &DestinationStatus) -> Markup {
+fn destination_state(
+    now: Timestamp,
+    reported: bool,
+    source_offline: bool,
+    shown: &DestinationStatus,
+) -> Markup {
     html! {
         @match &shown.run {
+            run if shown.waiting(source_offline) => {
+                span.badge.idle { "waiting" }
+                @if shown.receiver_offline { " " span.note { "receiver offline" } }
+                @else if !source_offline { " " span.note { "retry pending" } }
+                @if let Some(at) = run.as_ref().and_then(|run| run.snapshot_at) {
+                    "; last snapshot " (time_ago(now, at))
+                }
+                @if run.as_ref().is_some_and(|run| run.missing.is_some()) {
+                    " " span.badge.warn { "missing files" }
+                }
+            },
             None if !reported => span.badge.unknown { "unknown" },
             None => span.badge.unknown { "not tried yet" },
             Some(run) => {
@@ -515,6 +539,7 @@ fn destination_state(now: Timestamp, reported: bool, shown: &DestinationStatus) 
 
 /// A Backup, with how it last went at each destination.
 fn backup_card(now: Timestamp, status: &Status, backup: &BackupStatus) -> Markup {
+    let offline = status.offline(&backup.node);
     let live = backup.node == status.node
         || status
             .nodes
@@ -531,10 +556,15 @@ fn backup_card(now: Timestamp, status: &Status, backup: &BackupStatus) -> Markup
             p.note { (backup.schedule) "; keeps " (backup.keep) }
             ul.replicas {
                 @for shown in &backup.destinations {
-                    li { (shown.destination) " " (destination_state(now, backup.reported, shown)) }
+                    li { (shown.destination) " " (destination_state(now, backup.reported, offline, shown)) }
                 }
             }
-            @if !live {
+            @if offline {
+                p.note {
+                    (backup.node_name.as_deref().unwrap_or(backup.node.as_str())) " is offline"
+                    @if let Some(at) = backup.read_at { "; last read " (time_ago(now, at)) }
+                }
+            } @else if !live {
                 p.stale {
                     @match backup.read_at {
                         Some(at) => { "As of " (time_ago(now, at)) "; its Node is unreachable" }
@@ -586,6 +616,7 @@ fn direction(status: &Status, item: &ItemStatus) -> String {
 fn reach(now: Timestamp, node: &NodeStatus) -> Markup {
     html! {
         @match &node.reach {
+            _ if node.offline && !node.departed => span.badge.idle { "offline" },
             Reach::Here => span.badge.good { "this Node" },
             Reach::Live { .. } => span.badge.good { "reachable" },
             Reach::Unreachable { read_at } => {

@@ -91,6 +91,10 @@ A Node serving its Destinations to the Nodes whose Backups name them, and the
 only one that deletes their snapshots, as their `keep` says.
 _Avoid_: Backup server
 
+**Waiting**:
+A Backup at a Destination is waiting while its Node or Receiver is offline
+and there is no result yet, or until the next attempt after an offline miss.
+
 ## Peripherals
 
 **Peripheral**:

@@ -100,6 +100,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         name: Some(name.to_owned()),
         ip: ip.map(|ip| ip.parse().unwrap()),
         departed: false,
+        offline: false,
         reach,
     };
     let status = Status {
@@ -293,6 +294,50 @@ fn the_peripheral_menu_names_those_connected_here_only_as_read() {
         "{menu}"
     );
     assert!(menu.contains("didn't answer in time"), "{menu}");
+}
+
+#[test]
+fn offline_backups_wait_only_for_unanswered_attempts() {
+    let now = Timestamp::now();
+    let mut shown = DestinationStatus {
+        destination: "nas:/b".into(),
+        receiver_offline: true,
+        off_node: true,
+        run: Some(crate::backup::run::DestinationRun {
+            at: now,
+            error: Some("timeout".into()),
+            miss: Some(crate::backup::run::Miss::Offline { tries: 33 }),
+            missing: None,
+            failures: 0,
+            snapshot_at: Some(now),
+            next_due: None,
+        }),
+        retention: None,
+    };
+    let render =
+        |shown: &DestinationStatus| destination_state(now, true, false, shown).into_string();
+    let waiting = render(&shown);
+    assert!(
+        waiting.contains(">waiting<")
+            && waiting.contains("receiver offline")
+            && waiting.contains("last snapshot"),
+        "{waiting}"
+    );
+    assert!(!waiting.contains("failed") && !waiting.contains("tries"));
+    shown.receiver_offline = false;
+    assert!(render(&shown).contains("retry pending"));
+    shown.run.as_mut().unwrap().miss = Some(crate::backup::run::Miss::Unreachable);
+    assert!(render(&shown).contains(">failed<"));
+    shown.receiver_offline = true;
+    shown.run.as_mut().unwrap().miss = Some(crate::backup::run::Miss::Other);
+    assert!(render(&shown).contains(">failed<"));
+    shown.run = None;
+    shown.receiver_offline = false;
+    assert!(
+        destination_state(now, false, true, &shown)
+            .into_string()
+            .contains(">waiting<")
+    );
 }
 
 #[tokio::test]

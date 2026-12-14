@@ -215,14 +215,12 @@ pub(super) fn backup_status(
                     && !destinations.iter().any(|shown| {
                         shown.off_node
                             && match &shown.run {
-                                // Not tried yet, or its first snapshot is being
-                                // taken.
-                                None => true,
+                                None => !shown.waiting(source_offline),
                                 Some(run) => match run.snapshot_at {
                                     Some(_) => run.next_due.is_none_or(|due| {
                                         as_of <= due.saturating_add(SNAPSHOT_GRACE)
                                     }),
-                                    None => run.failures < 2,
+                                    None => !shown.waiting(source_offline) && run.failures < 2,
                                 },
                             }
                     })

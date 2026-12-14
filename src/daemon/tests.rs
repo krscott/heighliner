@@ -1561,6 +1561,15 @@ fn backups_show_how_they_went_and_their_problems() {
     let (_, rejoined) =
         api::backup_status(&config, &alpha, Some(&unanswered), &remote, &devices, now);
     assert_eq!(rejoined, waiting);
+    // A waiting receiver with no snapshot cannot cover for a stale one.
+    let stale = unanswered.runs.get_mut(&name("stale")).unwrap();
+    let nas_run = stale.get_mut(&"nas:/b".parse().unwrap()).unwrap();
+    nas_run.error = Some("timeout".into());
+    nas_run.miss = Some(crate::backup::run::Miss::Offline { tries: 2 });
+    nas_run.snapshot_at = None;
+    nas_run.next_due = None;
+    let (_, mixed) = api::backup_status(&config, &alpha, Some(&unanswered), &remote, &devices, now);
+    assert_eq!(mixed, waiting);
     // Every Backup is shown, a departed Node's too, with no problem.
     let shown: Vec<(&str, &str)> = backups
         .iter()

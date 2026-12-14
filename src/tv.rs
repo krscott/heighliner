@@ -40,6 +40,9 @@ const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// How long a TV may take to come on and answer after being woken.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
+pub(crate) const WAKE_HELP: &str =
+    "Check the TV’s network connection and enable “TV On With Mobile” or “Mobile TV On”.";
+
 /// Why a TV that answers counts as off.
 const IN_STANDBY: &str = "it's in standby";
 
@@ -288,8 +291,7 @@ impl fmt::Display for Error {
             Self::Wake(why) => write!(f, "can't send the Wake-on-LAN packet: {why}"),
             Self::DidNotWake(why) => write!(
                 f,
-                "the TV didn't respond within {} seconds. Check the network and enable \"TV On With Mobile\" or \"Mobile TV On\". Last error: {why}",
-                WAKE_TIMEOUT.as_secs()
+                "the TV didn't respond within a minute: {why}. {WAKE_HELP}"
             ),
             Self::TooLong => write!(f, "can't type more than {MAX_TEXT} characters at once"),
         }
@@ -611,16 +613,13 @@ impl Link {
 impl Connection {
     fn state(&self) -> TvState {
         match &self.link {
-            Link::Idle | Link::Connecting | Link::Off { .. } | Link::TlsFailed { .. }
-                if self.wakes > 0 =>
-            {
-                TvState::Waking
-            }
-            Link::Idle | Link::Connecting => TvState::Connecting,
             Link::Pairing => TvState::Pairing,
             Link::On { inputs, .. } => TvState::On {
                 inputs: inputs.clone(),
             },
+            // Even a TLS handshake can time out while the TV starts.
+            _ if self.wakes > 0 => TvState::Waking,
+            Link::Idle | Link::Connecting => TvState::Connecting,
             Link::TlsFailed { why } => TvState::TlsFailed { why: why.clone() },
             Link::Off { why } => TvState::Off { why: why.clone() },
         }

@@ -145,6 +145,7 @@ fn controls(tvs: &BTreeMap<TvName, Tv>, host: &str, requested: Option<&str>) -> 
                 p.tv-state role="status" { "Connecting to the TV…" }
                 details.tv-off hidden {
                     summary { "TV is off or unreachable" }
+                    p { "Still off after a minute? " (crate::tv::WAKE_HELP) }
                     div {}
                 }
             }
@@ -284,7 +285,14 @@ async fn serve<T: LocalApi + Clone>(
                     continue;
                 }
                 if let Err(refused) = api.tvs.act(&name, &tv, action).await {
-                    let _ = refuse.send(refused.to_string());
+                    let message = match refused {
+                        crate::tv::Error::DidNotWake(_) => {
+                            "the TV didn't respond within a minute. Select the TV status for help."
+                                .to_owned()
+                        }
+                        error => error.to_string(),
+                    };
+                    let _ = refuse.send(message);
                 }
             }
         })

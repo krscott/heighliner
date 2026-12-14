@@ -1184,6 +1184,8 @@ async fn the_tv_remote_opens_with_a_picker_or_says_how_to_declare_a_tv() {
 
     let (code, _, remote) = get_page(&daemon, "/tv/living-room").await;
     assert_eq!(code, StatusCode::OK);
+    assert!(remote.contains("TV is off or unreachable"));
+    assert!(remote.contains("Mobile TV On"));
     assert!(remote.contains("<body data-kind=\"remote\">"), "{remote}");
     assert!(
         remote.contains("<script src=\"/ui/tv.js\" defer>"),

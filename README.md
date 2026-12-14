@@ -114,6 +114,18 @@ holds Home, with the Nodes and anything needing your attention; Data, with the
 Items, Backups and Data Conflicts; Peripherals; KB/M, for Remote Input; and
 TV Remote.
 
+To add web apps to the sidebar, list them in the serving Node's
+[config file](#config-file). Each Node can point Jellyfin at its own server.
+Links appear alphabetically after TV Remote.
+
+```toml
+[links]
+Jellyfin = "http://media:8096"
+```
+
+Reload the page to see changes. Links open in the same tab. Use an HTTP
+or HTTPS URL reachable from the device running the browser.
+
 The bar's Audio menu controls the Node serving the page. Choose the default
 output and input, mute either, or set its volume up to 100%. Higher levels set
 elsewhere are shown. When switching from a muted input, heighliner mutes the
@@ -192,8 +204,8 @@ each Replica's `.stversions`, and the other side of each Data Conflict in its
 
 ## Config file
 
-Each Node's Replicas, [Backups](#backups) and TVs are declared in its config
-file, TOML at `services.heighliner.configFile`, by default
+Each Node's Replicas, [Backups](#backups), TVs and web links are declared in its
+config file, TOML at `services.heighliner.configFile`, by default
 `~/.config/heighliner/config.toml` (`$XDG_CONFIG_HOME/heighliner/config.toml`
 when the daemon runs with that set to an absolute path). It's the source of
 truth for them: the daemon rereads it when it changes, and the CLI and web UI

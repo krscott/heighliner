@@ -200,6 +200,9 @@ fn mistakes_are_refused_saying_where() {
             ),
             "must be an item ID, a lowercase UUID",
         ),
+        ("[links]\n' ' = 'https://example.org'".into(), "links: a link needs a name"),
+        ("[links]\nBad = \"javascript:alert(1)\"".into(), "links.Bad: expected an absolute HTTP or HTTPS URL"),
+        ("[links]\nBad = \"/relative\"".into(), "links.Bad: expected an absolute HTTP or HTTPS URL"),
         ("[backup]\n".to_owned(), "backup"),
         (
             "[tvs.\"Living Room\"]\naddress = \"192.168.1.50\"\n".to_owned(),
@@ -378,7 +381,7 @@ fn a_new_file_holds_every_setting_and_reads_back() {
     let declared = Declared {
         replicas: BTreeMap::from([(ITEM, replica)]),
         backups: BTreeMap::from([(BackupName::new("x").unwrap(), backup)]),
-        tvs: BTreeMap::new(),
+        ..Default::default()
     };
     config.create(&declared).unwrap();
     let text = config.read().unwrap().unwrap();

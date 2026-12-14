@@ -97,6 +97,8 @@ pub struct Declared {
     pub replicas: BTreeMap<ItemId, Replica>,
     pub backups: BTreeMap<BackupName, Backup>,
     pub tvs: BTreeMap<TvName, Tv>,
+    /// Web links in sidebar order, each a label and its original URL.
+    pub links: Vec<(String, String)>,
 }
 
 /// Why a config file couldn't be read, written or edited.
@@ -200,6 +202,8 @@ struct Contents {
     backups: BTreeMap<String, BackupDeclaration>,
     #[serde(default)]
     tvs: BTreeMap<String, TvDeclaration>,
+    #[serde(default)]
+    links: BTreeMap<String, String>,
 }
 
 /// A Node's config file at `path`, where `~` in a path on this Node stands
@@ -309,6 +313,24 @@ impl ConfigFile {
             })?;
             declared.tvs.insert(name, Tv { address });
         }
+        for (name, url) in contents.links {
+            if name.trim().is_empty() {
+                return Err(invalid("links: a link needs a name".into()));
+            }
+            // Keep the original URL because HTTP request URIs drop fragments.
+            if !url.parse::<axum::http::Uri>().is_ok_and(|uri| {
+                matches!(uri.scheme_str(), Some("http" | "https"))
+                    && uri.host().is_some_and(|host| !host.is_empty())
+            }) {
+                return Err(invalid(format!(
+                    "links.{name}: expected an absolute HTTP or HTTPS URL"
+                )));
+            }
+            declared.links.push((name, url));
+        }
+        declared
+            .links
+            .sort_by_cached_key(|(name, _)| name.to_lowercase());
         Ok(declared)
     }
 

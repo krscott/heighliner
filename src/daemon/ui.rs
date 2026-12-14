@@ -176,6 +176,14 @@ impl<T> Api<T> {
             .and_then(bluetooth::Bluetooth::connected);
         Here {
             port: self.port,
+            links: self
+                .declarations
+                .lock()
+                .unwrap()
+                .declared
+                .as_ref()
+                .map(|declared| declared.links.clone())
+                .unwrap_or_default(),
             connected: connected.map_or_else(bar::Connected::unknown, bar::Connected::new),
         }
     }
@@ -309,7 +317,7 @@ fn any_page(
             body data-kind=(kind.name()) {
                 header { (bar::bar(status, here, &place)) }
                 div.page {
-                    (bar::sidebar(place.path))
+                    (bar::sidebar(place.path, &here.links))
                     main {
                         (bar::crumbs(&place))
                         (content)

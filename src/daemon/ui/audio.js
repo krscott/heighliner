@@ -10,19 +10,22 @@
 
   function controls(field) {
     const { kind } = field.dataset;
-    const select = field.querySelector("select");
+    const list = field.querySelector("ul");
+    const empty = field.querySelector(".note");
     const range = field.querySelector("input");
     const level = field.querySelector("output");
-    const mute = field.querySelector("button");
+    const mute = field.querySelector(".controls button");
     let current;
-    for (const control of [select, range]) {
-      control.addEventListener("wheel", (event) => event.preventDefault(), { passive: false });
-    }
-    select.addEventListener("change", () => {
+    range.addEventListener("wheel", (event) => event.preventDefault(), { passive: false });
+    list.addEventListener("click", (event) => {
+      const choice = event.target.closest("button");
+      if (!choice || choice.ariaDisabled === "true") return;
       // The level and mute still belong to the previous default until refresh.
       range.disabled = true;
       mute.disabled = true;
-      save({ action: "select", kind, name: select.value });
+      choice.ariaDisabled = "true";
+      choice.textContent = "Selecting…";
+      save({ action: "select", kind, name: choice.value });
     });
     range.addEventListener("input", () => { level.value = range.value + "%"; });
     range.addEventListener("change", () => save({
@@ -40,17 +43,28 @@
     return (devices) => {
       const choices = devices.filter((d) => d.kind === kind);
       current = choices.find((d) => d.selected);
-      // Leave the native picker alone while the same devices are available.
-      const options = choices.map((d) => [d.description, d.name]);
-      if (!current) options.unshift([choices.length ? "Choose a device" : "None available", ""]);
-      if (options.length !== select.length || options.some(([label, name], i) =>
-        select[i].text !== label || select[i].value !== name)) {
-        select.replaceChildren(...options.map(([label, name]) => new Option(label, name)));
+      empty.hidden = choices.length > 0;
+      // Keep focus across polls, but never retarget a focused button.
+      if (list.children.length !== choices.length ||
+          choices.some((d, i) => list.children[i].lastElementChild.value !== d.name)) {
+        list.replaceChildren(...choices.map((device) => {
+          const row = document.createElement("li");
+          const choice = document.createElement("button");
+          choice.type = "button";
+          choice.value = device.name;
+          row.append(document.createElement("span"), choice);
+          return row;
+        }));
       }
-      select.value = current?.name ?? "";
-      select.disabled = !choices.length;
-      select.title = select.value;
-      if (!current) select[0].disabled = true;
+      choices.forEach((device, i) => {
+        const [name, choice] = list.children[i].children;
+        name.textContent = device.description;
+        name.title = device.name;
+        choice.ariaDisabled = String(device.selected);
+        choice.className = device.selected ? "badge good" : "";
+        choice.textContent = device.selected ? "selected" : "Select";
+        choice.setAttribute("aria-label", choice.textContent + " " + device.description);
+      });
       range.disabled = current?.volume == null;
       range.value = current?.volume ?? 0;
       level.value = range.disabled ? "—" : current.volume + "%";
@@ -72,11 +86,7 @@
     button.querySelector(".silent").hidden = !silent;
     button.querySelector(".low").hidden = silent || speaker.volume > 50;
     button.querySelector(".high").hidden = silent || speaker.volume <= 50;
-    button.querySelector(".mic").hidden = !mic?.muted;
-    const name = speaker?.description ?? "Audio";
     const level = speaker?.volume == null ? "" : speaker.volume + "%";
-    button.querySelector(".name").textContent = name;
-    button.querySelector(".level").textContent = level;
     button.title = ["Audio", speaker?.description, level, speaker?.muted && "Output muted",
       mic?.muted && "Microphone muted"].filter(Boolean).join(" · ");
     button.setAttribute("aria-label", button.title);

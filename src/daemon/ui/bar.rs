@@ -275,7 +275,6 @@ pub(super) fn icon(paths: &[&str]) -> Markup {
 }
 
 /// The bar of the page at `place`, served by `status.node`, and its menus.
-/// On a wide screen, each of its buttons' icons is labelled.
 pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
     let app = App::of(place.path);
     html! {
@@ -313,8 +312,6 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
                 span.silent { (icon(&["M3 9h4l5-4v14l-5-4H3z", "M16 9l6 6m0-6-6 6"])) }
                 span.low { (icon(&["M3 9h4l5-4v14l-5-4H3z", "M16 9q3 3 0 6"])) }
                 span.high { (icon(&["M3 9h4l5-4v14l-5-4H3z", "M16 9q3 3 0 6", "M19 5q7 7 0 14"])) }
-                span.mic hidden { (icon(&["M9 5a3 3 0 0 1 6 0v5", "M9 9v2a3 3 0 0 0 4 3", "M5 10a7 7 0 0 0 12 5M12 17v4M8 21h8M2 2l20 20"])) }
-                span.label { span.name {} span.level {} }
             }
             // Shown where the browser can make the page fullscreen.
             button.icon-button.fullscreen type="button" hidden title="Fullscreen"
@@ -331,7 +328,8 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
             @for (kind, label) in [("output", "Output"), ("input", "Input")] {
                 fieldset data-kind=(kind) {
                     legend { (label) }
-                    select aria-label=(label) {}
+                    ul aria-label=(label) {}
+                    p.note { "None available" }
                     div.controls {
                         input type="range" min="0" max="100" aria-label=(format!("{label} volume"));
                         output {}

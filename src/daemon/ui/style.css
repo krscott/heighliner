@@ -479,7 +479,6 @@ form.stack button {
     flex-shrink: 0;
   }
 
-  .bar > #audio-button,
   .bar > .peripherals {
     flex-shrink: 1;
   }
@@ -488,19 +487,16 @@ form.stack button {
     max-width: 11rem;
   }
 
-  #audio-button .label,
   .bar .peripherals .label {
     display: flex;
     min-width: 0;
   }
 
-  #audio-button .name,
   .bar .peripherals .first {
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
-  #audio-button .level,
   .bar .peripherals .more {
     flex: none;
     margin-left: 0.25rem;
@@ -948,14 +944,6 @@ form.stack button {
   }
 }
 
-#audio-button .mic {
-  color: var(--bad);
-}
-
-#audio-button .mic .icon {
-  width: 1rem;
-}
-
 #audio {
   width: 22rem;
 }
@@ -971,8 +959,14 @@ form.stack button {
   font-weight: 600;
 }
 
-#audio select {
-  width: 100%;
+#audio li span {
+  overflow-wrap: anywhere;
+  flex: 1;
+}
+
+#audio button.badge {
+  color: var(--good);
+  cursor: default;
 }
 
 #audio .controls {
@@ -990,7 +984,7 @@ form.stack button {
   accent-color: var(--link);
 }
 
-#audio button {
+#audio .controls button {
   min-width: 5.5rem;
 }
 

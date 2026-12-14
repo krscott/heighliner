@@ -119,6 +119,8 @@ pub struct NodeTvs {
 pub enum Command {
     Connect,
     Disconnect,
+    /// Retry after a link persisted, suppressing passive LE reconnection.
+    RetryDisconnect,
     /// Scan for it in pairing mode, then pair and trust it.
     Pair,
     Forget,

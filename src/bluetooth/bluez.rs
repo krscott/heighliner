@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryFutureExt};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use zbus::fdo::{ManagedObjects, ObjectManagerProxy};
@@ -63,6 +63,8 @@ trait Device1 {
     fn pair(&self) -> zbus::Result<()>;
     #[zbus(property)]
     fn set_alias(&self, alias: &str) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn trusted(&self) -> zbus::Result<bool>;
     #[zbus(property)]
     fn set_trusted(&self, trusted: bool) -> zbus::Result<()>;
 }
@@ -228,6 +230,34 @@ fn fdo_error(error: zbus::fdo::Error) -> Error {
 /// Whether `error` is BlueZ saying `name`, as `org.bluez.Error.<name>`.
 fn is_bluez(error: &Error, name: &str) -> bool {
     matches!(error, Error::Bluez { name: said, .. } if said.strip_prefix("org.bluez.Error.") == Some(name))
+}
+
+/// BlueZ disables passive LE reconnection on Disconnect only for untrusted
+/// devices. Restore trust even if clearing it timed out after taking effect.
+async fn retry_disconnect<Read, Write>(
+    address: &Address,
+    trusted: impl Fn() -> Read,
+    set_trusted: impl Fn(bool) -> Write,
+    disconnect: impl Future<Output = Result<(), Error>>,
+) -> Result<(), Error>
+where
+    Read: Future<Output = Result<bool, Error>>,
+    Write: Future<Output = Result<(), Error>>,
+{
+    if !trusted().await? {
+        return disconnect.await;
+    }
+    let result = match set_trusted(false).await {
+        Ok(()) => disconnect.await,
+        Err(error) => Err(error),
+    };
+    // A failed write may still have taken effect. Read back without caching.
+    let restored = set_trusted(true).await;
+    if !matches!(trusted().await, Ok(true)) {
+        tracing::error!(%address, ?restored, "couldn't verify Bluetooth trust after disconnect");
+        return Err(Error::RestoreTrust(address.clone()));
+    }
+    result
 }
 
 impl Objects {
@@ -519,21 +549,40 @@ impl Bluez {
         }
     }
 
-    pub async fn disconnect(&self, address: &Address) -> Result<(), Error> {
+    pub async fn disconnect(&self, address: &Address, retry: bool) -> Result<(), Error> {
         let objects = self.objects().await?;
         objects.paired(address).ok_or(Error::NotPaired)?;
         let disconnects = objects.links(address).map(async |device| {
             let proxy = self.device_proxy(&device.path).await?;
-            match proxy.disconnect().await.map_err(bluez_error) {
-                Err(error) if !is_bluez(&error, "NotConnected") => Err(error),
-                _ => Ok(()),
+            let disconnect = async {
+                match proxy.disconnect().await.map_err(bluez_error) {
+                    Err(error) if !is_bluez(&error, "NotConnected") => Err(error),
+                    _ => Ok(()),
+                }
+            };
+            if retry {
+                retry_disconnect(
+                    address,
+                    || proxy.trusted().map_err(bluez_error),
+                    |value| proxy.set_trusted(value).map_err(bluez_error),
+                    disconnect,
+                )
+                .await
+            } else {
+                disconnect.await
             }
         });
         // Finish every attempt even if another adapter fails.
-        futures_util::future::join_all(disconnects)
-            .await
+        let errors = futures_util::future::join_all(disconnects).await;
+        // A trust failure needs manual attention even if another link failed.
+        match errors
             .into_iter()
-            .collect()
+            .filter_map(Result::err)
+            .max_by_key(|error| matches!(error, Error::RestoreTrust(_)))
+        {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub async fn forget(&self, address: &Address) -> Result<(), Error> {
@@ -704,4 +753,60 @@ fn a_link_on_the_second_adapter_counts() {
     assert_eq!(objects.links(&address.parse().unwrap()).count(), 2);
     objects.devices.pop();
     assert_eq!(objects.peripherals(), [paired(address, "first", true)]);
+}
+
+#[tokio::test]
+async fn retry_only_restores_trust_it_cleared() {
+    use std::cell::Cell;
+    let address = "00:11:22:33:44:55".parse().unwrap();
+    for initially_trusted in [false, true] {
+        let trusted = Cell::new(initially_trusted);
+        let writes = Cell::new(0);
+        let result = retry_disconnect(
+            &address,
+            || async { Ok(trusted.get()) },
+            |value| {
+                writes.set(writes.get() + 1);
+                trusted.set(value);
+                std::future::ready(Ok(()))
+            },
+            async {
+                assert!(!trusted.get());
+                Err(Error::Timeout)
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Timeout)));
+        assert_eq!(trusted.get(), initially_trusted);
+        assert_eq!(writes.get(), if initially_trusted { 2 } else { 0 });
+    }
+}
+
+#[tokio::test]
+async fn retry_verifies_restoration_even_after_an_ambiguous_write() {
+    use std::cell::Cell;
+    let address = "00:11:22:33:44:55".parse().unwrap();
+    for restore_works in [true, false] {
+        let trusted = Cell::new(true);
+        let result = retry_disconnect(
+            &address,
+            || async { Ok(trusted.get()) },
+            |value| {
+                if !value {
+                    trusted.set(false);
+                    std::future::ready(Err(Error::Timeout))
+                } else {
+                    trusted.set(restore_works);
+                    std::future::ready(Ok(()))
+                }
+            },
+            async { panic!("clearing trust timed out") },
+        )
+        .await;
+        if restore_works {
+            assert!(matches!(result, Err(Error::Timeout)));
+        } else {
+            assert!(matches!(result, Err(Error::RestoreTrust(ref device)) if device == &address));
+        }
+    }
 }

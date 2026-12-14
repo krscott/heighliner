@@ -143,7 +143,7 @@ fn refusal(error: &bluetooth::Error) -> StatusCode {
             StatusCode::CONFLICT
         }
         Error::NotSeen | Error::Timeout => StatusCode::GATEWAY_TIMEOUT,
-        Error::Bluez { .. } => StatusCode::BAD_GATEWAY,
+        Error::Bluez { .. } | Error::RestoreTrust(_) => StatusCode::BAD_GATEWAY,
         Error::Bus(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
@@ -280,7 +280,8 @@ impl<T: LocalApi + Clone> Api<T> {
         let bluetooth = self.bluetooth.as_ref().ok_or(bluetooth::Error::NoAdapter)?;
         match command {
             Command::Connect => bluetooth.connect(address).await,
-            Command::Disconnect => bluetooth.disconnect(address).await,
+            Command::Disconnect => bluetooth.disconnect(address, false).await,
+            Command::RetryDisconnect => bluetooth.disconnect(address, true).await,
             Command::Pair => bluetooth.pair(address).await,
             Command::Forget => bluetooth.forget(address).await,
             Command::Name { alias } => bluetooth.set_alias(address, alias).await,
@@ -307,11 +308,21 @@ impl<T: LocalApi + Clone> Api<T> {
             .ok_or_else(|| "it can't be reached".to_owned())?;
         let timeout = match command {
             Command::Pair => PAIR_TIMEOUT,
+            // Listing, reading trust, clearing, disconnecting, restoring and verifying.
+            Command::RetryDisconnect => Duration::from_secs(160),
             _ => COMMAND_TIMEOUT,
         };
         protocol::command(addr, address, &command, timeout)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| match error {
+                protocol::Error::Refused {
+                    status: StatusCode::BAD_REQUEST,
+                    ..
+                } if command == Command::RetryDisconnect => {
+                    "upgrade heighliner on that Node to retry the disconnect".to_owned()
+                }
+                error => error.to_string(),
+            })
     }
 
     /// The Node `name` names, which must have listed its Peripherals.
@@ -556,7 +567,10 @@ impl<T: LocalApi + Clone> Api<T> {
                     format!("couldn't {what} {alias} on {target_name}: {error}"),
                 )
             })?;
-        if disconnect {
+        if !disconnect {
+            return Ok(Done::default());
+        }
+        for attempt in 0..2 {
             tokio::time::sleep(RECONNECT_WINDOW).await;
             let (state, paired) = match survey.asked(&target.node).and_then(|asked| asked.addr) {
                 Some(addr) => asked_remotely(protocol::peripherals(addr, LIST_TIMEOUT).await),
@@ -570,19 +584,26 @@ impl<T: LocalApi + Clone> Api<T> {
                     ),
                 ));
             }
-            if paired
+            if !paired
                 .iter()
                 .any(|p| p.address == peripheral.address && p.connected)
             {
-                return Err(Refusal(
-                    StatusCode::CONFLICT,
-                    format!(
-                        "{alias} is still connected to {target_name}. It may have reconnected automatically."
-                    ),
-                ));
+                return Ok(Done::default());
+            }
+            if attempt == 0 {
+                self.command(survey, &target.node, &peripheral.address, Command::RetryDisconnect)
+                    .await.map_err(|error| Refusal(
+                        StatusCode::BAD_GATEWAY,
+                        format!("{alias} was still connected to {target_name} after disconnecting. Retry failed: {error}"),
+                    ))?;
             }
         }
-        Ok(Done::default())
+        Err(Refusal(
+            StatusCode::CONFLICT,
+            format!(
+                "{alias} is still connected to {target_name}. It may have reconnected automatically."
+            ),
+        ))
     }
 }
 

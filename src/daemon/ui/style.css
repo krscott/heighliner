@@ -492,6 +492,16 @@ form.stack button {
   left: var(--edge);
 }
 
+#nodes .reach {
+  display: inline-block;
+  width: 0.55rem;
+  height: 0.55rem;
+  margin-right: 0.5rem;
+  vertical-align: 0.1em;
+  border-radius: 50%;
+  background: currentColor;
+}
+
 #node-switch {
   position: fixed;
   z-index: 1;

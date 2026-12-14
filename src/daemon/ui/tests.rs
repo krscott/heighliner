@@ -110,7 +110,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         offline: false,
         reach,
     };
-    let status = Status {
+    let mut status = Status {
         node: crate::model::NodeId::new("n-laptop").unwrap(),
         nodes: vec![
             node("n-laptop", "laptop", Some("100.64.0.1"), Reach::Here),
@@ -154,6 +154,34 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     let bar = bar::bar(&status, &here, &home).into_string();
     assert!(bar.contains("href=\"http://100.64.0.2:7130/\""), "{bar}");
     assert!(bar.contains("popovertarget=\"apps\""), "{bar}");
+    assert!(bar.contains(r#"title="reachable"></span>laptop"#), "{bar}");
+
+    let live = Reach::Live {
+        read_at: Timestamp::now(),
+    };
+    for (reach, offline, color, label) in [
+        (
+            Reach::Unreachable { read_at: None },
+            false,
+            "warn",
+            "unreachable",
+        ),
+        (
+            Reach::Incompatible { protocol: 0 },
+            false,
+            "bad",
+            "can't talk",
+        ),
+        (live.clone(), false, "good", "reachable"),
+        (live, true, "idle", "offline"),
+    ] {
+        status.nodes[1].reach = reach;
+        status.nodes[1].offline = offline;
+        let bar = bar::bar(&status, &here, &home).into_string();
+        assert!(bar.contains(&format!(
+            r#"class="reach {color}" role="img" aria-label="{label}" title="{label}"></span>nas"#
+        )), "{bar}");
+    }
 }
 
 #[tokio::test]

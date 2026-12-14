@@ -407,6 +407,10 @@ async fn app_menu_contents<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Re
     )
 }
 
+fn reach_dot(color: &str, label: &str) -> Markup {
+    html! { span.reach.(color) role="img" aria-label=(label) title=(label) {} }
+}
+
 /// The menu of Nodes: this one, and the others, each linking to the page at
 /// `path` on its own UI.
 fn node_menu(status: &Status, port: u16, path: &str) -> Markup {
@@ -420,11 +424,20 @@ fn node_menu(status: &Status, port: u16, path: &str) -> Markup {
     html! {
         ul {
             li {
-                span aria-current="page" { (node_name(status, &status.node)) }
+                span aria-current="page" {
+                    (reach_dot("good", "reachable"))
+                    (node_name(status, &status.node))
+                }
                 span.badge.good { "this Node" }
             }
             @for (node, url) in &others {
-                li { a href={ (url) (path) } { (node_name(status, &node.node)) } }
+                @let (color, label) = super::reach_label(node);
+                li {
+                    a href={ (url) (path) } {
+                        (reach_dot(color, label))
+                        (node_name(status, &node.node))
+                    }
+                }
             }
         }
         @if others.is_empty() { p.note { "No other Node is on the tailnet." } }

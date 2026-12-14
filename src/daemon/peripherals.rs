@@ -36,6 +36,10 @@ const BLUEZ_LIST_TIMEOUT: Duration = Duration::from_secs(4);
 /// BlueZ may, so that it can say BlueZ didn't answer.
 const LIST_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// Give the Peripheral a chance to reconnect automatically after an explicit
+/// disconnect. During Handoff and Pair the destination should connect at once.
+const RECONNECT_WINDOW: Duration = Duration::from_secs(3);
+
 /// How long another Node may take to carry out a command: connecting
 /// retries for a while, and each try may wait on the Peripheral.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -543,6 +547,7 @@ impl<T: LocalApi + Clone> Api<T> {
                 format!("{alias} isn't paired with {target_name}"),
             ));
         }
+        let disconnect = command == Command::Disconnect;
         self.command(survey, &target.node, &peripheral.address, command)
             .await
             .map_err(|error| {
@@ -551,6 +556,32 @@ impl<T: LocalApi + Clone> Api<T> {
                     format!("couldn't {what} {alias} on {target_name}: {error}"),
                 )
             })?;
+        if disconnect {
+            tokio::time::sleep(RECONNECT_WINDOW).await;
+            let (state, paired) = match survey.asked(&target.node).and_then(|asked| asked.addr) {
+                Some(addr) => asked_remotely(protocol::peripherals(addr, LIST_TIMEOUT).await),
+                None => answered(self.paired_here().await),
+            };
+            if let Some(problem) = state.problem() {
+                return Err(Refusal(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "couldn't verify that {alias} disconnected because {target_name} {problem}"
+                    ),
+                ));
+            }
+            if paired
+                .iter()
+                .any(|p| p.address == peripheral.address && p.connected)
+            {
+                return Err(Refusal(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{alias} is still connected to {target_name}. It may have reconnected automatically."
+                    ),
+                ));
+            }
+        }
         Ok(Done::default())
     }
 }

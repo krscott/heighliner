@@ -507,9 +507,10 @@ form.stack button {
   position: fixed;
   z-index: 1;
   position-anchor: --host;
-  left: clamp(0.5rem, anchor(left, var(--edge)), 100% - 24.5rem);
+  left: clamp(0.5rem, anchor(left), 100% - 24.5rem);
   max-width: min(24rem, 100% - 1rem);
   overflow-wrap: anywhere;
+  text-align: start;
   font-weight: normal;
 }
 

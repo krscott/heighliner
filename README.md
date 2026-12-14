@@ -289,8 +289,11 @@ restic has written for half an hour, such as those of a snapshot that was
 stopped, since restic rewrites its own every few minutes; a repository locked by
 a running snapshot is tried again a little later. While a Backup's record can't
 be read, as one written by a newer version may not be, it applies no retention,
-since that Backup's `keep` may keep more than the last one it saw. Levels count
-periods that have snapshots, not time, so a removed Backup's snapshots stay as
+even if the Node has departed. The unreadable policy may keep more snapshots
+than the last one the Receiver saw. If a newer version wrote the record,
+upgrade the Receiver.
+
+Levels count periods that have snapshots, so a removed Backup's snapshots stay as
 its last `keep` trimmed them, until you forget them on the Receiver (see
 [Restoring](#restoring)) with
 `restic forget --tag heighliner-backup=<name> --unsafe-allow-remove-all --prune`.
@@ -418,8 +421,27 @@ Heighliner tolerates partitions only as far as Tailscale does:
 
 Each Node's Replicas are edited in its own config file, so an edit made from
 another Node fails while that Node can't be reached; edit its file directly
-instead. A Node's edits reach the others when they reconnect. The Replicas of a
-Node that has left the Fleet, or the tailnet, can be removed from any Node.
+instead. A Node's edits reach the others when they reconnect.
+
+## Retiring a Node
+
+To stop using Heighliner while keeping the device on Tailscale, remove its
+Replicas and Backups from its config file. Check that another Node has seen
+the changes before disabling the service. Disabling it alone is reversible.
+An unreachable Node with no Replicas or Backups disappears from the Fleet
+page until it answers again.
+
+If a device no longer appears among your Tailscale devices, Heighliner marks
+it departed and excludes its Replicas from replication health. Check that
+the device really has left, since changes in visibility can be temporary.
+To remove its remaining declarations, choose **Forget Node** on the Fleet
+page or run `heighliner forget <node-id> --yes` with the ID from
+`heighliner status`. You can also remove individual Replicas.
+
+If forgetting would leave a mirror without a sender, first give the Item
+another sender or remove the remaining mirrors. Forgetting keeps files and
+snapshots. If the same Node returns, its config file declares its Replicas
+and Backups again.
 
 ## Development
 

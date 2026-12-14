@@ -102,6 +102,26 @@ fn status_is_read() {
 }
 
 #[test]
+fn an_incomplete_peer_list_cannot_establish_departure() {
+    let mut json = status_json("Running");
+    let node = NodeId::new("nLAPTOP").unwrap();
+    let read = |json: Value| {
+        serde_json::from_value::<StatusResponse>(json)
+            .unwrap()
+            .into_tailnet("/status")
+            .unwrap()
+    };
+    json["Peer"]["nodekey:laptop"]["UserID"] = json!("unexpected");
+    let partial = read(json.clone());
+    assert!(!partial.has_departed(&node));
+    assert!(partial.others().iter().any(|d| d.id.as_str() == "nSERVER"));
+    json["Peer"] = Value::Null;
+    assert!(read(json.clone()).has_departed(&node));
+    json.as_object_mut().unwrap().remove("Peer");
+    assert!(serde_json::from_value::<StatusResponse>(json).is_err());
+}
+
+#[test]
 fn netmap_caching_is_read_from_the_node_attributes() {
     let caches = |cap_map: serde_json::Value| {
         let mut json = status_json("Running");

@@ -56,6 +56,14 @@ impl Fake {
         self.devices.lock().unwrap().others.push(device);
     }
 
+    pub(crate) fn remove_device(&self, node: &NodeId) {
+        self.devices
+            .lock()
+            .unwrap()
+            .others
+            .retain(|other| other.id != *node);
+    }
+
     /// Changes what status reports about this device.
     pub(crate) fn set_me(&self, me: Device) {
         self.devices.lock().unwrap().me = me;

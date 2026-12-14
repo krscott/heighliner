@@ -364,6 +364,7 @@ async fn the_daemon_remembers_when_replicas_were_current() {
             .unwrap()
             .with_driver(syncthing.driver.clone())
     };
+    api.add_device(device("elsewhere", OWNER, "127.0.0.2"));
     let elsewhere = NodeId::new("n-elsewhere").unwrap();
     let sender = || replica(AbsPath::new("/srv/docs").unwrap());
     let daemon = open().await;
@@ -619,73 +620,80 @@ async fn status_shows_the_other_nodes_states_as_last_read() {
 }
 
 #[tokio::test]
-async fn a_node_leaves_through_the_api() {
+async fn forgetting_requires_current_departure_and_preserves_the_owners_config() {
+    use crate::backup::{Backup, BackupName};
     let port = free_port().await;
     let dir = tempfile::tempdir().unwrap();
-    let fake = tailnet("127.0.0.1", &[]);
+    let fake = tailnet("127.0.0.1", &["127.0.0.2"]);
     let daemon = Daemon::open(fake.clone(), dir.path(), port).await.unwrap();
     let _servers = daemon.listen().await.unwrap();
-    track(&daemon, "docs");
     let client = crate::cli::Client::connect(&fake, port, None)
         .await
         .unwrap();
-    // Not without a JSON confirmation, which a web page can't send.
-    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .unwrap();
-    let request = hyper::Request::post(crate::api::LEAVE)
-        .header(hyper::header::CONTENT_TYPE, "text/plain")
-        .body(http_body_util::Full::new(hyper::body::Bytes::new()))
-        .unwrap();
-    let (status, _) = crate::http::send(stream, &format!("127.0.0.1:{port}"), request)
-        .await
-        .unwrap();
-    assert_eq!(status, hyper::StatusCode::BAD_REQUEST);
-    let refused = client.leave().await;
-    assert!(
-        matches!(&refused, Err(crate::cli::Error::Refused { message, .. }) if message.contains("joined")),
-        "{refused:?}"
+    let other = device("127.0.0.2", OWNER, "127.0.0.2");
+    let node = other.id.clone();
+    let mut db = crate::config::ConfigDb::new(node.clone(), Store::default());
+    let mut declared = crate::config_file::Declared::default();
+    declared.replicas.insert(
+        ITEM,
+        Replica::new(AbsPath::new("/a").unwrap(), "docs", Role::Peer),
     );
-    daemon
-        .db()
-        .lock()
-        .unwrap()
-        .publish(
-            Timestamp::now(),
-            crate::model::DeviceId::new(
-                "MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD",
-            )
-            .unwrap(),
-            None,
+    declared.backups.insert(
+        BackupName::new("docs").unwrap(),
+        Backup::new(
+            vec![AbsPath::new("/a").unwrap()],
+            vec!["nas:/b".parse().unwrap()],
+        ),
+    );
+    db.declare(Timestamp::now(), &declared);
+    db.publish(
+        Timestamp::now(),
+        crate::model::DeviceId::new(
+            "MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD",
         )
-        .unwrap();
-    client.leave().await.unwrap();
-    let status = client.status().await.unwrap();
-    assert!(status.items[0].replicas[0].departed);
-    // Nothing new goes on a Node that has left.
-    let track = crate::api::Track {
-        node: None,
-        path: "/srv/more".into(),
-        name: None,
-        one_way: false,
-        excludes: Vec::new(),
-        retention_days: None,
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    let merge = |db: &crate::config::ConfigDb| {
+        daemon
+            .db()
+            .lock()
+            .unwrap()
+            .merge(db.store(), Timestamp::now());
     };
-    let refused = client.track(&track).await;
-    assert!(
-        matches!(&refused, Err(crate::cli::Error::Refused { message, .. }) if message.contains("left")),
-        "{refused:?}"
+    merge(&db);
+    assert!(client.forget(node.clone()).await.is_err());
+    fake.remove_device(&node);
+    let status = client.status().await.unwrap();
+    assert!(status.backups[0].departed && status.items[0].replicas[0].departed);
+    fake.add_device(other.clone());
+    assert!(client.forget(node.clone()).await.is_err());
+    fake.remove_device(&node);
+    let me = device("127.0.0.1", OWNER, "127.0.0.1");
+    let mut tagged = me.clone();
+    tagged.tagged = true;
+    fake.set_me(tagged);
+    assert!(!daemon.api().status().await.backups[0].departed);
+    let request = crate::api::Forget {
+        node: node.clone(),
+        confirm: true,
+    };
+    assert_eq!(
+        daemon.api().forget(&request).await.unwrap_err().0,
+        hyper::StatusCode::SERVICE_UNAVAILABLE
     );
-    assert!(crate::cli::format_status(&status).contains("departed"));
-    // Its own Replicas can only be removed, in the records, since it
-    // declares nothing any more.
-    let refused = client.pause_replica("docs", "127.0.0.1", true).await;
-    assert!(
-        matches!(&refused, Err(crate::cli::Error::Refused { message, .. }) if message.contains("can only be removed")),
-        "{refused:?}"
-    );
-    client.untrack("docs").await.unwrap();
-    assert!(client.status().await.unwrap().items.is_empty());
+    fake.set_me(me);
+    client.forget(node.clone()).await.unwrap();
+    let status = client.status().await.unwrap();
+    assert!(status.items.is_empty() && status.backups.is_empty());
+    assert_eq!(status.nodes.len(), 1);
+    fake.add_device(other);
+    db.merge(daemon.db().lock().unwrap().store(), Timestamp::now());
+    assert!(db.declare(Timestamp::now(), &declared));
+    merge(&db);
+    let status = client.status().await.unwrap();
+    assert!(!status.backups[0].departed && !status.items[0].replicas[0].departed);
 }
 
 #[tokio::test]
@@ -823,6 +831,11 @@ async fn an_item_is_fully_replicated_only_while_every_replica_is_seen_current() 
             replica(AbsPath::new("/srv/c").unwrap()),
         )
         .unwrap();
+    // C is absent from Tailscale. Its retained Replica does not count.
+    let status = a.api().status().await;
+    assert_eq!(status.items[0].replication, Replication::Full);
+    assert!(status.nodes.iter().any(|n| n.node == c_node && n.departed));
+    a.api.add_device(device("127.0.0.9", OWNER, "127.0.0.9"));
     let mut with_c = a_senders;
     with_c.insert(c_node.clone());
     a.replicas.lock().unwrap().connected.insert(ITEM, with_c);

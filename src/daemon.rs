@@ -884,7 +884,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
         let device_id = match driver.client().device_id().await {
             Ok(device_id) => device_id,
             Err(error) => {
-                let config = self.db.lock().unwrap().config();
+                let config = self.db.lock().unwrap().config().on_tailnet(tailnet);
                 let reason = format!("can't be synced: Syncthing can't be reached: {error}");
                 record(config, Err(reason));
                 return None;
@@ -898,7 +898,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
         {
             tracing::warn!(%error, "can't publish this Node's record");
         }
-        let config = self.db.lock().unwrap().config();
+        let config = self.db.lock().unwrap().config().on_tailnet(tailnet);
         match driver.reconcile(&config, tailnet, &device_id).await {
             Ok(report) => {
                 record(config, Ok(report.replicas.clone()));

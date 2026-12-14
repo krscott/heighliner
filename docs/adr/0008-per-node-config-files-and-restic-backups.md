@@ -13,8 +13,8 @@ snapshots and its snapshots stay until retention removes them. Edits from the
 CLI or the web UI go to the owning Node's daemon, which writes its file and
 then applies the change; if that Node can't be reached, the edit fails,
 naming the Node and saying to edit its config file directly. The one
-exception is a Departed Node, which never comes back to edit its file, so any
-Node may drop its Replicas.
+exception is a Departed Node. Any Node may drop its declarations while it
+is absent (see [ADR 0010](0010-derive-departure-from-tailnet-membership.md)).
 
 So there is no Item record that any Node can edit. An Item exists while some
 Node declares a Replica of it, and each Replica gives the Item its name,

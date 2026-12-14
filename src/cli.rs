@@ -176,9 +176,12 @@ impl Client {
         self.call(Method::POST, api::SWAP, Some(resolve)).await
     }
 
-    pub async fn leave(&self) -> Result<(), Error> {
-        let leave = api::Leave { confirm: true };
-        self.call(Method::POST, api::LEAVE, Some(&leave)).await
+    pub async fn forget(&self, node: crate::model::NodeId) -> Result<(), Error> {
+        let request = api::Forget {
+            node,
+            confirm: true,
+        };
+        self.call(Method::POST, api::FORGET, Some(&request)).await
     }
 
     pub async fn audio(&self) -> Result<Vec<api::AudioDevice>, Error> {

@@ -129,6 +129,21 @@ fn edits_that_leave_no_sender_are_refused() {
     );
     assert_eq!(a.remove_replica(t(3), ITEM, &node("a")), no_sender());
 
+    let mut declared = a.own();
+    declared.backups.insert(
+        BackupName::new("docs").unwrap(),
+        Backup::new(
+            vec![AbsPath::new("/x").unwrap()],
+            vec!["b:/srv/backups".parse().unwrap()],
+        ),
+    );
+    a.declare(t(3), &declared);
+    let mut b = db("b");
+    sync(&mut a, &mut b, t(3));
+    assert_eq!(b.forget(t(3), &node("a")), no_sender());
+    assert_eq!(b.config().backups, a.config().backups);
+    assert_eq!(b.config().items, a.config().items);
+
     // Removing every Replica untracks the Item instead.
     a.untrack(t(4), ITEM).unwrap();
     assert_nothing_tracked(&a.config());
@@ -350,25 +365,6 @@ fn nodes_publish_their_records() {
 }
 
 #[test]
-fn a_node_leaves_for_good() {
-    let id = |s: &str| DeviceId::new(s).unwrap();
-    let first = id("MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD");
-    let second = id("AAAAAAA-BBBBBBX-BCCCCCC-CDDDDDU-DDEEEEE-EEFFFFR-FFFGGGG-2222223");
-    let (mut a, mut b) = (db("a"), db("b"));
-    assert!(matches!(a.leave(t(1)), Err(EditError::NotJoined)));
-    a.publish(t(2), first.clone(), None).unwrap();
-    a.leave(t(3)).unwrap();
-    assert!(a.config().departed.contains(&node("a")));
-    assert_eq!(a.config().nodes[&node("a")].device_id, first);
-    sync(&mut a, &mut b, t(4));
-    // Reinstalled, it publishes its record afresh, without its history.
-    let mut reinstalled = db("a");
-    reinstalled.publish(t(5), second, None).unwrap();
-    b.merge(reinstalled.store(), t(6));
-    assert!(b.config().departed.contains(&node("a")));
-}
-
-#[test]
 fn an_unreadable_node_record_is_not_overwritten() {
     let future = foreign_store(vec![(
         node_key(&node("a")),
@@ -562,12 +558,17 @@ fn a_node_declares_its_own_replicas_only() {
     );
     assert!(!a.declare(t(4), &Declared::default()));
 
-    // A Node that has left declares nothing, so its Replicas stay removed.
-    let device = DeviceId::new("MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD");
-    a.publish(t(5), device.unwrap(), None).unwrap();
-    a.leave(t(6)).unwrap();
-    assert!(!a.declare(t(7), &declared));
-    assert!(!a.config().items[&ITEM].replicas.contains_key(&node("a")));
+    // A legacy departure record cannot suppress the owner's declarations.
+    a.write(
+        t(6),
+        RecordKey {
+            kind: "departure".into(),
+            id: "a".into(),
+        },
+        &serde_json::Map::new(),
+    );
+    assert!(a.declare(t(7), &declared));
+    assert!(a.config().items[&ITEM].replicas.contains_key(&node("a")));
 }
 
 #[test]
@@ -951,6 +952,9 @@ fn an_unusable_backup_record_is_a_problem() {
     a.merge(&store, t(1));
     let config = a.config();
     assert!(config.backups.is_empty());
+    assert!(config.has_unreadable_backups());
+    let mut config = config;
+    config.departed.insert(node("b"));
     assert!(config.has_unreadable_backups());
     assert_eq!(config.problems.len(), 1, "{:?}", config.problems);
 }

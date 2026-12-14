@@ -482,7 +482,7 @@ pub(super) fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Marku
 }
 
 async fn peripheral_menu<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
-    let status = api.status().await;
+    let status = api.peripheral_status().await;
     let me = status.node.clone();
     let view = api.peripherals(status).await;
     respond(StatusCode::OK, peripheral_menu_contents(&view, &me))

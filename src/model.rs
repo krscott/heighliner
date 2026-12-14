@@ -450,8 +450,6 @@ pub enum ReplicaState {
 pub enum BehindCause {
     /// Every one of its senders is paused.
     SendersPaused,
-    /// Its Node has departed, so it syncs with no other Node.
-    Departed,
     /// Its senders that aren't paused can't be reached.
     Unreachable,
     /// Not given: from a version that doesn't give one, or one that this
@@ -467,7 +465,6 @@ impl fmt::Display for BehindCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::SendersPaused => "its senders are paused",
-            Self::Departed => "its Node has left the Fleet",
             Self::Unreachable => "none of its unpaused senders can be reached",
             Self::Unknown => "it is connected to none of its senders",
         })
@@ -626,7 +623,7 @@ mod tests {
         let at = Timestamp::from_millis(1);
         let state = ReplicaState::Behind {
             last_current: Some(at),
-            cause: BehindCause::Departed,
+            cause: BehindCause::Unreachable,
         };
         let older: Older = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
         assert_eq!(

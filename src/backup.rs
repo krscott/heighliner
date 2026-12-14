@@ -122,7 +122,7 @@ impl Backups {
     /// Takes this Node's Backups' snapshots as they come due, until
     /// dropped. Each Backup runs on its own, so a slow one holds up no
     /// other, and only once at a time; a run whose Backup is changed or
-    /// removed is stopped. A departed Node takes none.
+    /// removed is stopped.
     pub async fn run<T: LocalApi>(self: Arc<Self>, api: &T, db: &Mutex<ConfigDb>) {
         let mut checks = tokio::time::interval(RUN_CHECK_EVERY);
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -146,10 +146,7 @@ impl Backups {
                 let db = db.lock().unwrap();
                 (db.node().clone(), db.config())
             };
-            let backups = match config.departed.contains(&me) {
-                true => BTreeMap::new(),
-                false => config.backups.get(&me).cloned().unwrap_or_default(),
-            };
+            let backups = config.backups.get(&me).cloned().unwrap_or_default();
             for (name, backup, run) in running.values() {
                 if !backups
                     .get(name)
@@ -220,16 +217,16 @@ impl Backups {
         loop {
             checks.tick().await;
             // Destinations name Nodes by machine name, which can change.
-            let me = match api.this_device().await {
-                Ok(me) => me,
+            let net = match api.status().await {
+                Ok(net) => net,
                 Err(error) => {
-                    tracing::debug!(%error, "can't ask Tailscale this Node's name");
+                    tracing::debug!(%error, "can't ask Tailscale for the Fleet");
                     continue;
                 }
             };
             let served = {
                 let db = db.lock().unwrap();
-                receiver::served(&db.config(), db.node(), &me.name)
+                receiver::served(&db.config().on_tailnet(&net), db.node(), &net.me().name)
             };
             self.receiver.serve(served);
         }
@@ -266,18 +263,18 @@ impl Backups {
                 continue;
             }
             // Destinations name Nodes by machine name, which can change.
-            let me = match api.this_device().await {
-                Ok(me) => me,
+            let net = match api.status().await {
+                Ok(net) => net,
                 Err(error) => {
-                    tracing::debug!(%error, "can't ask Tailscale this Node's name");
+                    tracing::debug!(%error, "can't ask Tailscale for the Fleet");
                     continue;
                 }
             };
             let declared = || {
                 let db = db.lock().unwrap();
-                let config = db.config();
+                let config = db.config().on_tailnet(&net);
                 (!config.has_unreadable_backups())
-                    .then(|| receiver::kept(&config, db.node(), &me.name))
+                    .then(|| receiver::kept(&config, db.node(), &net.me().name))
             };
             self.retention.apply_due(Timestamp::now(), declared).await;
         }

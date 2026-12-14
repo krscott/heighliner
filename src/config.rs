@@ -30,10 +30,6 @@ use crate::record::{Content, Record, RecordKey, Store};
 pub const REPLICA_KIND: &str = "replica";
 pub const BACKUP_KIND: &str = "backup";
 pub const NODE_KIND: &str = "node";
-/// A Node's departure from the Fleet. Nothing deletes it, so a later write,
-/// such as a reinstalled Node publishing its record afresh, can't undo it.
-pub const DEPARTURE_KIND: &str = "departure";
-
 /// The record schema version this version of heighliner reads and writes.
 ///
 /// Adding fields doesn't change it, since unknown fields are preserved. A
@@ -50,13 +46,6 @@ pub const MAX_CLOCK_DRIFT: Duration = Duration::from_secs(5 * 60);
 fn node_key(node: &NodeId) -> RecordKey {
     RecordKey {
         kind: NODE_KIND.to_owned(),
-        id: node.to_string(),
-    }
-}
-
-fn departure_key(node: &NodeId) -> RecordKey {
-    RecordKey {
-        kind: DEPARTURE_KIND.to_owned(),
         id: node.to_string(),
     }
 }
@@ -221,6 +210,19 @@ impl ItemEntry {
 }
 
 impl Config {
+    /// Departure is local to one successful view of the tailnet.
+    pub fn on_tailnet(mut self, tailnet: &crate::tailscale::Tailnet) -> Self {
+        self.departed = self
+            .items
+            .values()
+            .flat_map(|entry| entry.replicas.keys())
+            .chain(self.backups.keys())
+            .filter(|node| tailnet.has_departed(node))
+            .cloned()
+            .collect();
+        self
+    }
+
     /// The Nodes whose Replicas of `entry` send to its Replica on `node`:
     /// the others that aren't mirrors, on Nodes still in the Fleet.
     pub fn senders_to(&self, entry: &ItemEntry, node: &NodeId) -> BTreeSet<NodeId> {
@@ -274,15 +276,12 @@ impl Config {
         self.removed.contains(&(item, node.clone()))
     }
 
-    /// Whether a Node in the Fleet has a Backup whose record can't be read,
-    /// as one written by a newer version may not be.
+    /// Even a departed Node's unreadable Backup might require keeping
+    /// more snapshots than the Receiver's last known policy.
     pub fn has_unreadable_backups(&self) -> bool {
-        self.problems.iter().any(|problem| match problem {
-            Problem::Unreadable { key, .. } if key.kind == BACKUP_KIND => {
-                parse_backup_id(&key.id).map_or(true, |(node, _)| !self.departed.contains(&node))
-            }
-            _ => false,
-        })
+        self.problems.iter().any(
+            |problem| matches!(problem, Problem::Unreadable { key, .. } if key.kind == BACKUP_KIND),
+        )
     }
 
     /// The Items with a Replica on `node` that exists but can't be used,
@@ -484,13 +483,6 @@ impl Config {
                         None => {}
                     }
                 }
-                DEPARTURE_KIND => match NodeId::new(key.id.clone()) {
-                    Ok(node) if matches!(record.latest().1, Content::Live { .. }) => {
-                        config.departed.insert(node);
-                    }
-                    Ok(_) => {}
-                    Err(e) => config.problems.push(unreadable(e.to_string())),
-                },
                 // Kinds from newer versions, and the Item records of older
                 // ones, are kept in the store and ignored.
                 _ => {}
@@ -594,9 +586,6 @@ pub enum EditError {
     Unreadable(RecordKey),
     /// The edit would cause a Problem that wasn't there before.
     WouldCause(Problem),
-    /// This Node hasn't published its record, which it does once it runs
-    /// Syncthing, so it isn't part of the Fleet to leave.
-    NotJoined,
 }
 
 impl fmt::Display for EditError {
@@ -614,9 +603,6 @@ impl fmt::Display for EditError {
                 key.kind, key.id
             ),
             Self::WouldCause(problem) => write!(f, "refused, because {problem}"),
-            Self::NotJoined => f.write_str(
-                "this Node hasn't joined the Fleet yet: it joins once its daemon drives Syncthing",
-            ),
         }
     }
 }
@@ -674,7 +660,7 @@ impl ConfigDb {
             .any(|(key, _)| match key.kind.as_str() {
                 REPLICA_KIND => key.id.ends_with(&suffix),
                 BACKUP_KIND => key.id.starts_with(&format!("{node}/")),
-                NODE_KIND | DEPARTURE_KIND => key.id == node.as_str(),
+                NODE_KIND => key.id == node.as_str(),
                 _ => false,
             })
     }
@@ -720,11 +706,6 @@ impl ConfigDb {
     pub fn declare(&mut self, now: Timestamp, declared: &Declared) -> bool {
         let config = self.config();
         let me = self.node().clone();
-        // A Node that has left declares nothing, so that the others can
-        // remove its Replicas for good.
-        if config.departed.contains(&me) {
-            return false;
-        }
         let suffix = format!("/{me}");
         let undeclared: Vec<RecordKey> = self
             .store
@@ -885,20 +866,33 @@ impl ConfigDb {
         })
     }
 
-    /// Records that this Node leaves the Fleet, so that no Node syncs with
-    /// it any more. Its Replicas stay until they are removed. It needs the
-    /// Node's record, which it publishes once it runs Syncthing.
-    pub fn leave(&mut self, now: Timestamp) -> Result<(), EditError> {
-        let config = self.config();
-        if config.departed.contains(self.node()) {
-            return Ok(());
-        }
-        if !config.nodes.contains_key(self.node()) {
-            return Err(EditError::NotJoined);
-        }
-        let key = departure_key(self.node());
+    /// Remove the declarations of a Node absent from the owner's tailnet.
+    /// Validate the whole change before committing any of it.
+    pub fn forget(&mut self, now: Timestamp, node: &NodeId) -> Result<(), EditError> {
         self.edit(|db| {
-            db.write(now, key, &serde_json::Map::new());
+            let config = db.config();
+            for problem in &config.problems {
+                if let Problem::Unreadable { key, .. } = problem {
+                    let owner = match key.kind.as_str() {
+                        REPLICA_KIND => parse_replica_id(&key.id).ok().map(|(_, id)| id),
+                        BACKUP_KIND => parse_backup_id(&key.id).ok().map(|(id, _)| id),
+                        _ => None,
+                    };
+                    if owner.as_ref() == Some(node) {
+                        return Err(EditError::Unreadable(key.clone()));
+                    }
+                }
+            }
+            for (item, entry) in &config.items {
+                if entry.replicas.contains_key(node) {
+                    db.delete(now, replica_key(*item, node));
+                }
+            }
+            if let Some(backups) = config.backups.get(node) {
+                for name in backups.keys() {
+                    db.delete(now, backup_key(node, name));
+                }
+            }
             Ok(())
         })
     }

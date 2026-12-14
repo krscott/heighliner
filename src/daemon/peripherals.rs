@@ -398,7 +398,7 @@ impl<T: LocalApi + Clone> Api<T> {
     }
 
     async fn act(&self, name: &str, action: PeripheralAction) -> Result<Done, Refusal> {
-        let survey = self.survey(self.status().await).await;
+        let survey = self.survey(self.peripheral_status().await).await;
         let view = survey.view();
         let peripheral = find(&view, name)?;
         let alias = &peripheral.alias;
@@ -556,7 +556,7 @@ impl<T: LocalApi + Clone> Api<T> {
 }
 
 async fn list<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Json<Peripherals> {
-    Json(api.peripherals(api.status().await).await)
+    Json(api.peripherals(api.peripheral_status().await).await)
 }
 
 async fn act<T: LocalApi + Clone>(

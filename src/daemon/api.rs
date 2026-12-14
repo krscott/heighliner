@@ -98,7 +98,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
         .route(api::CONFLICTS, get(conflicts::<T>))
         .route(api::KEEP, post(keep::<T>))
         .route(api::SWAP, post(swap::<T>))
-        .route(api::LEAVE, post(leave::<T>))
+        .route(api::FORGET, post(forget::<T>))
         .route(protocol::STATES_PATH, get(node_states::<T>))
         .route(protocol::REPLICAS_PATH, post(node_edit::<T>))
         .with_state(api)
@@ -318,9 +318,19 @@ impl<T: LocalApi + Clone> Api<T> {
 
     /// This Node's view of the Fleet.
     pub(super) async fn status(&self) -> Status {
+        self.node_status(false).await
+    }
+
+    /// A Peripheral might still be connected to a previously reached Node
+    /// even when that Node holds no Replicas or Backups.
+    pub(super) async fn peripheral_status(&self) -> Status {
+        self.node_status(true).await
+    }
+
+    async fn node_status(&self, include_unreachable: bool) -> Status {
         // Names are a convenience; without Tailscale, IDs do.
         // None if Tailscale can't be asked.
-        let tailnet = self.tailscale.status().await.ok();
+        let tailnet = self.current_tailnet().await.ok();
         let devices: BTreeMap<_, _> = tailnet
             .iter()
             .flat_map(|tailnet| std::iter::once(tailnet.me()).chain(tailnet.owned_devices()))
@@ -333,10 +343,13 @@ impl<T: LocalApi + Clone> Api<T> {
             .unwrap()
             .error()
             .map(|error| format!("this Node's config file can't be used: {error}"));
-        let (config, me) = {
+        let (mut config, me) = {
             let db = self.db.lock().unwrap();
             (db.config(), db.node().clone())
         };
+        if let Some(net) = &tailnet {
+            config = config.on_tailnet(net);
+        }
         let remote = self.remote.lock().unwrap().clone();
         let replicas = self.replicas.lock().unwrap();
         let mut items: Vec<ItemStatus> = config
@@ -434,24 +447,16 @@ impl<T: LocalApi + Clone> Api<T> {
         drop(replicas);
         items.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
         let named: BTreeSet<&NodeId> = config
-            .nodes
-            .keys()
-            .chain(
-                config
-                    .items
-                    .values()
-                    .flat_map(|entry| entry.replicas.keys()),
-            )
+            .items
+            .values()
+            .flat_map(|entry| entry.replicas.keys())
             .chain(config.backups.keys())
-            .chain(&config.departed)
-            .chain(remote.incompatible.keys())
-            // A Node that answered, even one that hasn't published its
-            // record yet or holds no Replica, unless Tailscale says it has
-            // left the tailnet.
             .chain(
                 remote
-                    .states
+                    .incompatible
                     .keys()
+                    .chain(&remote.live)
+                    .chain(remote.states.keys().filter(|_| include_unreachable))
                     .filter(|node| tailnet.is_none() || devices.contains_key(*node)),
             )
             .chain([&me])
@@ -460,7 +465,9 @@ impl<T: LocalApi + Clone> Api<T> {
             .into_iter()
             .map(|node| {
                 let read_at = remote.states.get(node).map(|(read_at, _)| *read_at);
-                let reach = if *node == me {
+                let reach = if config.departed.contains(node) {
+                    Reach::Unreachable { read_at }
+                } else if *node == me {
                     Reach::Here
                 } else if let Some(protocol) = remote.incompatible.get(node) {
                     Reach::Incompatible {
@@ -592,17 +599,6 @@ impl<T: LocalApi + Clone> Api<T> {
     /// named; one being `placing` must be on one of the owner's devices on
     /// the tailnet now.
     pub(super) async fn node(&self, name: Option<&str>, placing: bool) -> Result<NodeId, Refusal> {
-        let node = self.find_node(name, placing).await?;
-        if placing && self.db.lock().unwrap().config().departed.contains(&node) {
-            return Err(Refusal(
-                StatusCode::CONFLICT,
-                format!("{node} has left the Fleet, so nothing can be added there"),
-            ));
-        }
-        Ok(node)
-    }
-
-    async fn find_node(&self, name: Option<&str>, placing: bool) -> Result<NodeId, Refusal> {
         let me = self.me();
         let Some(name) = name else {
             return Ok(me);
@@ -674,7 +670,7 @@ impl<T: LocalApi + Clone> Api<T> {
         &self,
         edits: impl FnOnce(&ConfigDb) -> Result<Vec<Edit>, Refusal>,
     ) -> Result<(), Refusal> {
-        let (me, departed, by_node) = {
+        let (me, by_node) = {
             let db = self.db.lock().unwrap();
             let edits = edits(&db)?;
             db.check(Timestamp::now(), &edits)?;
@@ -682,20 +678,14 @@ impl<T: LocalApi + Clone> Api<T> {
             for Edit { item, node, change } in edits {
                 by_node.entry(node).or_default().push((item, change));
             }
-            (db.node().clone(), db.config().departed, by_node)
+            (db.node().clone(), by_node)
         };
         let tailnet = if by_node.keys().any(|node| *node != me) {
-            Some(self.tailscale.status().await)
+            Some(self.current_tailnet().await)
         } else {
             None
         };
-        // A Node that has left the Fleet, or the tailnet, won't come back
-        // to edit its config file.
-        let left = |node: &NodeId| {
-            departed.contains(node)
-                || matches!(&tailnet, Some(Ok(tailnet))
-                    if *node != me && !tailnet.owned_devices().any(|device| device.id == *node))
-        };
+        let left = |node: &NodeId| matches!(&tailnet, Some(Ok(net)) if net.has_departed(node));
         let (mut leaving, staying): (BTreeMap<_, _>, BTreeMap<_, _>) =
             by_node.into_iter().partition(|(node, _)| left(node));
         // A Node that has left syncs nothing, so it only matters that its
@@ -710,7 +700,7 @@ impl<T: LocalApi + Clone> Api<T> {
                 return Err(Refusal(
                     StatusCode::CONFLICT,
                     format!(
-                        "{node} has left the Fleet or the tailnet, so its replica of {item} can only be removed"
+                        "{node} has left the Fleet, so its replica of {item} can only be removed"
                     ),
                 ));
             }
@@ -792,11 +782,6 @@ impl<T: LocalApi + Clone> Api<T> {
             ));
         }
         let mut db = self.db.lock().unwrap();
-        if db.config().departed.contains(db.node()) {
-            return Err(conflict(
-                "this Node has left the Fleet, so its replicas can't be edited".to_owned(),
-            ));
-        }
         declarations.edit(&mut db, changes).map_err(|error| {
             let status = match error {
                 config_file::Error::Read { .. } | config_file::Error::Write { .. } => {
@@ -831,7 +816,7 @@ impl<T: LocalApi + Clone> Api<T> {
     async fn edit_on(
         &self,
         node: &NodeId,
-        tailnet: &Result<Tailnet, tailscale::Error>,
+        tailnet: &Result<Tailnet, String>,
         changes: Vec<(ItemId, Change)>,
     ) -> Result<(), Refusal> {
         let unavailable = |message: String| Refusal(StatusCode::SERVICE_UNAVAILABLE, message);
@@ -993,8 +978,12 @@ impl<T: LocalApi + Clone> Api<T> {
     pub(super) async fn add_replica(&self, name: &str, add: AddReplica) -> Result<(), Refusal> {
         let node = self.node(add.node.as_deref(), true).await?;
         let path = self.path(&node, &add.path)?;
+        let net = self.current_tailnet().await;
         self.edit(|db| {
-            let config = db.config();
+            let mut config = db.config();
+            if let Ok(net) = &net {
+                config = config.on_tailnet(net);
+            }
             let item = item(&config, name)?;
             let mut replica = config
                 .new_replica(item, path, add.mirror)
@@ -1089,13 +1078,36 @@ impl<T: LocalApi + Clone> Api<T> {
         Ok(())
     }
 
-    pub(super) fn leave(&self, leave: &api::Leave) -> Result<(), Refusal> {
-        if !leave.confirm {
-            return Err(invalid("leaving can't be undone; confirm it"));
+    async fn current_tailnet(&self) -> Result<Tailnet, String> {
+        let tailnet = self.tailscale.status().await.map_err(|e| e.to_string())?;
+        if tailnet.me().id != self.me() || tailnet.owner() != self.state.owner {
+            return Err("Tailscale identity changed; restart heighliner".into());
         }
+        Ok(tailnet)
+    }
+
+    pub(super) async fn forget(&self, request: &api::Forget) -> Result<(), Refusal> {
+        if !request.confirm {
+            return Err(invalid(
+                "confirm removal of this Node's replicas and backups",
+            ));
+        }
+        let node = &request.node;
+        let net = self.current_tailnet().await.map_err(|error| {
+            Refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("can't verify departure with Tailscale: {error}"),
+            )
+        })?;
         {
             let mut db = self.db.lock().unwrap();
-            db.leave(Timestamp::now())?;
+            if !db.config().on_tailnet(&net).departed.contains(node) {
+                return Err(Refusal(
+                    StatusCode::CONFLICT,
+                    format!("{node} must be a departed Node with replicas or backups to forget"),
+                ));
+            }
+            db.forget(Timestamp::now(), node)?;
         }
         self.applied()
     }
@@ -1202,10 +1214,10 @@ async fn swap<T: LocalApi + Clone>(
     Ok(Json(api.swap(&resolve).await?))
 }
 
-async fn leave<T: LocalApi + Clone>(
+async fn forget<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
-    leave: Result<Json<api::Leave>, JsonRejection>,
+    request: Result<Json<api::Forget>, JsonRejection>,
 ) -> Answer<()> {
-    let Json(leave) = leave.map_err(rejected)?;
-    Ok(Json(api.leave(&leave)?))
+    let Json(request) = request.map_err(rejected)?;
+    Ok(Json(api.forget(&request).await?))
 }

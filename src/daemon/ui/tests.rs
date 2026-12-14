@@ -64,6 +64,13 @@ async fn home_shows_the_nodes_and_data_the_items() {
     assert!(home.contains("<script src=\"/ui/live.js\" defer>"));
     assert!(home.contains("<script src=\"/ui/bar.js\" defer>"));
     assert!(home.contains("<body data-kind=\"live\">"), "{home}");
+    assert!(home.contains(r#"popovertarget="audio""#));
+    assert!(home.contains(api::AUDIO));
+    for (kind, label) in [("input", "Input"), ("output", "Output")] {
+        assert!(home.contains(&format!(
+            r#"<fieldset data-kind="{kind}"><legend>{label}</legend><ul aria-label="{label}">"#
+        )));
+    }
     assert!(!home.contains("docs"), "{home}");
 
     let (code, _, data) = get_page(&daemon, ITEMS).await;
@@ -197,7 +204,7 @@ fn the_bar_names_the_peripherals_connected() {
         ))
     };
 
-    // Each icon has a label, which only a wide screen shows.
+    // Wide screens show the Back label beside its icon.
     let unknown = render(bar::Connected::unknown());
     assert!(
         unknown.contains("<span class=\"label\">Back</span>"),

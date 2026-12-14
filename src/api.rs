@@ -623,6 +623,55 @@ pub struct Refused {
     pub error: String,
 }
 
+/// GET this Node's audio devices, POST an AudioAction.
+pub const AUDIO: &str = "/api/v1/audio";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioKind {
+    Output,
+    Input,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AudioDevice {
+    pub kind: AudioKind,
+    /// PipeWire's node name, independent of its transient numeric ID.
+    pub name: String,
+    pub description: String,
+    pub selected: bool,
+    /// Volume as a percentage, possibly above 100 when boosted elsewhere.
+    /// `None` if PipeWire doesn't report a volume for this device.
+    pub volume: Option<u32>,
+    /// Whether the device is muted. `None` if PipeWire doesn't report its mute state.
+    pub muted: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+pub enum AudioAction {
+    /// Choose a default by the name shown by 'audio'.
+    Select { kind: AudioKind, name: String },
+    /// Set the default device's volume (0 to 100).
+    Volume {
+        kind: AudioKind,
+        #[arg(value_parser = clap::value_parser!(u8).range(..=100))]
+        percent: u8,
+        /// Refuse if the default has changed.
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Mute or unmute the default device.
+    Mute {
+        kind: AudioKind,
+        #[arg(action = clap::ArgAction::Set)]
+        muted: bool,
+        /// Refuse if the default has changed.
+        #[arg(long)]
+        device: Option<String>,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

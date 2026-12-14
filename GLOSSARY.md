@@ -107,6 +107,15 @@ Moving a Peripheral's connection from whichever Nodes it is connected to onto
 one other Node.
 _Avoid_: Transfer, move, switch
 
+## Audio
+
+**Audio Output**:
+A destination for playback on a **Node**, such as a speaker or headset.
+
+**Audio Input**:
+A source for recording on a **Node**, such as a microphone.
+_Avoid_: Remote Input (keyboard and pointer)
+
 ## Input
 
 **Remote Input**:
@@ -136,5 +145,7 @@ _Avoid_: Display, screen, device, Peripheral (a Peripheral is Bluetooth)
 - A **Data Conflict** is resolved by keeping one side and making the other a **Displaced Version**, which can be reversed within the **Retention Window**.
 - A **Peripheral** can be handed off only to a **Node** it is paired with; a **Handoff** leaves it connected to that **Node** alone.
 - A **Peripheral** may have a different name on each **Node** until one name is chosen for all of them.
+- A **Node** can have a default **Audio Output** and a default **Audio Input**.
+- A connected **Peripheral** can provide an **Audio Output**, an **Audio Input**, or both.
 - A **Node** takes **Remote Input** only once it is enabled on that **Node**.
 - A **TV** is reached only through the **Node** whose config file declares it.

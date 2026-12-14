@@ -1,6 +1,6 @@
 //! The bar atop every page: Apps, which opens the Apps sidebar, or Back on
 //! a page within an app, the logo, the app's name, the Node switcher, the
-//! connection's state, the Peripherals menu and Fullscreen. `ui/bar.js`
+//! connection's state, the Peripherals and Audio menus and Fullscreen. `ui/bar.js`
 //! works its buttons and shows the state of the connection the page's own
 //! script keeps. A wide screen keeps the sidebar open beside the page in
 //! place of Apps, and shows breadcrumbs above the page's content in place
@@ -43,7 +43,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
 async fn script() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("bar.js"),
+        concat!(include_str!("bar.js"), "\n", include_str!("audio.js")),
     )
 }
 
@@ -245,6 +245,16 @@ pub(super) fn alert(alert: &Alert) -> Markup {
 const APPS: &[&str] = &["M4 6h16", "M4 12h16", "M4 18h16"];
 const BACK: &[&str] = &["M15 18l-6-6 6-6"];
 const MENU: &[&str] = &["M6 9l6 6 6-6"];
+const SPEAKER_MUTED: &[&str] = &["M3 9h4l5-4v14l-5-4H3z", "M16 9l6 6m0-6-6 6"];
+const SPEAKER: &[&str] = &["M3 9h4l5-4v14l-5-4H3z", "M16 9q3 3 0 6", "M19 5q7 7 0 14"];
+const MIC: &[&str] = &[
+    "M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0z",
+    "M5 10v1a7 7 0 0 0 14 0v-1M12 18v4",
+];
+const MIC_MUTED: &[&str] = &[
+    "M9 5a3 3 0 0 1 6 0v5M9 9v2a3 3 0 0 0 4 3",
+    "M5 10v1a7 7 0 0 0 12 5M19 12v-2M12 18v4M2 2l20 20",
+];
 const BLUETOOTH: &[&str] = &["M7 7l10 10-5 5V2l5 5L7 17"];
 const ENTER_FULLSCREEN: &[&str] = &[
     "M8 3H5a2 2 0 0 0-2 2v3",
@@ -275,7 +285,6 @@ pub(super) fn icon(paths: &[&str]) -> Markup {
 }
 
 /// The bar of the page at `place`, served by `status.node`, and its menus.
-/// On a wide screen, each of its buttons' icons is labelled.
 pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
     let app = App::of(place.path);
     html! {
@@ -309,6 +318,11 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
                 popovertarget="peripherals" title=(here.connected.title()) {
                 (icon(BLUETOOTH)) (here.connected.label())
             }
+            button #audio-button .icon-button type="button" hidden popovertarget="audio" title="Audio" {
+                span.silent { (icon(SPEAKER_MUTED)) }
+                span.low { (icon(&["M3 9h4l5-4v14l-5-4H3z", "M16 9q3 3 0 6"])) }
+                span.high { (icon(SPEAKER)) }
+            }
             // Shown where the browser can make the page fullscreen.
             button.icon-button.fullscreen type="button" hidden title="Fullscreen"
                 aria-pressed="false" {
@@ -320,6 +334,27 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
             p.note.bar-note role="status" {}
         }
         div #nodes .menu popover { (node_menu(status, here.port, place.path)) }
+        div #audio .menu popover data-src=(api::AUDIO) {
+            @for (kind, label, on, off) in [
+                ("output", "Output", SPEAKER, SPEAKER_MUTED),
+                ("input", "Input", MIC, MIC_MUTED),
+            ] {
+                fieldset data-kind=(kind) {
+                    legend { (label) }
+                    ul aria-label=(label) {}
+                    p.note { "None available" }
+                    div.controls {
+                        input type="range" min="0" max="100" aria-label=(format!("{label} volume"));
+                        output {}
+                        button type="button" disabled title=(format!("Mute {kind}")) {
+                            span.on { (icon(on)) }
+                            span.off { (icon(off)) }
+                        }
+                    }
+                }
+            }
+            p.failed role="alert" {}
+        }
         div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {
             // Without the script, which fills it.
             p.note { a href=(PERIPHERALS) { "Peripherals" } }

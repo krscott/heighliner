@@ -137,6 +137,11 @@ enum Command {
         #[command(subcommand)]
         action: Option<ConflictAction>,
     },
+    /// List or change this Node's audio outputs and inputs.
+    Audio {
+        #[command(subcommand)]
+        action: Option<api::AudioAction>,
+    },
     /// List the Bluetooth Peripherals paired with the Fleet's Nodes, or act
     /// on one, named by address or by a name one of its Nodes gives it.
     Peripherals {
@@ -388,6 +393,20 @@ async fn run_command(
         Command::Conflicts {
             action: Some(ConflictAction::Swap { item, version }),
         } => client.swap(&api::Resolve { item, version }).await,
+        Command::Audio {
+            action: Some(action),
+        } => client.change_audio(&action).await,
+        Command::Audio { action: None } => client.audio().await.map(|devices| {
+            for d in devices {
+                let selected = if d.selected { "*" } else { " " };
+                let level = d.volume.map_or_else(String::new, |v| format!(" {v}%"));
+                let mute = if d.muted == Some(true) { " muted" } else { "" };
+                println!(
+                    "{selected} {:?} {} ({}){level}{mute}",
+                    d.kind, d.description, d.name
+                );
+            }
+        }),
         Command::Peripherals { action: None } => client.peripherals().await.map(|view| {
             print!("{}", cli::format_peripherals(&view));
         }),

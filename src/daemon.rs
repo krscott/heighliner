@@ -724,6 +724,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             let api = self.api();
             let router = protocol::router(self.db.clone())
                 .merge(api::router(api.clone()))
+                .merge(audio::router())
                 .merge(peripherals::router(api.clone()))
                 .merge(tvs::router(api.clone()))
                 .merge(ui::router(api));
@@ -1411,6 +1412,7 @@ async fn open_when_ready(
 }
 
 mod api;
+mod audio;
 mod conflicts;
 mod peripherals;
 mod tvs;

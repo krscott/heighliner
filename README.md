@@ -91,6 +91,10 @@ heighliner untrack docs                       # Stop syncing everywhere; files s
 heighliner peripherals                        # Each Node's Bluetooth Peripherals
 heighliner peripherals handoff headset desk   # Connect it on desk, off the others
 heighliner peripherals pair headset tv        # Pair it with tv; in pairing mode
+heighliner audio                              # * marks each default
+heighliner audio select output NAME            # Use the name in parentheses
+heighliner audio volume output 55              # Set playback to 55%
+heighliner --on media audio mute input true   # Mute media's default microphone
 heighliner tv                                 # The TVs the Nodes declare
 heighliner --on media tv den press home ok    # Press buttons on media's TV den
 heighliner tv den                             # List its inputs
@@ -109,6 +113,17 @@ Tailscale IP. The short MagicDNS name isn't accepted. Its Apps sidebar
 holds Home, with the Nodes and anything needing your attention; Data, with the
 Items, Backups and Data Conflicts; Peripherals; KB/M, for Remote Input; and
 TV Remote.
+
+The bar's Audio menu controls the Node serving the page. Choose the default
+output and input, mute either, or set its volume up to 100%. Higher levels set
+elsewhere are shown. When switching from a muted input, heighliner mutes the
+new input first. Mute applies to that device alone. WirePlumber routes streams
+that follow the default and handles Bluetooth profiles. Connect a Bluetooth
+headset through Peripherals first.
+
+Audio appears automatically when the configured user's PipeWire session has
+audio devices. The module supplies `pw-dump` and `wpctl`. The CLI uses
+`GET /api/v1/audio` to list devices and `POST /api/v1/audio` to change them.
 
 Remote Input turns the web UI into a touchpad and keyboard for a Node, such as
 a media PC across the room; you watch its screen, not the page. Turn it on for

@@ -616,8 +616,10 @@ pub struct AudioDevice {
     pub name: String,
     pub description: String,
     pub selected: bool,
-    /// Percent, possibly above 100 when boosted elsewhere.
+    /// Volume as a percentage, possibly above 100 when boosted elsewhere.
+    /// `None` if PipeWire doesn't report a volume for this device.
     pub volume: Option<u32>,
+    /// Whether the device is muted. `None` if PipeWire doesn't report its mute state.
     pub muted: Option<bool>,
 }
 

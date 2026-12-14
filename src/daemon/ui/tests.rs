@@ -1204,6 +1204,110 @@ async fn remote_input_goes_from_the_page_to_the_virtual_keyboard_and_pointer() {
     .expect("the button is released");
 }
 
+#[tokio::test]
+async fn remote_input_processes_queued_messages_before_a_quick_close() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+
+    use crate::auth::{self, Authorizer};
+    use crate::input::Event;
+
+    let dir = tempfile::tempdir().unwrap();
+    let virtual_input = Arc::new(VirtualInput::recorded());
+    let daemon = daemon(dir.path())
+        .await
+        .with_remote_input(RemoteInput::Ready(virtual_input.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let authorizer = Arc::new(Authorizer::new(daemon.api.clone()).await.unwrap());
+    tokio::spawn(auth::serve(listener, router(daemon.api()), authorizer));
+    let url = format!("ws://{addr}/ui/input");
+
+    let mut request = url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert(header::ORIGIN, format!("http://{addr}").parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+    // No unsolicited Ping on connect: a client that sends a burst and closes
+    // without reading would otherwise reset the TCP connection with unread
+    // data and drop queued messages on the server.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), socket.next())
+            .await
+            .is_err(),
+        "the server sent a frame before the first ping interval elapsed"
+    );
+
+    socket
+        .send(tungstenite::Message::text(r#"{"type":"text","text":"Hi"}"#))
+        .await
+        .unwrap();
+    // Wait until the server is mid-message (sleeping STROKE_GAP before 'i'),
+    // then send the remaining frames and close without reading.
+    let mut all = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            all.extend(virtual_input.take());
+            if all
+                .iter()
+                .flatten()
+                .any(|e| *e == Event::Press(evdev::KeyCode::KEY_H))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("H is emitted");
+
+    for message in [
+        r#"{"type":"keys","keys":["ctrl","escape"]}"#,
+        r#"{"type":"move","x":5,"y":-3}"#,
+        r#"{"type":"button","button":"left","down":true}"#,
+    ] {
+        socket
+            .send(tungstenite::Message::text(message))
+            .await
+            .unwrap();
+    }
+    let _ = socket.send(tungstenite::Message::Close(None)).await;
+    drop(socket);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            all.extend(virtual_input.take());
+            if all
+                .iter()
+                .flatten()
+                .any(|e| *e == Event::Release(evdev::KeyCode::BTN_LEFT))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for BTN_LEFT release; recorded: {all:?}"));
+
+    for expected in [
+        Event::Press(evdev::KeyCode::KEY_LEFTSHIFT),
+        Event::Press(evdev::KeyCode::KEY_H),
+        Event::Release(evdev::KeyCode::KEY_I),
+        Event::Press(evdev::KeyCode::KEY_ESC),
+        Event::Move(evdev::RelativeAxisCode::REL_X, 5),
+        Event::Move(evdev::RelativeAxisCode::REL_Y, -3),
+        Event::Press(evdev::KeyCode::BTN_LEFT),
+        Event::Release(evdev::KeyCode::BTN_LEFT),
+    ] {
+        assert!(
+            all.iter().flatten().any(|e| *e == expected),
+            "missing {expected:?} in {all:?}"
+        );
+    }
+}
+
 /// A daemon whose config file declares the fake `tv` as living-room.
 async fn daemon_with_tv(dir: &std::path::Path, tv: &crate::tv::fake::FakeTv) -> Daemon<Fake> {
     std::fs::write(

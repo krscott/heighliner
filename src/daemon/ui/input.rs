@@ -219,7 +219,8 @@ async fn serve<T: LocalApi>(
     recheck: Recheck<T>,
 ) {
     let mut session = Session::new(virtual_input);
-    let mut pings = tokio::time::interval(PING_EVERY);
+    let mut pings = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
+    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Checked alongside the page's messages, since asking tailscaled can
     // take seconds.
     let revoked = async {

@@ -70,11 +70,11 @@ fn key(keys: &str, label: &str, title: &str) -> Markup {
     html! { button type="button" data-keys=(keys) title=(title) { (label) } }
 }
 
-/// A button that adds a modifier to the next key, character or click.
+/// A button that adds a modifier to the next key or character.
 fn modifier(key: &str, label: &str) -> Markup {
     html! {
         button.modifier type="button" data-modifier=(key) aria-pressed="false"
-            title={ (label) " with the next key, character or click" } { (label) "+" }
+            title={ (label) " with the next key or character" } { (label) "+" }
     }
 }
 

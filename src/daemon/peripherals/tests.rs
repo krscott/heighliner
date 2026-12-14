@@ -332,6 +332,7 @@ async fn disconnecting_and_forgetting_act_on_one_node() {
     };
     client.act_on_peripheral(HOME, &disconnect).await.unwrap();
     assert!(!b.get(HOME).unwrap().connected);
+    assert_eq!(b.log(), [format!("disconnect {HOME}")]);
     let forget = PeripheralAction::Forget {
         node: Some("127.0.0.2".into()),
     };
@@ -341,7 +342,7 @@ async fn disconnecting_and_forgetting_act_on_one_node() {
 }
 
 #[tokio::test]
-async fn disconnect_reports_an_automatic_reconnection() {
+async fn disconnect_retries_once_and_checks_the_result() {
     let local = FakeBluetooth::with([paired(HOME, "Headset", true)]);
     let remote = FakeBluetooth::with([paired(HOME, "Headset", true)]);
     let fleet = Fleet::start(vec![
@@ -350,34 +351,46 @@ async fn disconnect_reports_an_automatic_reconnection() {
     ])
     .await;
     let client = fleet.client().await;
-
-    let check = async |stack: FakeBluetooth, ip: &str| {
+    let check = async |stack: FakeBluetooth, ip: &str, reconnects: usize| {
         let action = PeripheralAction::Disconnect { node: node(ip) };
         let request = client.act_on_peripheral(HOME, &action);
         tokio::pin!(request);
-        let reconnect = async {
-            while stack.get(HOME).unwrap().connected {
-                tokio::task::yield_now().await;
+        for _ in 0..reconnects {
+            let reconnect = async {
+                while stack.get(HOME).unwrap().connected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                stack
+                    .bluetooth()
+                    .connect(&HOME.parse().unwrap())
+                    .await
+                    .unwrap();
+            };
+            tokio::select! {
+                result = &mut request => panic!("disconnect finished before verification: {result:?}"),
+                () = reconnect => {}
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            stack
-                .bluetooth()
-                .connect(&HOME.parse().unwrap())
-                .await
-                .unwrap();
-        };
-        tokio::select! {
-            result = &mut request => panic!("disconnect finished before verification: {result:?}"),
-            () = reconnect => {}
         }
-        let message = refused(request.await);
-        assert!(
-            message.contains(&format!("Headset is still connected to {ip}")),
-            "{message}"
+        let result = request.await;
+        assert_eq!(
+            stack
+                .log()
+                .iter()
+                .filter(|op| op.starts_with("retry disconnect"))
+                .count(),
+            1
         );
-        assert!(message.contains("reconnected automatically"), "{message}");
+        result
     };
-    tokio::join!(check(local, "127.0.0.1"), check(remote, "127.0.0.2"));
+    let (persistent, recovered) =
+        tokio::join!(check(local, "127.0.0.1", 2), check(remote, "127.0.0.2", 1));
+    let message = refused(persistent);
+    assert!(
+        message.contains("Headset is still connected to 127.0.0.1"),
+        "{message}"
+    );
+    assert!(message.contains("reconnected automatically"), "{message}");
+    recovered.unwrap();
 }
 
 #[tokio::test]
@@ -420,4 +433,32 @@ fn an_older_node_answers_not_found() {
         BluetoothState::Older.problem().unwrap(),
         "runs an older heighliner that can't manage Peripherals; upgrade it"
     );
+}
+
+#[tokio::test]
+async fn a_node_that_rejects_the_retry_command_needs_an_upgrade() {
+    let stack = FakeBluetooth::with([paired(HOME, "Headset", true)]);
+    let fleet = Fleet::start(vec![("127.0.0.1", stack.clone()), ("127.0.0.2", stack)]).await;
+    let api = fleet.daemons[0].api();
+    let mut survey = api.survey(api.peripheral_status().await).await;
+    let remote = survey
+        .nodes
+        .iter_mut()
+        .find(|asked| asked.addr.is_some())
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    remote.addr = Some(listener.local_addr().unwrap());
+    let node = remote.node.node.clone();
+    let older = Router::new().fallback(|| async { invalid("unknown variant retry-disconnect") });
+    tokio::spawn(async move { axum::serve(listener, older).await.unwrap() });
+    let message = api
+        .command(
+            &survey,
+            &node,
+            &HOME.parse().unwrap(),
+            Command::RetryDisconnect,
+        )
+        .await
+        .unwrap_err();
+    assert!(message.contains("upgrade heighliner"), "{message}");
 }

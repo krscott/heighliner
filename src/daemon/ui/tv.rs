@@ -158,12 +158,12 @@ fn controls(tvs: &BTreeMap<TvName, Tv>, host: &str, requested: Option<&str>) -> 
             div.keys {
                 (press("back", html! { "Back" }, "Back"))
                 (press("home", html! { "Home" }, "Home"))
-                (press("menu", html! { "Settings" }, "Settings"))
+                (press("volume-up", html! { "Vol +" }, "Volume up"))
             }
             div.keys {
-                (press("volume-down", html! { "Vol −" }, "Volume down"))
+                (press("menu", html! { "Settings" }, "Settings"))
                 (press("mute", html! { "Mute" }, "Mute"))
-                (press("volume-up", html! { "Vol +" }, "Volume up"))
+                (press("volume-down", html! { "Vol −" }, "Volume down"))
             }
             div.keys {
                 (press("rewind", icon(REWIND), "Rewind"))

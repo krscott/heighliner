@@ -137,7 +137,7 @@
     }
   }
 
-  // Modifiers chosen for the next key, character or click.
+  // Modifiers chosen for the next key or character.
   const latched = new Set();
 
   function setLatched(key, on) {

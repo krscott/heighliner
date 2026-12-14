@@ -12,6 +12,19 @@
   const typing = remote.querySelector(".typing");
   const note = document.querySelector(".bar-note");
 
+  // Some phone keyboards shrink only the visual viewport. Reserve the
+  // covered space for them, leaving pinch zoom to the browser.
+  const viewport = window.visualViewport;
+  function fitKeyboard() {
+    const covered = viewport.scale === 1 ? Math.max(0, document.documentElement.clientHeight - viewport.height) : 0;
+    document.body.style.setProperty("--keyboard", covered + "px");
+    document.body.toggleAttribute("data-overlay-keyboard", covered > 1);
+  }
+  if (viewport) {
+    viewport.addEventListener("resize", fitKeyboard);
+    fitKeyboard();
+  }
+
   // Pointer pixels per CSS pixel a finger moves.
   const SPEED = 2;
   // Scrolling, in 120ths of a wheel notch, per CSS pixel two fingers move.

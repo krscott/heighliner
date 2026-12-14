@@ -1,34 +1,40 @@
 :root {
   color-scheme: light dark;
-  --text: #1d1f23;
-  --muted: #5d636e;
-  --background: #f6f7f9;
-  --card: #ffffff;
-  --line: #dde0e5;
-  --link: #1f5fbf;
-  --good: #1d7a3e;
-  --busy: #1f5fbf;
-  --warn: #9a5b00;
-  --bad: #b3261e;
-  --idle: #5d636e;
-  --page-width: 60rem;
-  /* The bar's padding, 2.75rem buttons and border. */
-  --bar-height: calc(3.75rem + 1px);
+  --text: #16202e;
+  --muted: #526278;
+  --background: #eff3f8;
+  --card: #fff;
+  --line: #d7e0ec;
+  --link: #165cc3;
+  --selected: #dbe9fe;
+  --good: #11754f;
+  --warn: #925100;
+  --bad: #b62932;
+  --page-width: 68rem;
+  --bar-height: calc(3.25rem + 1px + env(safe-area-inset-top));
+  --quick-height: calc(4rem + env(safe-area-inset-bottom));
+  --keyboard: 0px;
+  --gutter: max(1rem, env(safe-area-inset-left), env(safe-area-inset-right));
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --text: #e6e8eb;
-    --muted: #a0a6b0;
-    --background: #15171a;
-    --card: #1e2125;
-    --line: #33373d;
-    --link: #7fb0ff;
-    --good: #5fcf86;
-    --busy: #7fb0ff;
-    --warn: #f0b45a;
-    --bad: #ff8a80;
-    --idle: #a0a6b0;
+    --text: #eff4fc;
+    --muted: #acbbce;
+    --background: #11171f;
+    --card: #202936;
+    --line: #354257;
+    --link: #91bfff;
+    --selected: #183967;
+    --good: #65dbad;
+    --warn: #ffc476;
+    --bad: #ff969a;
+  }
+}
+
+@media (max-height: 32rem) or (max-width: 19rem) {
+  :root {
+    --quick-height: calc(3rem + env(safe-area-inset-bottom));
   }
 }
 
@@ -43,13 +49,45 @@
 
 body {
   margin: 0;
-  font: 16px/1.5 system-ui, sans-serif;
+  font: 1rem/1.45 system-ui, sans-serif;
+  padding-bottom: var(--quick-height);
+  overflow-wrap: anywhere;
+  accent-color: var(--link);
   color: var(--text);
   background: var(--background);
 }
 
 a {
   color: var(--link);
+  text-underline-offset: 0.16em;
+}
+
+:focus-visible {
+  outline: 3px solid var(--link);
+  outline-offset: 2px;
+}
+
+:is(a, button, summary) {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+:is(a, button:enabled, summary):active {
+  filter: brightness(0.83);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :is(.keys, .dpad, .quick) :is(button, a) {
+    transition: transform 100ms ease;
+  }
+
+  :is(.keys, .dpad, .quick) :is(button:enabled, a):active {
+    transform: scale(0.94);
+  }
+}
+
+pre {
+  white-space: pre-wrap;
 }
 
 code {
@@ -60,13 +98,15 @@ code {
 /* The bar stays in view as the page scrolls, and nothing scrolls to
    under it. */
 html {
-  scroll-padding-top: 4rem;
+  scroll-padding-block: var(--bar-height) var(--quick-height);
 }
 
 header {
   position: sticky;
   top: 0;
-  z-index: 1;
+  z-index: 2;
+  flex: none;
+  padding-top: env(safe-area-inset-top);
   background: var(--card);
   border-bottom: 1px solid var(--line);
 }
@@ -74,23 +114,26 @@ header {
 header .bar {
   max-width: var(--page-width);
   margin: 0 auto;
-  padding: 0.5rem;
+  padding: 0.25rem var(--gutter);
 }
 
 main {
   max-width: var(--page-width);
   margin: 0 auto;
-  padding: 0 1rem 2rem;
+  padding: 0 var(--gutter) 1.5rem;
 }
 
 h1 {
-  font-size: 1.5rem;
+  font-size: 1.75rem;
+  letter-spacing: -0.035em;
+  line-height: 1.2;
   margin: 1.25rem 0 0.75rem;
 }
 
 h2 {
-  font-size: 1.1rem;
-  margin: 1.5rem 0 0.5rem;
+  font-size: 1rem;
+  letter-spacing: -0.01em;
+  margin: 1.25rem 0 0.5rem;
 }
 
 p {
@@ -100,22 +143,56 @@ p {
 .cards {
   list-style: none;
   padding: 0;
-  margin: 0;
-  display: grid;
-  gap: 0.75rem;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+  margin: 0.75rem 0;
+  background: var(--card);
+  border-radius: 1rem;
 }
 
 .card {
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 0.5rem;
   padding: 0.75rem 1rem;
   min-width: 0;
 }
 
+.card + .card {
+  border-top: 1px solid var(--line);
+}
+
 .card .title {
-  font-weight: 600;
+  font-weight: 650;
+}
+
+.nodes .card {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 0.5rem;
+}
+
+.nodes .title {
+  margin-right: auto;
+}
+
+.card .title > a {
+  text-decoration: none;
+}
+
+.alerts li:has(a),
+.callout.alert:has(a) {
+  position: relative;
+}
+
+.alerts a::after,
+.callout.alert a::after,
+.nodes .card:not(:has(details)) a::after,
+.replicas li > a:only-of-type::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+.nodes details {
+  width: 100%;
 }
 
 .replicas,
@@ -126,11 +203,18 @@ p {
 }
 
 .replicas li {
+  position: relative;
   padding: 0.15rem 0;
 }
 
+.replicas a {
+  display: inline-block;
+  min-height: 2.75rem;
+  padding-block: 0.625rem;
+}
+
 .paired li {
-  padding: 0.25rem 0;
+  padding: 0.65rem 0 0.25rem;
   border-top: 1px solid var(--line);
 }
 
@@ -148,14 +232,30 @@ p {
   background: var(--card);
   border: 1px solid var(--line);
   border-left: 4px solid var(--warn);
-  border-radius: 0.5rem;
-  padding: 0.5rem 1rem;
+  border-radius: 1rem;
+  padding: 0.75rem 1rem;
   margin: 0.75rem 0;
 }
 
 .alerts ul {
   margin: 0;
-  padding-left: 1.25rem;
+  list-style: none;
+  padding: 0;
+  background: var(--card);
+  border-radius: 1rem;
+  border-left: 4px solid var(--warn);
+}
+
+.alerts li {
+  padding: 0.75rem 1rem;
+}
+
+.alerts li + li {
+  border-top: 1px solid var(--line);
+}
+
+.alerts a {
+  display: block;
 }
 
 /* An alert or refusal may span lines, such as a config file's parse
@@ -171,10 +271,10 @@ p {
   display: inline-block;
   font-size: 0.8em;
   font-weight: 600;
-  padding: 0 0.5em;
-  border: 1px solid currentColor;
+  padding: 0.2em 0.65em;
+  border: none;
   border-radius: 1em;
-  white-space: nowrap;
+  background: color-mix(in srgb, currentColor 10%, transparent);
 }
 
 .good {
@@ -182,20 +282,23 @@ p {
 }
 
 .busy {
-  color: var(--busy);
+  color: var(--link);
 }
 
 .warn {
   color: var(--warn);
 }
 
-.bad {
+.bad,
+.failed,
+.confirm:has(summary.danger) :is(summary, button),
+.refusal {
   color: var(--bad);
 }
 
 .idle,
 .unknown {
-  color: var(--idle);
+  color: var(--muted);
 }
 
 dl {
@@ -203,6 +306,9 @@ dl {
   grid-template-columns: max-content 1fr;
   gap: 0.25rem 1rem;
   margin: 0.75rem 0;
+  background: var(--card);
+  padding: 1rem;
+  border-radius: 1rem;
 }
 
 dt {
@@ -222,9 +328,17 @@ textarea {
   color: var(--text);
   background: var(--card);
   border: 1px solid var(--line);
-  border-radius: 0.375rem;
-  padding: 0.3rem 0.6rem;
+  border-radius: 0.75rem;
+  padding: 0.45rem 0.75rem;
+  min-width: 0;
   max-width: 100%;
+}
+
+button,
+select,
+input:not([type="checkbox"], [type="hidden"]),
+summary {
+  min-height: 2.75rem;
 }
 
 button {
@@ -234,7 +348,10 @@ button {
 }
 
 input[type="checkbox"] {
-  padding: 0;
+  flex: none;
+  width: 1.15rem;
+  height: 1.15rem;
+  margin: 0;
 }
 
 .actions {
@@ -251,6 +368,8 @@ form.inline {
 }
 
 details summary {
+  padding-block: 0.625rem;
+  font-weight: 600;
   cursor: pointer;
   color: var(--link);
 }
@@ -262,8 +381,8 @@ details.confirm[open] {
 details.form {
   background: var(--card);
   border: 1px solid var(--line);
-  border-radius: 0.5rem;
-  padding: 0.5rem 1rem;
+  border-radius: 1rem;
+  padding: 0.2rem 1rem;
   margin: 0.75rem 0;
 }
 
@@ -288,6 +407,9 @@ label.check {
 
 form.stack button {
   justify-self: start;
+  background: var(--link);
+  border: none;
+  color: var(--card);
 }
 
 .inline-list {
@@ -306,7 +428,7 @@ form.stack button {
   display: flex;
   flex-direction: column;
   height: 100vh;
-  height: 100dvh;
+  height: calc(100dvh - var(--keyboard));
   overflow: hidden;
   overscroll-behavior: none;
 }
@@ -330,7 +452,7 @@ form.stack button {
   width: 100%;
   max-width: var(--page-width);
   margin: 0 auto;
-  padding: 0.5rem;
+  padding: 0.625rem var(--gutter);
 }
 
 /* The bar atop every page, as tall as its buttons. */
@@ -353,6 +475,7 @@ form.stack button {
   gap: 0.25rem;
   min-width: 0;
   padding: 0.15rem 0.25rem;
+  min-height: 2.75rem;
   color: var(--text);
   background: none;
   border-color: transparent;
@@ -364,12 +487,18 @@ form.stack button {
   white-space: nowrap;
 }
 
-.bar .peripherals {
+.quick {
+  display: flex;
+  align-items: center;
   margin-left: auto;
 }
 
-.bar .peripherals[data-unavailable] {
+.bar .quick .icon-button {
   color: var(--muted);
+}
+
+.bar .peripherals[data-unavailable] {
+  opacity: 0.7;
 }
 
 .icon {
@@ -392,9 +521,10 @@ form.stack button {
   min-width: 2.75rem;
   min-height: 2.75rem;
   padding: 0;
-  color: var(--link);
+  color: var(--text);
   background: none;
-  border-color: transparent;
+  border: none;
+  text-decoration: none;
 }
 
 /* The logo fills less of its square than the icons do of theirs. */
@@ -403,16 +533,70 @@ form.stack button {
   height: 1.5rem;
 }
 
-@media not (min-width: 40rem) {
+@media (width < 64rem) {
   .bar .logo {
     display: none;
+  }
+
+  .bar .fullscreen {
+    margin-left: auto;
+  }
+
+  [data-overlay-keyboard] {
+    --quick-height: calc(3rem + env(safe-area-inset-bottom));
+  }
+
+  [data-overlay-keyboard] .caption {
+    display: none;
+  }
+
+  .quick {
+    position: fixed;
+    inset: auto 0 var(--keyboard);
+    height: var(--quick-height);
+    padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    border-top: 1px solid var(--line);
+    background: var(--card);
+    justify-content: center;
+  }
+
+  .bar .quick .icon-button {
+    flex: 1;
+    min-width: 0;
+    max-width: 9rem;
+    flex-direction: column;
+    gap: 0.15rem;
+    font-size: 0.6875rem;
+    font-weight: 600;
+  }
+
+  .quick .icon {
+    max-width: 100%;
+    width: 2.875rem;
+    height: 1.75rem;
+    padding-block: 0.2rem;
+    border-radius: 1rem;
+  }
+
+  .bar .quick [aria-current] {
+    color: var(--link);
+  }
+
+  .quick [aria-current] .icon {
+    background: var(--selected);
+  }
+
+  @media (max-height: 32rem) or (max-width: 19rem) {
+    .quick .caption {
+      display: none;
+    }
   }
 }
 
 /* Whether the page hears its Node's daemon: a ring while connecting, a
    dot once connected, and a cross once lost. */
 .connection {
-  color: var(--idle);
+  color: var(--muted);
 }
 
 .connection > span {
@@ -465,7 +649,7 @@ form.stack button {
     white-space: nowrap;
   }
 
-  .bar .icon-button {
+  .bar > .icon-button {
     gap: 0.35rem;
     padding: 0 0.5rem;
   }
@@ -475,26 +659,22 @@ form.stack button {
   }
 }
 
-/* The bar's menus hang from its ends, just under it. */
+/* Wide screens anchor the menus under the bar. */
 .menu {
-  inset: 4rem auto auto auto;
+  inset: var(--bar-height) auto auto auto;
   /* At the ends of the bar, however wide the screen. */
   --edge: max(0.5rem, calc((100vw - var(--page-width)) / 2 + 0.5rem));
   width: max-content;
   max-width: calc(100vw - 1rem);
-  max-height: calc(100dvh - 4rem);
+  max-height: calc(100dvh - var(--bar-height));
+  overscroll-behavior: contain;
   margin: 0;
   padding: 0.5rem 0.75rem;
   color: var(--text);
   background: var(--card);
   border: 1px solid var(--line);
-  border-radius: 0.5rem;
-  box-shadow: 0 0.25rem 1rem rgb(0 0 0 / 0.25);
-}
-
-#nodes,
-#node-switch {
-  left: var(--edge);
+  border-radius: 1rem;
+  box-shadow: 0 0.5rem 2rem rgb(0 0 0 / 0.15);
 }
 
 #nodes .reach {
@@ -503,6 +683,7 @@ form.stack button {
   height: 0.55rem;
   margin-right: 0.5rem;
   vertical-align: 0.1em;
+  flex: none;
   border-radius: 50%;
   background: currentColor;
 }
@@ -511,6 +692,7 @@ form.stack button {
   position: fixed;
   z-index: 1;
   position-anchor: --host;
+  left: var(--edge);
   left: clamp(0.5rem, anchor(left), 100% - 24.5rem);
   max-width: min(24rem, 100% - 1rem);
   overflow-wrap: anywhere;
@@ -518,42 +700,50 @@ form.stack button {
   font-weight: normal;
 }
 
-/* The Apps sidebar, down the screen's left side. */
-#apps {
-  inset: 0 auto 0 0;
-  width: min(18rem, 85vw);
-  height: 100dvh;
-  max-height: none;
-  border-width: 0 1px 0 0;
-  border-radius: 0;
-  padding: 1rem;
-}
-
-#apps::backdrop {
-  background: rgb(0 0 0 / 0.3);
+.sheet-heading {
+  display: none;
 }
 
 #apps li {
   padding: 0;
+  border: 0;
 }
 
 /* A tap on an alert count is its link's, even as the count is redrawn. */
 #apps .badge {
+  margin-left: auto;
   pointer-events: none;
 }
 
 #apps a {
   flex: 1;
   display: flex;
-  justify-content: space-between;
+  gap: 0.75rem;
   align-items: center;
-  padding: 0.75rem 0.5rem;
+  padding: 0.75rem;
   text-decoration: none;
+  color: var(--text);
+  border-radius: 0.75rem;
 }
 
-#audio,
-#peripherals {
-  right: var(--edge);
+#apps [aria-current] {
+  background: var(--selected);
+  color: var(--link);
+}
+
+#apps a:not([href^="/"]) .icon {
+  margin-left: auto;
+  color: var(--muted);
+  width: 1rem;
+}
+
+#nodes a,
+#tvs a {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-height: 2.75rem;
+  text-decoration: none;
 }
 
 .menu ul {
@@ -621,8 +811,8 @@ form.stack button {
   align-items: flex-end;
   padding: 0.5rem 0.75rem;
   background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 0.75rem;
+  border-radius: 1rem;
+  box-shadow: inset 0 0 0 1px var(--line);
   overflow: hidden;
   touch-action: none;
   user-select: none;
@@ -633,6 +823,14 @@ form.stack button {
 /* Touches on the caption are the touchpad's. */
 .touchpad .note {
   pointer-events: none;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+@media (max-height: 25rem) {
+  .touchpad .note {
+    display: none;
+  }
 }
 
 /* A row of keys, each as wide as the others. Rows shrink together when
@@ -658,7 +856,15 @@ form.stack button {
   touch-action: none;
 }
 
+.keys button,
+.dpad button {
+  color: var(--text);
+  border: none;
+}
+
 .keys button {
+  box-shadow: 0 1px 1px rgb(0 0 0 / 0.08);
+  font-size: 0.9375rem;
   padding: 0 0.25rem;
   min-width: 0;
   min-height: 0;
@@ -668,7 +874,15 @@ form.stack button {
   -webkit-user-select: none;
 }
 
-.keys button[aria-pressed="true"] {
+.keys .swap,
+.keys [data-power][aria-pressed="true"] {
+  color: var(--link);
+  background: var(--selected);
+  opacity: 1;
+}
+
+.keys [data-modifier][aria-pressed="true"],
+.dpad [data-press="ok"] {
   color: var(--card);
   background: var(--link);
 }
@@ -693,7 +907,7 @@ form.stack button {
   display: flex;
   flex-direction: column;
   width: 100%;
-  box-sizing: border-box;
+  padding-bottom: 0.625rem;
 }
 
 /* A TV's remote: its state, then rows of buttons around the arrows, then
@@ -704,7 +918,7 @@ form.stack button {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 0.5rem;
+  gap: 0.4rem;
   width: 100%;
   max-width: 26rem;
   margin: 0 auto;
@@ -718,20 +932,13 @@ form.stack button {
   min-height: 2.75rem;
   gap: 0.5rem;
   margin-top: 0.5rem;
+  color: var(--text);
+  border: none;
 }
 
 .tv-picker span {
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-#tvs {
-  inset: 7.5rem 0 auto;
-  margin-inline: auto;
-  width: min(26rem, 100% - 2rem);
-  box-sizing: border-box;
-  max-height: calc(100dvh - 8rem);
-  overflow-wrap: anywhere;
 }
 
 #tvs h2 {
@@ -740,13 +947,9 @@ form.stack button {
   margin: 0.5rem 0 0;
 }
 
-#tvs a {
-  flex: 1;
-  padding-block: 0.35rem;
-}
-
 #tvs [aria-current]::before {
-  content: "✓ ";
+  content: "✓";
+  margin-right: 0.4rem;
 }
 
 /* Always two lines tall, whatever it says or if nothing, so that the
@@ -754,6 +957,8 @@ form.stack button {
 .tv-status {
   flex: none;
   height: 3em;
+  font-size: 0.875rem;
+  color: var(--muted);
   position: relative;
 }
 
@@ -779,7 +984,7 @@ form.stack button {
 }
 
 .tv-off summary {
-  cursor: pointer;
+  padding: 0.4rem 0;
 }
 
 .tv-off[open],
@@ -809,13 +1014,11 @@ form.stack button {
   min-height: 2.75rem;
 }
 
-/* On a tall screen the rows of buttons share its height, each button
-   growing up to square: as tall as it is wide, its row's width shared by
-   its `--keys` buttons. */
+/* Share spare height between rows, up to square keys or 4.5rem. */
 .tv-remote .keys {
   --keys: 1;
-  flex: 1 1 2.75rem;
-  max-height: calc((100cqi - (var(--keys) - 1) * 0.4rem) / var(--keys));
+  flex: 1 0 2.75rem;
+  max-height: min(4.5rem, (100cqi - (var(--keys) - 1) * 0.4rem) / var(--keys));
 }
 
 .tv-remote .keys:has(> :nth-child(2)) {
@@ -835,26 +1038,34 @@ form.stack button {
   margin: 0 auto;
 }
 
-/* The arrows around OK, as on a remote, three rows of buttons growing as
-   the others do, up to square. */
+/* A circular pad, with a full third of its diameter for each key. */
 .dpad {
-  flex: 3 1 calc(3 * 3.5rem + 0.8rem);
-  max-height: 100cqi;
+  align-self: center;
+  flex: none;
+  width: min(100%, clamp(10.5rem, 30dvh, 19rem));
+  aspect-ratio: 1;
+  background: var(--card);
+  border-radius: 50%;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  grid-template-rows: repeat(3, minmax(3.5rem, 1fr));
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(3, 1fr);
   grid-template-areas:
     ". up ."
     "left ok right"
     ". down .";
-  gap: 0.4rem;
 }
 
 .dpad button {
-  min-height: 3.5rem;
-  touch-action: manipulation;
+  padding: 0;
+  min-height: 0;
+  border-radius: 50%;
+  background: transparent;
   user-select: none;
   -webkit-user-select: none;
+}
+
+.dpad button:enabled:active:not([data-press="ok"]) {
+  background: var(--selected);
 }
 
 .dpad [data-press="up"] {
@@ -888,13 +1099,7 @@ body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
   justify-content: center;
 }
 
-#inputs {
-  inset: 0;
-  margin: auto;
-  width: min(20rem, 100% - 2rem);
-}
-
-#inputs button {
+#inputs .input-list button {
   display: block;
   width: 100%;
   min-height: 2.75rem;
@@ -908,6 +1113,66 @@ body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
 
 #inputs button.unplugged {
   color: var(--muted);
+}
+
+/* Popovers use the same content, focus and dismissal behavior at either size. */
+@media (width < 64rem) {
+  .menu:popover-open {
+    pointer-events: auto;
+    scroll-padding-top: 3.75rem;
+    position: fixed;
+    inset: auto 0 var(--keyboard);
+    margin: 0 auto;
+    width: min(100%, 32rem);
+    max-width: 100%;
+    max-height: calc(100dvh - var(--bar-height) - var(--keyboard));
+    padding: 0 var(--gutter) max(1rem, env(safe-area-inset-bottom));
+    border: none;
+    border-radius: 1.5rem 1.5rem 0 0;
+  }
+
+  .menu::backdrop {
+    background: rgb(4 13 29 / 0.44);
+  }
+
+  /* A tap on the dimmed page dismisses the sheet without activating
+     the link or control behind it. */
+  body:has(.menu:popover-open) {
+    pointer-events: none;
+  }
+
+  .sheet-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--card);
+    padding: 0.5rem 0;
+    font-weight: 650;
+    font-size: 1.125rem;
+  }
+
+  .sheet-heading button {
+    display: grid;
+    place-items: center;
+    width: 2.75rem;
+    background: var(--background);
+    color: var(--text);
+    border: none;
+    border-radius: 50%;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .menu:popover-open {
+      animation: slide-up 160ms ease-out;
+    }
+
+    @keyframes slide-up {
+      from { transform: translateY(100%); }
+    }
+  }
 }
 
 /* Five keys to a row fit their labels on the narrowest phones. */
@@ -954,18 +1219,65 @@ body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
   text-decoration: none;
 }
 
-/* The sidebar and the page's content. On a narrow screen, the sidebar
-   opens over the page, so this holds only the content. */
 .page {
   display: contents;
 }
 
-/* A wide screen keeps the Apps sidebar open beside the page's content,
-   both between the bar's ends, and in view under the bar as the page
-   scrolls, and shows breadcrumbs above the content in place of the bar's
-   Back, so the bar starts with the logo on every page. bar.js counts the sidebar's alerts from the same
-   width. */
+/* Keep the breakpoint in sync with bar.js, which fetches alert counts
+   when the sidebar becomes visible. */
 @media (min-width: 64rem) {
+  :root {
+    --quick-height: 0px;
+  }
+
+  #nodes {
+    left: var(--edge);
+  }
+
+  #audio,
+  #peripherals {
+    right: var(--edge);
+  }
+
+  #audio {
+    width: 22rem;
+  }
+
+  #tvs {
+    inset: 7.5rem 0 auto;
+    margin-inline: auto;
+    width: min(26rem, 100% - 2rem);
+    box-sizing: border-box;
+    max-height: calc(100dvh - 8rem);
+    overflow-wrap: anywhere;
+  }
+
+  #inputs {
+    inset: 0;
+    margin: auto;
+    width: min(20rem, 100% - 2rem);
+  }
+
+  .cards {
+    background: transparent;
+    display: grid;
+    gap: 0.75rem;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+    align-items: start;
+  }
+
+  .cards .card {
+    background: var(--card);
+    border-radius: 1rem;
+    border: 1px solid var(--line);
+  }
+
+  .quick a.icon-button,
+  .quick [popovertarget="apps"],
+  .quick .caption {
+    display: none;
+  }
+
   .page {
     display: flex;
     width: 100%;
@@ -985,6 +1297,9 @@ body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
     flex: none;
     width: 14rem;
     height: calc(100dvh - var(--bar-height));
+    padding: 1rem 0.75rem;
+    max-height: none;
+    border: none;
     background: none;
     box-shadow: none;
   }
@@ -1005,10 +1320,6 @@ body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
   .crumbs + h1 {
     margin-top: 0.25rem;
   }
-}
-
-#audio {
-  width: 22rem;
 }
 
 #audio fieldset {
@@ -1070,4 +1381,16 @@ body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
 
 #audio .failed:empty {
   display: none;
+}
+
+@media (hover: hover) {
+  .bar .icon-button:where(:enabled, a):hover,
+  .host:hover,
+  #apps a:hover,
+  .menu li a:hover,
+  .keys button:enabled:hover,
+  .nodes .card:has(a:hover) {
+    background: var(--selected);
+    color: var(--link);
+  }
 }

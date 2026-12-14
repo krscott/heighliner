@@ -109,12 +109,17 @@ pass `--adopt`.
 
 The web UI does everything the CLI does. Open it from any of your devices,
 including a phone, at `http://<node>.<tailnet>.ts.net:7130/` or the Node's
-Tailscale IP. The short MagicDNS name isn't accepted. Its Apps sidebar
-holds Home, with the Nodes and anything needing your attention; Data, with the
-Items, Backups and Data Conflicts; Peripherals; KB/M, for Remote Input; and
-TV Remote.
+Tailscale IP. The short MagicDNS name isn't accepted. Open Apps to find Home,
+Data, Peripherals, KB/M (Remote Input) and TV Remote. Home shows the Nodes
+and anything needing your attention. Data lists Items, Backups and Data
+Conflicts.
 
-To add web apps to the sidebar, list them in the serving Node's
+On a phone, the bottom bar opens Apps, KB/M, TV Remote, Bluetooth and, when
+available, Audio. Tap a menu's Close button or outside it to dismiss it.
+The top bar switches Nodes and shows the connection. On a wide screen,
+Apps stays open in a sidebar and Bluetooth and Audio move to the top bar.
+
+To add links to other web apps, list them in the serving Node's
 [config file](#config-file). Each Node can point Jellyfin at its own server.
 Links appear alphabetically after TV Remote.
 
@@ -149,10 +154,9 @@ each Node that should take it:
 services.heighliner.remoteInput.enable = true;
 ```
 
-Then open KB/M from the Apps sidebar on that Node's UI: its touchpad and keys fill
-the screen. As on every page, the bar's menus switch to the same page on another
-Node and connect a Peripheral paired with this Node to it; on a wide screen,
-the bar names the Peripheral connected to it. The daemon types
+Then open KB/M on that Node's UI. Its touchpad and keys fill the screen.
+As on every page, you can switch to the same page on another Node and
+use Bluetooth to connect a Peripheral paired with this Node. The daemon types
 text through a US keyboard layout, so set the desktop's layout to US, and it
 types only printable ASCII. It releases every button a page held when the
 page's connection drops. The option gives only heighliner's service

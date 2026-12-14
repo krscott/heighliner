@@ -1,10 +1,6 @@
-//! The bar atop every page: Apps, which opens the Apps sidebar, or Back on
-//! a page within an app, the logo, the Node switcher, the
-//! connection's state, the Peripherals and Audio menus and Fullscreen. `ui/bar.js`
-//! works its buttons and shows the state of the connection the page's own
-//! script keeps. A wide screen keeps the sidebar open beside the page in
-//! place of Apps, and shows breadcrumbs above the page's content in place
-//! of the bar's Back.
+//! Shared navigation. A narrow screen keeps Apps, KB/M, TV and the
+//! Bluetooth and Audio menus at the bottom. A wide screen keeps Apps
+//! open beside the page and the menus in the top bar.
 
 use axum::Router;
 use axum::extract::State;
@@ -72,6 +68,18 @@ impl App {
             App::Kbm => "KB/M",
             App::Tv => "TV Remote",
         }
+    }
+
+    fn icon(self) -> Markup {
+        icon(match self {
+            App::Home => &["M3 10l9-7 9 7v11h-7v-7h-4v7H3z"],
+            App::Data => &["M3 5h7l2 3h9v12H3z"],
+            App::Peripherals => BLUETOOTH,
+            App::Kbm => {
+                &["M2 5h20v14H2zM6 9h.1m4 0h.1m4 0h.1m4 0h.1M6 12h.1m4 0h.1m4 0h.1m4 0h.1M8 15h8"]
+            }
+            App::Tv => &["M2 4h20v13H2zM8 21h8"],
+        })
     }
 
     /// The app's own page.
@@ -231,7 +239,7 @@ pub(super) fn alert(alert: &Alert) -> Markup {
 
 /// Icons, as the lines they draw on a 24-pixel square.
 const EXTERNAL: &[&str] = &["M14 4h6v6M20 4l-10 10", "M10 5H4v15h15v-6"];
-const APPS: &[&str] = &["M4 6h16", "M4 12h16", "M4 18h16"];
+const APPS: &[&str] = &["M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"];
 const BACK: &[&str] = &["M15 18l-6-6 6-6"];
 pub(super) const MENU: &[&str] = &["M6 9l6 6 6-6"];
 const SPEAKER_MUTED: &[&str] = &["M3 9h4l5-4v14l-5-4H3z", "M16 9l6 6m0-6-6 6"];
@@ -273,17 +281,26 @@ pub(super) fn icon(paths: &[&str]) -> Markup {
     }
 }
 
+/// The heading and dismiss button of a menu shown as a bottom sheet.
+pub(super) fn sheet_heading(id: &str, title: &str) -> Markup {
+    html! {
+        div.sheet-heading {
+            (title)
+            button type="button" popovertarget=(id) popovertargetaction="hide" aria-label="Close" {
+                (icon(&["M6 6l12 12M6 18L18 6"]))
+            }
+        }
+    }
+}
+
 /// The bar of the page at `place`, served by `status.node`, and its menus.
 pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
     html! {
         div.bar {
-            @match place.back() {
-                None => button #up .icon-button type="button" popovertarget="apps" title="Apps" {
-                    (icon(APPS)) span.label { "Apps" }
-                },
-                Some(back) => a #up .icon-button href=(back.href) title="Back" {
+            @if let Some(back) = place.back() {
+                a #up .icon-button href=(back.href) title="Back" {
                     (icon(BACK)) span.label { "Back" }
-                },
+                }
             }
             // Shown where the bar has room for it.
             a.logo.icon-button href=(App::Home.href()) title=(App::Home.name()) {
@@ -300,15 +317,27 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
                 span.connected { (icon(DOT)) span.label { "Connected" } }
                 span.lost { (icon(CROSS)) span.label { "Lost" } }
             }
-            button #peripherals-button .icon-button.peripherals type="button"
-                data-unavailable[here.connected.unavailable()]
-                popovertarget="peripherals" title=(here.connected.title()) {
-                (icon(BLUETOOTH))
-            }
-            button #audio-button .icon-button type="button" disabled popovertarget="audio" title="Audio" {
-                span.silent { (icon(SPEAKER_MUTED)) }
-                span.low { (icon(&["M3 9h4l5-4v14l-5-4H3z", "M16 9q3 3 0 6"])) }
-                span.high { (icon(SPEAKER)) }
+            nav.quick aria-label="Quick access" {
+                button.icon-button type="button" popovertarget="apps" title="Apps" {
+                    (icon(APPS)) span.caption { "Apps" }
+                }
+                @for (app, label) in [(App::Kbm, "KB/M"), (App::Tv, "TV")] {
+                    a.icon-button href=(app.href()) title=(app.name())
+                        aria-current=[(App::of(place.path) == app).then_some("page")] {
+                        (app.icon()) span.caption { (label) }
+                    }
+                }
+                button #peripherals-button .icon-button.peripherals type="button"
+                    data-unavailable[here.connected.unavailable()]
+                    popovertarget="peripherals" title=(here.connected.title()) {
+                    (icon(BLUETOOTH)) span.caption { "Bluetooth" }
+                }
+                button #audio-button .icon-button type="button" disabled popovertarget="audio" title="Audio" {
+                    span.silent { (icon(SPEAKER_MUTED)) }
+                    span.low { (icon(&["M3 9h4l5-4v14l-5-4H3z", "M16 9q3 3 0 6"])) }
+                    span.high { (icon(SPEAKER)) }
+                    span.caption { "Audio" }
+                }
             }
             // Shown where the browser can make the page fullscreen.
             button.icon-button.fullscreen type="button" disabled title="Fullscreen"
@@ -319,8 +348,12 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
             // Notices from the page's script.
             p.note.bar-note role="status" {}
         }
-        div #nodes .menu popover { (node_menu(status, here.port, place.path)) }
+        div #nodes .menu popover {
+            (sheet_heading("nodes", "Switch Node"))
+            (node_menu(status, here.port, place.path))
+        }
         div #audio .menu popover data-src=(api::AUDIO) {
+            (sheet_heading("audio", "Audio"))
             @for (kind, label, on, off) in [
                 ("output", "Output", SPEAKER, SPEAKER_MUTED),
                 ("input", "Input", MIC, MIC_MUTED),
@@ -342,8 +375,10 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
             p.failed role="alert" {}
         }
         div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {
-            // Without the script, which fills it.
-            p.note { a href=(PERIPHERALS) { "Peripherals" } }
+            (sheet_heading("peripherals", "Bluetooth"))
+            div.peripheral-list {
+                p.note { a href=(PERIPHERALS) { "Peripherals" } }
+            }
         }
     }
 }
@@ -365,7 +400,7 @@ pub(super) fn crumbs(place: &Place) -> Markup {
 pub(super) fn sidebar(path: &str, links: &[(String, String)]) -> Markup {
     html! {
         div #apps .menu popover data-src=(APP_MENU) {
-            // Without the script, which counts the alerts.
+            (sheet_heading("apps", "Apps"))
             (app_menu(Some(App::of(path)), &[], links))
         }
     }
@@ -385,7 +420,7 @@ fn app_menu(here: Option<App>, alerts: &[Alert], links: &[(String, String)]) -> 
                 li {
                     a href=(app.href()) aria-current=[(Some(app) == here).then_some("page")]
                         aria-label=[alerts] {
-                        (app.name())
+                        (app.icon()) (app.name())
                         @if count > 0 { " " span.badge.warn { (count) } }
                     }
                 }

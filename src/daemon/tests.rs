@@ -1512,7 +1512,7 @@ fn backups_show_how_they_went_and_their_problems() {
     );
     // An offline receiver still shows its runs and retention problems.
     let mut offline = peers[1].clone();
-    offline.presence = tailscale::Presence::Offline;
+    offline.online = Some(false);
     devices.insert(nas.clone(), &offline);
     let (offline_backups, offline_problems) =
         api::backup_status(&config, &alpha, Some(&mine), &remote, &devices, now);
@@ -1540,7 +1540,7 @@ fn backups_show_how_they_went_and_their_problems() {
         api::backup_status(&config, &alpha, Some(&unanswered), &remote, &devices, now);
     assert_eq!(waiting, offline_problems[1..]);
     let mut unknown = peers[1].clone();
-    unknown.presence = tailscale::Presence::Unknown;
+    unknown.online = None;
     devices.insert(nas.clone(), &unknown);
     assert_eq!(
         api::backup_status(&config, &alpha, Some(&mine), &remote, &devices, now).1,

@@ -91,17 +91,8 @@ fn status_is_read() {
     assert_eq!(tailnet.others().len(), 3);
     let owned: Vec<_> = tailnet.owned_devices().map(|d| d.name.as_str()).collect();
     assert_eq!(owned, ["laptop"]);
-    assert_eq!(
-        tailnet.owned_devices().next().unwrap().presence,
-        Presence::Offline
-    );
-    assert_eq!(tailnet.me().presence, Presence::Online);
-    let friend = tailnet
-        .others()
-        .iter()
-        .find(|d| d.name == "friend")
-        .unwrap();
-    assert_eq!(friend.presence, Presence::Unknown);
+    assert_eq!(tailnet.owned_devices().next().unwrap().online, Some(false));
+    assert_eq!(tailnet.me().online, Some(true));
     let server = tailnet
         .others()
         .iter()

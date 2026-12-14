@@ -54,26 +54,6 @@ impl Owner {
     }
 }
 
-/// What Tailscale reports about a device's presence on the tailnet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(from = "Option<bool>")]
-pub enum Presence {
-    Online,
-    Offline,
-    #[default]
-    Unknown,
-}
-
-impl From<Option<bool>> for Presence {
-    fn from(online: Option<bool>) -> Self {
-        match online {
-            Some(true) => Self::Online,
-            Some(false) => Self::Offline,
-            None => Self::Unknown,
-        }
-    }
-}
-
 /// A device on the tailnet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -85,7 +65,8 @@ pub struct Device {
     pub user: UserId,
     pub tagged: bool,
     pub ips: Vec<IpAddr>,
-    pub presence: Presence,
+    /// Whether Tailscale reports it online, if known.
+    pub online: Option<bool>,
     /// Whether it keeps the tailnet's network map on disk, so that after a
     /// restart it can reach the other devices before the control server
     /// answers.
@@ -367,8 +348,9 @@ struct PeerStatus {
     tags: Option<Vec<String>>,
     #[serde(rename = "TailscaleIPs")]
     tailscale_ips: Option<Vec<IpAddr>>,
-    #[serde(rename = "Online", default)]
-    presence: Presence,
+    /// Whether the device is connected to Tailscale's control plane.
+    /// A missing or null `Online` means unknown. Only `Some(false)` means offline.
+    online: Option<bool>,
     /// Its node attributes, with their values.
     cap_map: Option<BTreeMap<String, serde_json::Value>>,
 }
@@ -382,7 +364,7 @@ impl PeerStatus {
             user: self.user_id,
             tagged: is_tagged(self.tags),
             ips: self.tailscale_ips.unwrap_or_default(),
-            presence: self.presence,
+            online: self.online,
             caches_network_maps: self.cap_map.is_some_and(|attributes| {
                 attributes.contains_key("cache-network-maps")
                     && !attributes.contains_key("disable-cache-network-maps")

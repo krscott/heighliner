@@ -561,6 +561,11 @@ pub fn tv(name: &TvName) -> String {
     format!("{TVS}/{name}")
 }
 
+/// GET the TV's launchable apps, most recently launched first.
+pub fn tv_apps(name: &TvName) -> String {
+    format!("{TVS}/{name}/apps")
+}
+
 /// One of the answering Node's TVs' inputs: GET lists them, as a list of
 /// [`crate::tv::Input`].
 pub fn tv_inputs(name: &TvName) -> String {

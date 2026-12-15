@@ -1112,13 +1112,13 @@ body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
   pointer-events: none;
 }
 
-.keys [popovertarget="inputs"] {
+.tv-remote .keys [popovertarget] {
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
-#inputs .input-list button {
+.tv-choices button {
   display: block;
   width: 100%;
   min-height: 2.75rem;
@@ -1126,7 +1126,7 @@ body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
   overflow-wrap: anywhere;
 }
 
-#inputs button + button {
+.tv-choices button + button {
   margin-top: 0.4rem;
 }
 
@@ -1271,7 +1271,7 @@ body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
     overflow-wrap: anywhere;
   }
 
-  #inputs {
+  .tv-menu {
     inset: 0;
     margin: auto;
     width: min(20rem, 100% - 2rem);

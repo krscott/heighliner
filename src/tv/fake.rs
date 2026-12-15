@@ -28,6 +28,10 @@ pub(crate) struct Screen {
     /// Silent, it answers nothing, as when it loses power.
     pub silent: bool,
     pub input: String,
+    pub app: Option<String>,
+    pub refuse_apps: bool,
+    pub ignore_apps: bool,
+    pub refuse_inputs: bool,
     /// The text in the field its system keyboard is open for, if open.
     pub text: Option<String>,
     pub presses: Vec<String>,
@@ -187,6 +191,29 @@ async fn serve(
                 "ssap://com.webos.service.tvpower/power/getPowerState" => Ok(json!({
                     "state": if screen.standby { "Active Standby" } else { "Active" },
                 })),
+                "ssap://com.webos.applicationManager/listLaunchPoints" if screen.ignore_apps => {
+                    continue;
+                }
+                "ssap://com.webos.applicationManager/listLaunchPoints" if screen.refuse_apps => {
+                    Err("not supported")
+                }
+                "ssap://com.webos.applicationManager/listLaunchPoints" => {
+                    Ok(json!({ "launchPoints": [
+                    { "id": "netflix", "title": "Netflix" },
+                    { "id": "hidden", "visible": false },
+                    { "id": "hulu", "title": "Hulu" },
+                    { "id": "netflix", "title": "Netflix again" },
+                    { "title": "Missing ID" },
+                ] }))
+                }
+                "ssap://system.launcher/launch" => match payload["id"].as_str() {
+                    Some(id @ ("netflix" | "hulu")) if !screen.refuse_apps => {
+                        screen.app = Some(id.to_owned());
+                        Ok(json!({}))
+                    }
+                    _ => Err("can't launch app"),
+                },
+                "ssap://tv/getExternalInputList" if screen.refuse_inputs => Err("not supported"),
                 "ssap://tv/getExternalInputList" => Ok(json!({ "devices": [
                     { "id": "HDMI_1", "label": "HDMI 1", "connected": true },
                     { "id": "HDMI_2", "label": "Console", "connected": false },

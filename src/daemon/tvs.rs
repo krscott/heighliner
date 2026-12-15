@@ -19,7 +19,7 @@ use super::api::{Api, Refusal, rejected};
 use crate::api::{self, FleetTv, FleetTvs, Reach, Status, TvNode};
 use crate::protocol::{self, NodeTvs};
 use crate::tailscale::LocalApi;
-use crate::tv::{self, Action, Input, Tv, TvName};
+use crate::tv::{self, Action, App, Input, Tv, TvName};
 
 /// How long another Node may take to list its TVs.
 const LIST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -28,6 +28,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
     Router::new()
         .route(api::TVS, get(list::<T>))
         .route("/api/v1/tvs/{tv}", post(act::<T>))
+        .route("/api/v1/tvs/{tv}/apps", get(apps::<T>))
         .route("/api/v1/tvs/{tv}/inputs", get(inputs::<T>))
         .route(protocol::TVS_PATH, get(node_list::<T>))
         .with_state(api)
@@ -37,9 +38,11 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
 fn refusal(error: tv::Error) -> Refusal {
     use tv::Error;
     let status = match &error {
+        Error::Changed => StatusCode::CONFLICT,
         Error::TooLong => StatusCode::BAD_REQUEST,
         Error::Wake(_) => StatusCode::INTERNAL_SERVER_ERROR,
         Error::Unreachable(_)
+        | Error::Pairing(_)
         | Error::Tls(_)
         | Error::NoMac(_)
         | Error::Failed(_)
@@ -138,11 +141,15 @@ impl<T: LocalApi + Clone> Api<T> {
     /// the request is dropped.
     pub(super) async fn act_on_tv(&self, name: &str, action: Action) -> Result<(), Refusal> {
         let (name, tv) = self.own_tv(name).await?;
-        let tvs = self.tvs.clone();
-        tokio::spawn(async move { tvs.act(&name, &tv, action).await })
-            .await
-            .expect("TV actions don't panic")
-            .map_err(refusal)
+        let api = self.clone();
+        tokio::spawn(async move {
+            api.tvs
+                .act_if_declared(&name, &tv, action, || api.own_tvs().get(&name) == Some(&tv))
+                .await
+        })
+        .await
+        .expect("TV actions don't panic")
+        .map_err(refusal)
     }
 }
 
@@ -158,6 +165,14 @@ async fn act<T: LocalApi + Clone>(
     let Json(action) = action.map_err(rejected)?;
     api.act_on_tv(&tv, action).await?;
     Ok(Json(api::Done::default()))
+}
+
+async fn apps<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Path(tv): Path<String>,
+) -> Result<Json<Vec<App>>, Refusal> {
+    let (name, tv) = api.own_tv(&tv).await?;
+    api.tvs.apps(&name, &tv).await.map(Json).map_err(refusal)
 }
 
 async fn inputs<T: LocalApi + Clone>(

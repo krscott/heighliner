@@ -123,7 +123,7 @@ const PAUSE: &[&str] = &["M6 4h4v16H6z", "M14 4h4v16h-4z"];
 const FAST_FORWARD: &[&str] = &["M13 19l9-7-9-7z", "M2 19l9-7-9-7z"];
 
 /// The remote: the TV's state, power, the arrows around OK, the other
-/// buttons, its inputs, and a field to type into the TV's.
+/// buttons, apps, inputs, and a field to type into the TV's.
 fn controls(tvs: &BTreeMap<TvName, Tv>, status: &Status, requested: Option<&str>) -> Markup {
     let entry = https::entry_id(&status.node);
     html! {
@@ -161,11 +161,14 @@ fn controls(tvs: &BTreeMap<TvName, Tv>, status: &Status, requested: Option<&str>
             div.keys {
                 button type="button" data-power="on" aria-pressed="false" { "On" }
                 button type="button" data-power="off" aria-pressed="false" { "Off" }
+                button type="button" popovertarget="tv-apps" disabled { "Apps" (icon(MENU)) }
                 button type="button" popovertarget="inputs" disabled { "Input" (icon(MENU)) }
             }
-            div #inputs .menu popover aria-label="Inputs" {
-                (sheet_heading("inputs", "Inputs"))
-                div.input-list {}
+            @for (id, title) in [("tv-apps", "TV apps"), ("inputs", "Inputs")] {
+                div #(id) .menu.tv-menu popover aria-label=(title) {
+                    (sheet_heading(id, title))
+                    div.tv-choices {}
+                }
             }
             div.dpad {
                 (press("up", icon(UP), "Up"))
@@ -301,13 +304,22 @@ async fn serve<T: LocalApi + Clone>(
     let worker = {
         let (api, name, tv) = (api.clone(), name.clone(), tv.clone());
         tokio::spawn(async move {
+            let declared = || api.own_tvs().get(&name) == Some(&tv);
             while let Some(action) = queued.recv().await {
                 // One queued before the declaration changed is dropped,
                 // and the socket closes at its next check.
-                if api.own_tvs().get(&name) != Some(&tv) {
+                if !declared() {
                     continue;
                 }
-                if let Err(refused) = api.tvs.act(&name, &tv, action).await {
+                // A phone can sleep immediately after a selection. Finish it,
+                // but cancel other commands as soon as the page leaves.
+                let selection = matches!(action, Action::App { .. } | Action::Input { .. });
+                let result = tokio::select! {
+                    biased;
+                    () = refuse.closed(), if !selection => continue,
+                    result = api.tvs.act_if_declared(&name, &tv, action, declared) => result,
+                };
+                if let Err(refused) = result {
                     let message = match refused {
                         crate::tv::Error::DidNotWake(_) => {
                             "the TV didn't respond within a minute. Check its network and mobile wake settings."
@@ -364,6 +376,7 @@ async fn serve<T: LocalApi + Clone>(
                 continue;
             }
             denied = &mut revoked => {
+                worker.abort();
                 tracing::warn!(%denied, "closing a TV page whose caller is no longer authorized");
                 break;
             }
@@ -380,11 +393,7 @@ async fn serve<T: LocalApi + Clone>(
                 Err(error) => Some(format!("can't read the message: {error}")),
             },
             ws::Message::Binary(_) => Some("messages must be text".to_owned()),
-            ws::Message::Close(_) => {
-                worker.abort();
-                let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
-                return;
-            }
+            ws::Message::Close(_) => break,
             ws::Message::Ping(_) | ws::Message::Pong(_) => None,
         };
         if let Some(refused) = refused {
@@ -394,5 +403,9 @@ async fn serve<T: LocalApi + Clone>(
             }
         }
     }
-    worker.abort();
+    if !declared() {
+        worker.abort();
+    }
+    drop(refusals);
+    let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
 }

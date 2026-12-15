@@ -167,6 +167,9 @@ document.addEventListener("click", (event) => {
   if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey ||
       event.ctrlKey || event.shiftKey || event.altKey || link.target ||
       link.hasAttribute("download") || link.origin !== location.origin) return;
+  // A different Node may serve a different version of the scripts and styles.
+  const root = link.pathname.match(/^\/via\/[^/]+\//)?.[0] ?? "/";
+  if (root !== new URL("../", import.meta.url).pathname) return;
   event.preventDefault();
   if (history.state.index !== index) return;
   link.closest(":popover-open")?.hidePopover();

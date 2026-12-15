@@ -1588,3 +1588,206 @@ async fn tvs_are_controlled_through_the_api() {
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
 }
+
+#[tokio::test]
+async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
+    use crate::syncthing::test_instance::free_port;
+    use futures_util::SinkExt;
+    use openssl::{asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509::X509};
+    use tokio::net::TcpStream;
+    use tokio_native_tls::{TlsConnector, native_tls};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let peer_dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let tls_port = free_port();
+    let laptop = device("laptop", UserId::new(1), "127.0.0.1");
+    let desktop = device("desktop", laptop.user, "127.0.0.2");
+    let fake = Fake::new(laptop.clone());
+    let peer = Fake::new(desktop.clone());
+    let mut reported = desktop;
+    reported.ips.insert(0, "127.0.0.9".parse().unwrap());
+    fake.add_device(reported);
+    peer.add_device(laptop.clone());
+    let input = Arc::new(VirtualInput::recorded());
+    let destination = Daemon::open(peer, peer_dir.path(), port)
+        .await
+        .unwrap()
+        .with_remote_input(RemoteInput::Ready(input.clone()));
+    let _peer = destination.listen().await.unwrap();
+    let mut entry = Daemon::open(fake.clone(), dir.path(), port).await.unwrap();
+    let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+    let mut cert = X509::builder().unwrap();
+    cert.set_pubkey(&key).unwrap();
+    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+        .unwrap();
+    cert.set_version(2).unwrap();
+    let san = openssl::x509::extension::SubjectAlternativeName::new()
+        .dns(&laptop.dns_name)
+        .build(&cert.x509v3_context(None, None))
+        .unwrap();
+    cert.append_extension(san).unwrap();
+    cert.sign(&key, MessageDigest::sha256()).unwrap();
+    let pem = dir.path().join("server.pem");
+    let leaf = cert.build().to_pem().unwrap();
+    let wrong_key = PKey::generate_ed25519()
+        .unwrap()
+        .private_key_to_pem_pkcs8()
+        .unwrap();
+    let mismatched = [wrong_key, leaf.clone()].concat();
+    let bytes = [key.private_key_to_pem_pkcs8().unwrap(), leaf].concat();
+    let now = Asn1Time::days_from_now(0).unwrap();
+    let expired = Asn1Time::days_from_now(2).unwrap();
+    assert!(https::certificate(&mismatched, &laptop.dns_name, &now).is_err());
+    assert!(https::certificate(&bytes, "renamed.tail.ts.net", &now).is_err());
+    assert!(https::certificate(&bytes, &laptop.dns_name, &expired).is_err());
+    std::fs::write(&pem, bytes).unwrap();
+    entry.https = Some((tls_port, pem));
+    let _entry = entry.listen().await.unwrap();
+    entry.pull_round().await.unwrap();
+    destination.pull_round().await.unwrap();
+    let host = format!("{}:{tls_port}", laptop.dns_name);
+    let client = crate::cli::Client::connect(&fake, port, None)
+        .await
+        .unwrap();
+    assert_eq!(client.url().await, format!("https://{host}/"));
+    let connector = TlsConnector::from(
+        native_tls::TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap(),
+    );
+    let connect = || async {
+        let tcp = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+        connector.connect(&laptop.dns_name, tcp).await.unwrap()
+    };
+    let get = async |path: &str| {
+        let (status, body) = crate::http::get(connect().await, &host, path)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{path}: {body:?}");
+        String::from_utf8(body.to_vec()).unwrap()
+    };
+    assert_eq!(
+        crate::http::get(connect().await, "127.0.0.1:7132", "/")
+            .await
+            .unwrap()
+            .0,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    assert!(get("/").await.contains(r#"href="/via/n-desktop/""#));
+    assert!(get("/manifest.webmanifest").await.contains("standalone"));
+    assert!(
+        get("/via/n-desktop/")
+            .await
+            .contains("Connected via laptop")
+    );
+    let controls = get("/via/n-desktop/input").await;
+    for expected in [
+        r#"data-socket="/via/n-desktop/ui/input""#,
+        r#"href="/input""#,
+        r#"src="/via/n-desktop/ui/navigate.js""#,
+        "Open directly over HTTP",
+    ] {
+        assert!(controls.contains(expected), "{expected} missing");
+    }
+    let items = get("/via/n-desktop/items").await;
+    assert!(items.contains(r#"action="/via/n-desktop/ui/track""#));
+    // Only links back to the entry Node and its installation assets may
+    // escape the selected Node's prefix. In particular, never submit there.
+    for page in ["", "input", "items", "peripherals", "conflicts", "tv"] {
+        let html = get(&format!("/via/n-desktop/{page}")).await;
+        let back = if page == "tv" {
+            "/tv#available-tvs".to_owned()
+        } else {
+            format!("/{page}")
+        };
+        for attribute in ["href", "action", "src", "data-src", "data-socket"] {
+            let prefix = format!(" {attribute}=\"/");
+            for value in html.split(&prefix).skip(1) {
+                let path = format!("/{}", value.split('"').next().unwrap());
+                let shared = attribute == "href"
+                    && (path == back
+                        || matches!(path.as_str(), "/manifest.webmanifest" | "/icon-192.png"));
+                assert!(
+                    shared || path.starts_with("/via/n-desktop/"),
+                    "on {page}: {attribute}={path}"
+                );
+            }
+        }
+    }
+    let post = Request::post("/via/n-desktop/ui/track")
+        .header(header::HOST, &host)
+        .header(header::ORIGIN, format!("https://{host}"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("node=n-desktop&path=%2Fsrv%2Fphotos"))
+        .unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(connect().await))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let response = sender.send_request(post).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(
+        response.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with("/via/n-desktop/items/")
+    );
+    assert_eq!(destination.db().lock().unwrap().config().items.len(), 1);
+    assert!(entry.db().lock().unwrap().config().items.is_empty());
+    for path in [
+        "/via/n-desktop/node/hello",
+        "/via/n-desktop/api/v1/status",
+        "/via/n-missing/",
+    ] {
+        assert_eq!(
+            crate::http::get(connect().await, &host, path)
+                .await
+                .unwrap()
+                .0,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    let peer_id = destination.tailnet.me().id.clone();
+    entry
+        .remote
+        .lock()
+        .unwrap()
+        .incompatible
+        .insert(peer_id.clone(), protocol::MAJOR + 1);
+    let (status, body) = crate::http::get(connect().await, &host, "/via/n-desktop/input")
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(String::from_utf8_lossy(&body).contains(&format!("http://127.0.0.2:{port}/input")));
+    entry.remote.lock().unwrap().incompatible.remove(&peer_id);
+    let socket = async |origin: &str| {
+        let mut request = format!("wss://{host}/via/n-desktop/ui/input")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        tokio_tungstenite::client_async(request, connect().await).await
+    };
+    assert!(socket(&format!("http://{host}")).await.is_err());
+    let (mut ws, _) = socket(&format!("https://{host}")).await.unwrap();
+    ws.send(Message::text(
+        r#"{"type":"button","button":"left","down":true}"#,
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while input.take().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

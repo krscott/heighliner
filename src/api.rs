@@ -623,6 +623,9 @@ pub struct Refused {
     pub error: String,
 }
 
+/// HTTPS UI port while a certificate is available.
+pub const HTTPS_PORT: &str = "/ui/https-port";
+
 /// GET this Node's audio devices, POST an AudioAction.
 pub const AUDIO: &str = "/api/v1/audio";
 

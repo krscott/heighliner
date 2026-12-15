@@ -70,6 +70,12 @@ enum Command {
         /// pointer made with /dev/uinput, which needs write access to it.
         #[arg(long)]
         remote_input: bool,
+        /// Combined PEM key and certificate chain for the HTTPS UI.
+        #[arg(long)]
+        https_pem: Option<PathBuf>,
+        /// HTTPS UI port.
+        #[arg(long, default_value_t = 7132)]
+        https_port: u16,
         /// The port this Node serves the repositories it receives Backups
         /// in on, on each of its Tailscale addresses. Every Node must use
         /// the same port.
@@ -268,6 +274,8 @@ fn main() -> ExitCode {
             syncthing_socket,
             syncthing_api_key_file,
             remote_input,
+            https_pem,
+            https_port,
             backup_port,
             backup_password_file,
         } => daemon_config_file(config_file).and_then(|config_file| {
@@ -285,6 +293,7 @@ fn main() -> ExitCode {
                     },
                 ),
                 remote_input,
+                https: https_pem.map(|path| (https_port, path)),
                 backup_port,
                 backup_password_file,
             })
@@ -481,7 +490,7 @@ async fn run_command(
         }
         Command::Ui => match client.status().await {
             Ok(_) => {
-                let url = client.url();
+                let url = client.url().await;
                 if !open_browser(&url) {
                     println!("Open {url} in a browser.");
                 }

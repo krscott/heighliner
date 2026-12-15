@@ -276,6 +276,7 @@ pub struct Daemon<T> {
     /// This Node's Bluetooth stack, if the daemon can reach one.
     bluetooth: Option<Bluetooth>,
     remote_input: RemoteInput,
+    https: Option<(u16, PathBuf)>,
     /// This Node's part in Backups, if it takes part.
     backups: Option<Arc<Backups>>,
     tvs: Arc<Tvs>,
@@ -607,6 +608,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             home,
             bluetooth: None,
             remote_input: RemoteInput::Off,
+            https: None,
             backups: None,
             tvs: Arc::new(Tvs::open(state_dir)),
         })
@@ -710,7 +712,14 @@ impl<T: LocalApi + Clone> Daemon<T> {
     pub async fn listen(&self) -> Result<JoinSet<Infallible>, Error> {
         let authorizer = Arc::new(Authorizer::for_tailnet(self.api.clone(), &self.tailnet));
         let mut servers = JoinSet::new();
-        for ip in &self.tailnet.me().ips {
+        let me = self.tailnet.me();
+        let tls = self.https.as_ref().map(|(port, path)| {
+            (
+                *port,
+                ui::https::watch(path.clone(), me.dns_name.clone(), &mut servers),
+            )
+        });
+        for ip in &me.ips {
             let addr = SocketAddr::new(*ip, self.port);
             let listener = match TcpListener::bind(addr).await {
                 Ok(listener) => listener,
@@ -722,12 +731,40 @@ impl<T: LocalApi + Clone> Daemon<T> {
             };
             tracing::info!(%addr, "serving the Node protocol and the API");
             let api = self.api();
+            let web = ui::router(api.clone()).merge(audio::router());
+            let mut secure_port = None;
+            if let Some((port, cert)) = &tls
+                && !me.dns_name.is_empty()
+            {
+                let addr = SocketAddr::new(*ip, *port);
+                match TcpListener::bind(addr).await {
+                    Ok(listener) => {
+                        let host = format!("{}:{port}", me.dns_name.to_ascii_lowercase());
+                        let mut allowed = BTreeSet::from([host]);
+                        if *port == 443 {
+                            allowed.insert(me.dns_name.to_ascii_lowercase());
+                        }
+                        let router = auth::only_for_hosts(
+                            ui::https::router(web.clone(), api.clone()),
+                            allowed,
+                        );
+                        servers.spawn(auth::serve_with(
+                            listener,
+                            router,
+                            authorizer.clone(),
+                            auth::HEADER_TIMEOUT,
+                            Some(cert.clone()),
+                        ));
+                        secure_port = Some((*port, cert.clone()));
+                    }
+                    Err(error) => tracing::error!(%addr, %error, "can't serve the HTTPS UI"),
+                }
+            }
             let router = protocol::router(self.db.clone())
                 .merge(api::router(api.clone()))
-                .merge(audio::router())
+                .merge(ui::https::http(web, me.clone(), addr, secure_port))
                 .merge(peripherals::router(api.clone()))
-                .merge(tvs::router(api.clone()))
-                .merge(ui::router(api));
+                .merge(tvs::router(api));
             let router = auth::only_for_hosts(router, hosts(self.tailnet.me(), self.port));
             servers.spawn(auth::serve(listener, router, authorizer.clone()));
             if let Some(backups) = &self.backups {
@@ -741,7 +778,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
                 servers.spawn(auth::serve(listener, router, authorizer.clone()));
             }
         }
-        if servers.is_empty() {
+        if servers.len() == usize::from(tls.is_some()) {
             return Err(Error::NoAddress);
         }
         Ok(servers)
@@ -1239,6 +1276,7 @@ pub struct Options {
     pub syncthing: Option<SyncthingOptions>,
     /// Whether to take Remote Input, through a virtual keyboard and pointer.
     pub remote_input: bool,
+    pub https: Option<(u16, PathBuf)>,
     /// The port Nodes serve the repositories they receive Backups in on.
     pub backup_port: u16,
     /// A file holding the restic repositories' password, without which
@@ -1269,6 +1307,7 @@ pub async fn run(options: Options) -> Result<(), Error> {
         } else {
             RemoteInput::Off
         });
+    daemon.https = options.https;
     let backups = Backups::open(
         &options.state_dir,
         options.backup_port,

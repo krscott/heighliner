@@ -83,7 +83,9 @@ pub(super) async fn same_origin(request: Request, next: Next) -> Response {
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
     let ours = match (origin, host) {
-        (Some(origin), Some(host)) => origin.eq_ignore_ascii_case(&format!("http://{host}")),
+        (Some(origin), Some(host)) => {
+            origin.eq_ignore_ascii_case(&format!("{}://{host}", super::https::listener_scheme()))
+        }
         _ => false,
     };
     if ours {
@@ -122,7 +124,7 @@ async fn done<T: LocalApi + Clone>(
     back: String,
 ) -> Response {
     match result {
-        Ok(()) => Redirect::to(&back).into_response(),
+        Ok(()) => Redirect::to(&super::local(back)).into_response(),
         Err(Refusal(code, message)) => {
             let status = api.status().await;
             let main = html! {
@@ -193,7 +195,7 @@ async fn track<T: LocalApi + Clone>(
     }
     .await;
     match tracked {
-        Ok(id) => Redirect::to(&item_href(id)).into_response(),
+        Ok(id) => Redirect::to(&super::local(item_href(id))).into_response(),
         Err(refused) => done(&api, "track it", Err(refused), ITEMS.to_owned()).await,
     }
 }

@@ -7,7 +7,7 @@ the one whose session is on the screen, such as a media Node that logs in a
 separate user automatically, and uinput works whoever owns the screen, at the
 login screen too, and whatever the compositor.
 
-The Remote Input page is served by the Node it controls, and other Nodes'
+Over HTTP, the Remote Input page is served by the Node it controls, and other Nodes'
 pages link to it, as they do for Data Conflicts. Input goes straight from the
 browser to that Node over one connection.
 

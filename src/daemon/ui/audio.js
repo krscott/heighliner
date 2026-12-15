@@ -1,5 +1,5 @@
 // The current Node's audio session can appear or disappear after login.
-(() => {
+function audio(signal) {
   const button = document.getElementById("audio-button");
   const menu = document.getElementById("audio");
   const error = menu.querySelector(".failed");
@@ -105,7 +105,7 @@
 
   async function refresh() {
     clearTimeout(timer);
-    if (edits.length || document.hidden) return;
+    if (signal.aborted || edits.length || document.hidden) return;
     reading?.abort();
     const controller = reading = new AbortController();
     try {
@@ -137,7 +137,7 @@
     if (edits.length > 1) return;
     reading?.abort();
     error.textContent = "";
-    while (edits.length) {
+    while (edits.length && !signal.aborted) {
       try {
         const response = await fetch(menu.dataset.src, {
           method: "POST",
@@ -160,6 +160,10 @@
     if (open()) error.textContent = "";
     refresh();
   });
-  document.addEventListener("visibilitychange", refresh);
+  document.addEventListener("visibilitychange", refresh, { signal });
+  signal.addEventListener("abort", () => {
+    clearTimeout(timer);
+    reading?.abort();
+  });
   refresh();
-})();
+}

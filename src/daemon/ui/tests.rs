@@ -53,6 +53,23 @@ async fn get_page(daemon: &Daemon<Fake>, path: &str) -> (StatusCode, header::Hea
 }
 
 #[tokio::test]
+async fn navigation_can_load_every_page_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = daemon(dir.path()).await;
+    let (code, _, script) = get_page(&daemon, "/ui/navigate.js").await;
+    assert_eq!(code, StatusCode::OK);
+    for name in ["bar", "live", "input", "tv"] {
+        assert!(script.contains(&format!(r#"from "./{name}.js""#)));
+        let (code, headers, _) = get_page(&daemon, &format!("/ui/{name}.js")).await;
+        assert_eq!(code, StatusCode::OK, "{name}");
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+    }
+}
+
+#[tokio::test]
 async fn home_shows_the_nodes_and_data_the_items() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
@@ -67,10 +84,10 @@ async fn home_shows_the_nodes_and_data_the_items() {
         "Allow icons.js with 'sha256-{hash}'"
     );
     assert!(home.contains(&format!(
-        ">{icons}</script><script src=\"/ui/bar.js\" defer>"
+        ">{icons}</script><script type=\"module\" src=\"/ui/navigate.js\">"
     )));
     assert!(home.contains("this Node"), "{home}");
-    assert!(home.contains("<script src=\"/ui/live.js\" defer>"));
+    assert!(home.contains("<noscript><meta http-equiv=\"refresh\""));
     assert!(home.contains("<body data-kind=\"live\">"), "{home}");
     assert!(home.contains(r#"disabled popovertarget="audio""#));
     assert!(home.contains(api::AUDIO));
@@ -87,7 +104,7 @@ async fn home_shows_the_nodes_and_data_the_items() {
     assert!(data.contains("&lt;b&gt;docs&lt;/b&gt;"), "{data}");
     assert!(data.contains(&format!("href=\"/items/{ITEM}\"")));
     assert!(data.contains("not confirmed fully replicated"));
-    assert!(data.contains("<script src=\"/ui/live.js\" defer>"));
+    assert!(data.contains("<noscript><meta http-equiv=\"refresh\""));
 }
 
 #[test]
@@ -1034,7 +1051,7 @@ async fn the_peripherals_page_moves_and_names_them() {
     );
     assert!(body.contains("already paired with laptop"), "{body}");
     // It stays as it is, rather than fetching the form's address again.
-    assert!(!body.contains("live.js"), "{body}");
+    assert!(body.contains(r#"<body data-kind="outcome">"#), "{body}");
 }
 
 #[tokio::test]
@@ -1046,12 +1063,12 @@ async fn the_kbm_page_says_why_a_node_takes_none() {
     assert!(!body.contains("<span class=\"app\">"), "{body}");
     assert!(body.contains("Remote Input is off on this Node"), "{body}");
     assert!(body.contains("services.heighliner.remoteInput.enable"));
-    assert!(!body.contains("input.js"), "{body}");
+    assert!(body.contains(r#"<body data-kind="live">"#), "{body}");
 
     let daemon = daemon.with_remote_input(RemoteInput::Failed("can't open /dev/uinput".into()));
     let (_, _, body) = get_page(&daemon, input::PAGE).await;
     assert!(body.contains("can't open /dev/uinput"), "{body}");
-    assert!(!body.contains("input.js"), "{body}");
+    assert!(body.contains(r#"<body data-kind="live">"#), "{body}");
     assert!(!body.contains("touchpad"), "{body}");
 }
 
@@ -1072,8 +1089,7 @@ async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
     assert_eq!(code, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_SECURITY_POLICY], POLICY);
     assert!(controls.contains("data-socket=\"/ui/input\""), "{controls}");
-    assert!(controls.contains("<script src=\"/ui/input.js\" defer>"));
-    assert!(controls.contains("<script src=\"/ui/bar.js\" defer>"));
+    assert!(controls.contains("<script type=\"module\" src=\"/ui/navigate.js\">"));
     assert!(controls.contains("class=\"touchpad\""), "{controls}");
     assert!(controls.contains("interactive-widget=resizes-content"));
     assert!(controls.contains(r#"title="KB/M" aria-current="page""#));
@@ -1094,7 +1110,7 @@ async fn the_kbm_page_opens_on_the_controls_whose_bar_has_peripherals() {
         controls.contains(&format!("data-src=\"{}\"", bar::PERIPHERAL_MENU)),
         "{controls}"
     );
-    for cruft in ["live.js", "Q20 Work"] {
+    for cruft in ["http-equiv=\"refresh\"", "Q20 Work"] {
         assert!(!controls.contains(cruft), "{cruft}: {controls}");
     }
 
@@ -1358,7 +1374,7 @@ async fn the_tv_remote_opens_with_a_picker_or_says_how_to_declare_a_tv() {
     assert!(menu.contains("popover"), "{menu}");
     assert!(remote.contains("<body data-kind=\"remote\">"), "{remote}");
     assert!(
-        remote.contains("<script src=\"/ui/tv.js\" defer>"),
+        remote.contains("<script type=\"module\" src=\"/ui/navigate.js\">"),
         "{remote}"
     );
     assert!(

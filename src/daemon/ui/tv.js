@@ -2,8 +2,7 @@
 // this Node's daemon over a WebSocket, as actions like the API's, and shows
 // how the daemon's connection to the TV stands, which the daemon says
 // whenever it changes.
-"use strict";
-(() => {
+export function tv(signal, check) {
   // Only follow links supplied by this Node, even if storage is stale.
   const remote = document.querySelector(".tv-remote");
   let saved;
@@ -44,7 +43,7 @@
   // Consume the automatic switch once, keeping bookmarks and reloads quiet.
   const from = new URLSearchParams(location.hash.slice(1)).get("switched-from");
   if (location.pathname !== selected.pathname || from) {
-    history.replaceState(null, "", selected.pathname);
+    history.replaceState(history.state, "", selected.pathname);
   }
   const switched = document.getElementById("node-switch");
   if (from) {
@@ -52,8 +51,9 @@
     switched.hidden = false;
     const dismiss = () => switched.remove();
     switched.addEventListener("click", dismiss);
-    window.addEventListener("pagehide", dismiss, { once: true });
-    setTimeout(dismiss, NOTICE_MS);
+    window.addEventListener("pagehide", dismiss, { once: true, signal });
+    const timer = setTimeout(dismiss, NOTICE_MS);
+    signal.addEventListener("abort", () => clearTimeout(timer));
   }
   remember(selected);
 
@@ -66,7 +66,7 @@
     loading = true;
     others.textContent = "Asking the other Nodes…";
     try {
-      const response = await fetch(others.dataset.src);
+      const response = await fetch(others.dataset.src, { signal });
       if (!response.ok) {
         throw new Error();
       }
@@ -182,8 +182,8 @@
     if (!said.contains(event.target)) {
       said.classList.remove("open");
     }
-  });
-  window.addEventListener("resize", fit);
+  }, { signal });
+  window.addEventListener("resize", fit, { signal });
 
   function fillInputs(list) {
     inputList.replaceChildren(
@@ -217,7 +217,7 @@
       // What was typed while disconnected never arrived.
       forget();
       show("connected", "Connected");
-    });
+    }, { signal });
     opened.addEventListener("message", (event) => {
       if (socket !== opened) {
         return;
@@ -236,7 +236,7 @@
       } catch {
         // Not an answer this page knows.
       }
-    });
+    }, { signal });
     opened.addEventListener("close", () => {
       if (socket !== opened) {
         return;
@@ -248,33 +248,16 @@
       // Refused outright, as when the TV is no longer declared, the page
       // may say why instead.
       if (!connected) {
-        reloadIfChanged();
+        check();
       }
-    });
+    }, { signal });
   }
 
-  // Whether the page is being checked, one check at a time.
-  let checking = false;
-
-  // Loads the page afresh if it is now another kind, such as one saying
-  // this Node no longer declares the TV.
-  async function reloadIfChanged() {
-    if (checking) {
-      return;
-    }
-    checking = true;
-    try {
-      const response = await fetch(location.href);
-      const page = new DOMParser().parseFromString(await response.text(), "text/html");
-      if (page.body.dataset.kind !== document.body.dataset.kind) {
-        location.reload();
-      }
-    } catch {
-      // The daemon can't be reached; it is checked at the next refusal.
-    } finally {
-      checking = false;
-    }
-  }
+  signal.addEventListener("abort", () => {
+    clearTimeout(retry);
+    clearTimeout(noticed);
+    socket?.close();
+  });
 
   // A hidden page closes its connection, so the daemon can let go of the
   // TV while the phone sleeps, and connects again when it is shown.
@@ -288,7 +271,7 @@
       show("connecting", "Connecting");
       connect();
     }
-  });
+  }, { signal });
 
   function send(action) {
     if (socket?.readyState === WebSocket.OPEN) {
@@ -326,7 +309,7 @@
     // Rather than scroll the page.
     event.preventDefault();
     send({ action: "press", buttons: [pressed] });
-  });
+  }, { signal });
   for (const button of power) {
     button.addEventListener("click", () => {
       // Block a second tap before the Node reports the wake attempt.
@@ -386,4 +369,4 @@
   showTv({ state: "connecting" });
   show("connecting", "Connecting");
   connect();
-})();
+}

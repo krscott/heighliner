@@ -2,8 +2,7 @@
 // typing into messages for this Node's virtual keyboard and pointer, sent
 // over a WebSocket. Keys are pressed and released within one message; the
 // daemon releases any button a page held when its connection closes.
-"use strict";
-(() => {
+export function input(signal, check) {
   const remote = document.querySelector(".remote[data-socket]");
   if (!remote) {
     return;
@@ -25,8 +24,8 @@
     document.body.toggleAttribute("data-overlay-keyboard", covered > 1);
   }
   if (viewport) {
-    viewport.addEventListener("resize", fitKeyboard);
-    viewport.addEventListener("scroll", fitKeyboard);
+    viewport.addEventListener("resize", fitKeyboard, { signal });
+    viewport.addEventListener("scroll", fitKeyboard, { signal });
     fitKeyboard();
   }
 
@@ -86,7 +85,7 @@
       forget();
       held.clear();
       show("connected", "Connected");
-    });
+    }, { signal });
     opened.addEventListener("message", (event) => {
       try {
         const answer = JSON.parse(event.data);
@@ -97,7 +96,7 @@
       } catch {
         // Not an answer this page knows.
       }
-    });
+    }, { signal });
     opened.addEventListener("close", () => {
       if (socket !== opened) {
         return;
@@ -108,33 +107,18 @@
       // Refused outright, as when Remote Input is now off, the page may say
       // why instead.
       if (!connected) {
-        reloadIfChanged();
+        check();
       }
-    });
+    }, { signal });
   }
 
-  // Whether the page is being checked, one check at a time.
-  let checking = false;
-
-  // Loads the page afresh if it is now another kind, such as one saying
-  // why this Node takes no Remote Input.
-  async function reloadIfChanged() {
-    if (checking) {
-      return;
-    }
-    checking = true;
-    try {
-      const response = await fetch(location.href);
-      const page = new DOMParser().parseFromString(await response.text(), "text/html");
-      if (response.ok && page.body.dataset.kind !== document.body.dataset.kind) {
-        location.reload();
-      }
-    } catch {
-      // The daemon can't be reached; it is checked at the next refusal.
-    } finally {
-      checking = false;
-    }
-  }
+  signal.addEventListener("abort", () => {
+    clearTimeout(retry);
+    clearTimeout(noticed);
+    clearTimeout(waiting);
+    cancelAnimationFrame(frame);
+    socket?.close();
+  });
 
   // A hidden page closes its connection, so nothing stays held while the
   // phone sleeps, and connects again when it is shown.
@@ -147,7 +131,7 @@
       show("connecting", "Connecting");
       connect();
     }
-  });
+  }, { signal });
 
   function send(message) {
     if (socket?.readyState === WebSocket.OPEN) {
@@ -554,4 +538,4 @@
 
   show("connecting", "Connecting");
   connect();
-})();
+}

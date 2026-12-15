@@ -5,8 +5,9 @@
 // wide screen keeps it open, as the page loads or the screen widens. On a
 // live page, the page's script fetches the page again, and the bar takes
 // its own part.
-"use strict";
-(() => {
+export function bar(signal) {
+  if (typeof audio === "function") audio(signal);
+
   // Keep wheel input from changing volume or a focused number field.
   function preventWheel(event) {
     if (event.target.matches(':focus, [type="range"]')) event.preventDefault();
@@ -17,7 +18,7 @@
     }
   }
   protectFields();
-  document.addEventListener("refetched", protectFields);
+  document.addEventListener("refetched", protectFields, { signal });
 
   const connection = document.querySelector(".bar .connection");
   document.addEventListener("connection", (event) => {
@@ -26,7 +27,7 @@
     connection.dataset.state = state;
     connection.title = text;
     connection.setAttribute("aria-label", text);
-  });
+  }, { signal });
 
   // Has the Peripherals button name what `from`, a copy of it or the
   // menu's note of it, names: the Peripherals connected to this Node.
@@ -56,11 +57,12 @@
     }
   }
 
-  document.addEventListener("refetched", (event) => swapBar(event.detail));
+  document.addEventListener("refetched", (event) => swapBar(event.detail), { signal });
 
   const fullscreen = document.querySelector(".fullscreen");
   if (document.fullscreenEnabled) {
     fullscreen.disabled = false;
+    fullscreen.setAttribute("aria-pressed", String(!!document.fullscreenElement));
     fullscreen.addEventListener("click", () => {
       if (document.fullscreenElement) {
         document.exitFullscreen();
@@ -70,7 +72,7 @@
     });
     document.addEventListener("fullscreenchange", () => {
       fullscreen.setAttribute("aria-pressed", String(document.fullscreenElement !== null));
-    });
+    }, { signal });
   }
 
   // The Apps sidebar, which shows its apps without their alerts until a
@@ -82,7 +84,7 @@
   async function countAlerts() {
     const fetched = ++appFetches;
     try {
-      const response = await fetch(apps.dataset.src);
+      const response = await fetch(apps.dataset.src, { signal });
       const text = await response.text();
       if (response.ok && fetched === appFetches) {
         const counted = new DOMParser().parseFromString(text, "text/html");
@@ -121,7 +123,7 @@
     }
   }
   keep();
-  kept.addEventListener("change", keep);
+  kept.addEventListener("change", keep, { signal });
 
   // The Peripherals menu, fetched afresh each time it opens. Connecting one
   // posts its form in the background, so the page stays as it is, then
@@ -148,16 +150,6 @@
     return said;
   }
 
-  // What the daemon's page, or plain text, in `text` says went wrong.
-  function trouble(text) {
-    const page = new DOMParser().parseFromString(text, "text/html");
-    const heading = page.querySelector("main h1")?.textContent.trim();
-    const details = [...page.querySelectorAll("main > .callout, main > ul > li")]
-      .map((element) => element.textContent.trim())
-      .join(" ");
-    return [heading, details].filter(Boolean).join(": ") || page.body.textContent.trim();
-  }
-
   // Fills the menu with this Node's Peripherals, under what went wrong
   // connecting one, if anything did, and has the bar name the ones
   // connected as the menu just read them, on a page without live updates.
@@ -165,12 +157,13 @@
   async function list() {
     let shown;
     try {
-      const response = await fetch(peripherals.dataset.src);
+      const response = await fetch(peripherals.dataset.src, { signal });
       const text = await response.text();
       shown = response.ok ? text : null;
     } catch {
       shown = null;
     }
+    if (signal.aborted) return;
     busy = false;
     if (shown === null) {
       listBody.replaceChildren(paragraph("note", "Couldn't list this Node's Peripherals."));
@@ -223,13 +216,23 @@
     try {
       const response = await fetch(action, { method: "POST", body, redirect: "manual" });
       if (response.type !== "opaqueredirect") {
-        failed = trouble(await response.text()) || `The daemon answered ${response.status}.`;
+        const page = new DOMParser().parseFromString(await response.text(), "text/html");
+        failed = trouble(page) || `The daemon answered ${response.status}.`;
       }
     } catch {
       failed = "Couldn't reach this Node's daemon.";
     }
     // Even if closed by now, so the bar names what is connected on pages
     // without live updates, such as KB/M's, which learn it no other way.
-    list();
+    if (!signal.aborted) list();
   });
-})();
+}
+
+// What the daemon's page, or plain text, in `page` says went wrong.
+export function trouble(page) {
+  const heading = page.querySelector("main h1")?.textContent.trim();
+  const details = [...page.querySelectorAll("main > .callout, main > ul > li")]
+    .map((element) => element.textContent.trim())
+    .join(" ");
+  return [heading, details].filter(Boolean).join(": ") || page.body.textContent.trim();
+}

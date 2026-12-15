@@ -2,8 +2,8 @@
 // page is fetched again and its main content swapped in, the bar told to
 // take its part, and the bar shows whether the daemon can be heard.
 // Without this script, pages refresh on a timer instead.
-"use strict";
-(() => {
+export function live(signal, refresh) {
+  const url = location.href;
   let fetching = false;
   let again = false;
 
@@ -56,14 +56,15 @@
     let shown = false;
     try {
       // A page that is gone answers with one saying so, which is shown too.
-      const response = await fetch(location.href);
+      const response = await fetch(url, { signal });
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      if (signal.aborted || document.body.hasAttribute("data-navigating")) return;
       const next = page.querySelector("main");
       const main = document.querySelector("main");
       // The page became another kind, such as KB/M's controls once Remote
       // Input is on, which is loaded afresh.
       if (response.ok && page.body.dataset.kind !== document.body.dataset.kind) {
-        location.reload();
+        refresh(page);
         return;
       }
       if (next && main) {
@@ -92,6 +93,7 @@
       fetching = false;
     }
     // Whether the daemon is heard is the events' to say, once they are.
+    if (signal.aborted) return;
     if (!shown) {
       lost();
     } else if (events.readyState === EventSource.OPEN) {
@@ -104,8 +106,9 @@
   }
 
   const events = new EventSource("/ui/events");
+  signal.addEventListener("abort", () => events.close());
   let opened = false;
-  events.addEventListener("changed", update);
+  events.addEventListener("changed", update, { signal });
   events.addEventListener("open", () => {
     // Catch up on what changed while disconnected.
     if (opened) {
@@ -114,7 +117,7 @@
       show("connected", "Live");
     }
     opened = true;
-  });
-  events.addEventListener("error", lost);
+  }, { signal });
+  events.addEventListener("error", lost, { signal });
   show("connecting", "Connecting");
-})();
+}

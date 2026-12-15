@@ -143,6 +143,19 @@ in
       '';
     };
 
+    https = {
+      enable = lib.mkEnableOption ''
+        the installable HTTPS UI and forwarding to other Fleet Nodes.
+        Requests a Tailscale certificate at startup, permanently publishing
+        this Node's full DNS name in public certificate transparency logs
+      '';
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 7132;
+        description = "Port for the HTTPS UI on this Node's Tailscale addresses.";
+      };
+    };
+
     configFile = lib.mkOption {
       type = lib.types.nullOr (lib.types.strMatching "/.+");
       default = null;
@@ -236,6 +249,16 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion =
+          !cfg.https.enable
+          || !(builtins.elem cfg.https.port [
+            cfg.port
+            cfg.backups.port
+            syncthingPort
+          ]);
+        message = "services.heighliner.https.port must be distinct from the HTTP, Backup and Syncthing ports.";
+      }
+      {
         assertion = config.services.tailscale.enable;
         message = "services.heighliner needs services.tailscale.enable: Nodes only reach each other over Tailscale.";
       }
@@ -258,7 +281,48 @@ in
       cfg.port
       cfg.backups.port
       syncthingPort
-    ];
+    ]
+    ++ lib.optional cfg.https.enable cfg.https.port;
+
+    # Only the daemon gets the supplementary group. Keep the key outside
+    # user-writable directories and replace the key and chain together.
+    users.groups.heighliner-https = lib.mkIf cfg.https.enable { };
+    systemd.services.heighliner-certificate = lib.mkIf cfg.https.enable {
+      description = "Renew Heighliner's Tailscale certificate";
+      after = [ "tailscaled.service" ];
+      wants = [ "tailscaled.service" ];
+      wantedBy = [ "multi-user.target" ];
+      path = [
+        config.services.tailscale.package
+        pkgs.jq
+        pkgs.openssl
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        Group = "heighliner-https";
+        RuntimeDirectory = "heighliner-https";
+        RuntimeDirectoryMode = "0750";
+        RuntimeDirectoryPreserve = "yes";
+        UMask = "0077";
+        Restart = "on-failure";
+        RestartSec = "5min";
+        TimeoutStartSec = "3min";
+      };
+      script = ''
+        set -euo pipefail
+        cd "$RUNTIME_DIRECTORY"
+        name=$(tailscale status --json | jq -er '.Self.DNSName | rtrimstr(".") | select(length > 0)')
+        tailscale cert --min-validity=168h --cert-file=chain --key-file=key "$name"
+        openssl pkey -in key -out next.pem
+        cat chain >> next.pem
+        chmod 0640 next.pem
+        mv -f next.pem server.pem
+      '';
+    };
+    systemd.timers.heighliner-certificate = lib.mkIf cfg.https.enable {
+      wantedBy = [ "timers.target" ];
+      timerConfig.OnCalendar = "daily";
+    };
 
     systemd.services.heighliner-syncthing = {
       description = "Syncthing, driven by heighliner";
@@ -365,13 +429,21 @@ in
               "--backup-password-file"
               cfg.backups.passwordFile
             ]
+            ++ lib.optionals cfg.https.enable [
+              "--https-pem"
+              "/run/heighliner-https/server.pem"
+              "--https-port"
+              cfg.https.port
+            ]
             ++ lib.optional cfg.remoteInput.enable "--remote-input"
           )
         );
         # /dev/uinput is the daemon's alone; the user's own sessions don't
         # get it.
         SupplementaryGroups =
-          lib.optional cfg.remoteInput.enable "uinput" ++ lib.optional cfg.audio.enable "heighliner-audio";
+          lib.optional cfg.remoteInput.enable "uinput"
+          ++ lib.optional cfg.audio.enable "heighliner-audio"
+          ++ lib.optional cfg.https.enable "heighliner-https";
         # TVs, on the LAN, and Wake-on-LAN's broadcast, for the daemon only.
         IPAddressAllow =
           service.IPAddressAllow ++ cfg.tvNetworks ++ lib.optional (cfg.tvNetworks != [ ]) "255.255.255.255";

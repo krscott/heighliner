@@ -3,6 +3,7 @@
 //! open beside the page and the menus in the top bar. Breadcrumbs
 //! replace Back on wide screens.
 
+use super::local;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
@@ -232,7 +233,7 @@ fn conflict_alerts(conflicts: &api::Conflicts) -> Vec<Alert> {
 pub(super) fn alert(alert: &Alert) -> Markup {
     html! {
         @match alert.href {
-            Some(href) => a href=(href) { (alert.text) },
+            Some(href) => a href=(local(href)) { (alert.text) },
             None => (alert.text),
         }
     }
@@ -299,16 +300,19 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
     html! {
         div.bar {
             @if let Some(back) = place.back() {
-                a #up .icon-button href=(back.href) title="Back" {
+                a #up .icon-button href=(local(&back.href)) title="Back" {
                     (icon(BACK)) span.label { "Back" }
                 }
             }
             // On narrow screens Back takes the logo's place within an app.
-            a.logo.icon-button href=(App::Home.href()) title=(App::Home.name()) {
-                img src=(LOGO) alt="";
+            a.logo.icon-button href=(local(App::Home.href())) title=(App::Home.name()) {
+                img src=(local(LOGO)) alt="";
             }
             button.host type="button" popovertarget="nodes" title="Switch Node" {
                 span { (node_name(status, &status.node)) }
+                @if super::https::forwarded() {
+                    span title="Forwarded" aria-label="Forwarded" { "⇄" }
+                }
                 (icon(MENU))
             }
             // Shown once the page's script starts keeping its connection.
@@ -323,7 +327,7 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
                     (icon(APPS)) span.caption { "Apps" }
                 }
                 @for (app, label) in [(App::Kbm, "KB/M"), (App::Tv, "TV")] {
-                    a.icon-button href=(app.href()) title=(app.name())
+                    a.icon-button href=(local(app.href())) title=(app.name())
                         aria-current=[(App::of(place.path) == app).then_some("page")] {
                         (app.icon()) span.caption { (label) }
                     }
@@ -353,9 +357,10 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
         }
         div #nodes .menu popover {
             (sheet_heading("nodes", "Switch Node"))
+            (super::https::connection(place.path))
             (node_menu(status, here.port, place.path))
         }
-        div #audio .menu popover data-src=(api::AUDIO) {
+        div #audio .menu popover data-src=(local(api::AUDIO)) {
             (sheet_heading("audio", "Audio"))
             @for (kind, label, on, off) in [
                 ("output", "Output", SPEAKER, SPEAKER_MUTED),
@@ -377,10 +382,10 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
             }
             p.failed role="alert" {}
         }
-        div #peripherals .menu popover data-src=(PERIPHERAL_MENU) {
+        div #peripherals .menu popover data-src=(local(PERIPHERAL_MENU)) {
             (sheet_heading("peripherals", "Bluetooth"))
             div.peripheral-list {
-                p.note { a href=(PERIPHERALS) { "Peripherals" } }
+                p.note { a href=(local(PERIPHERALS)) { "Peripherals" } }
             }
         }
     }
@@ -392,7 +397,7 @@ pub(super) fn crumbs(place: &Place) -> Markup {
     html! {
         @if !place.trail.is_empty() {
             nav.crumbs aria-label="Breadcrumbs" {
-                ol { @for crumb in &place.trail { li { a href=(crumb.href) { (crumb.label) } } } }
+                ol { @for crumb in &place.trail { li { a href=(local(&crumb.href)) { (crumb.label) } } } }
             }
         }
     }
@@ -402,7 +407,7 @@ pub(super) fn crumbs(place: &Place) -> Markup {
 /// wide screen keeps open beside the page.
 pub(super) fn sidebar(path: &str, links: &[(String, String)]) -> Markup {
     html! {
-        div #apps .menu popover data-src=(APP_MENU) {
+        div #apps .menu popover data-src=(local(APP_MENU)) {
             (sheet_heading("apps", "Apps"))
             (app_menu(Some(App::of(path)), &[], links))
         }
@@ -421,7 +426,7 @@ fn app_menu(here: Option<App>, alerts: &[Alert], links: &[(String, String)]) -> 
                     count => Some(format!("{}, {count} alerts", app.name())),
                 };
                 li {
-                    a href=(app.href()) aria-current=[(Some(app) == here).then_some("page")]
+                    a href=(local(app.href())) aria-current=[(Some(app) == here).then_some("page")]
                         aria-label=[alerts] {
                         (app.icon()) (app.name())
                         @if count > 0 { " " span.badge.warn { (count) } }
@@ -539,7 +544,7 @@ pub(super) fn peripheral_menu_contents(view: &Peripherals, me: &NodeId) -> Marku
                 }
             }
         }
-        p.note { a href=(PERIPHERALS) { "Manage" } }
+        p.note { a href=(local(PERIPHERALS)) { "Manage" } }
     }
 }
 

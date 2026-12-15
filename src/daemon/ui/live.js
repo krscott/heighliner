@@ -105,7 +105,7 @@ export function live(signal, refresh) {
     }
   }
 
-  const events = new EventSource("/ui/events");
+  const events = new EventSource(new URL("events", import.meta.url));
   signal.addEventListener("abort", () => events.close());
   let opened = false;
   events.addEventListener("changed", update, { signal });

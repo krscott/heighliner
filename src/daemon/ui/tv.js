@@ -56,6 +56,8 @@ export function tv(signal, check) {
     signal.addEventListener("abort", () => clearTimeout(timer));
   }
   remember(selected);
+  const direct = document.getElementById("direct");
+  if (direct) direct.pathname = selected.pathname.slice(new URL("../", import.meta.url).pathname.length - 1);
 
   const others = document.getElementById("other-tvs");
   let loading = false;

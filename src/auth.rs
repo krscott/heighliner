@@ -156,11 +156,11 @@ pub async fn serve<T: LocalApi>(
     router: Router,
     authorizer: Arc<Authorizer<T>>,
 ) -> Infallible {
-    serve_with(listener, router, authorizer, HEADER_TIMEOUT).await
+    serve_with(listener, router, authorizer, HEADER_TIMEOUT, None).await
 }
 
 /// How long a caller has to send a request's headers.
-const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How many connections on one listener may be waiting to be authorized or
 /// being refused at once. Beyond that, new connections are closed at once,
@@ -175,11 +175,12 @@ const MAX_UNAUTHORIZED_PER_ADDRESS: usize = 8;
 /// answer.
 const REFUSE_LINGER: Duration = Duration::from_secs(1);
 
-async fn serve_with<T: LocalApi>(
+pub(crate) async fn serve_with<T: LocalApi>(
     listener: TcpListener,
     router: Router,
     authorizer: Arc<Authorizer<T>>,
     header_timeout: Duration,
+    tls: Option<tokio::sync::watch::Receiver<Option<tokio_native_tls::TlsAcceptor>>>,
 ) -> Infallible {
     let unauthorized = Arc::new(Unauthorized::default());
     let mut last_warned = None;
@@ -210,6 +211,7 @@ async fn serve_with<T: LocalApi>(
         };
         let authorizer = authorizer.clone();
         let router = router.clone();
+        let tls = tls.clone();
         connections.spawn(async move {
             match authorizer.authorize(addr).await {
                 Ok(_) => {
@@ -218,6 +220,19 @@ async fn serve_with<T: LocalApi>(
                         (authorizer, addr),
                         reauthorize,
                     ));
+                    let stream: Box<dyn Transport> = if let Some(tls) = tls {
+                        let Some(acceptor) = tls.borrow().clone() else {
+                            return;
+                        };
+                        let Ok(Ok(stream)) =
+                            tokio::time::timeout(HEADER_TIMEOUT, acceptor.accept(stream)).await
+                        else {
+                            return;
+                        };
+                        Box::new(stream)
+                    } else {
+                        Box::new(stream)
+                    };
                     let service = TowerToHyperService::new(router);
                     let connection = http1::Builder::new()
                         .timer(TokioTimer::new())
@@ -229,11 +244,15 @@ async fn serve_with<T: LocalApi>(
                         tracing::debug!(%addr, %error, "connection ended");
                     }
                 }
-                Err(denied) => refuse(stream, &denied).await,
+                Err(denied) if tls.is_none() => refuse(stream, &denied).await,
+                Err(_) => {}
             }
         });
     }
 }
+
+trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Transport for T {}
 
 /// Counts the connections waiting to be authorized or being refused, in
 /// all and per source address, so that neither many callers nor one can
@@ -520,6 +539,7 @@ mod tests {
             Router::new(),
             authorizer,
             Duration::from_millis(200),
+            None,
         ));
         let mut stream = connect_from("127.0.0.2", server).await;
         let mut rest = Vec::new();

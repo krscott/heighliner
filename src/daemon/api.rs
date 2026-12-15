@@ -1083,7 +1083,7 @@ impl<T: LocalApi + Clone> Api<T> {
         Ok(())
     }
 
-    async fn current_tailnet(&self) -> Result<Tailnet, String> {
+    pub(super) async fn current_tailnet(&self) -> Result<Tailnet, String> {
         let tailnet = self.tailscale.status().await.map_err(|e| e.to_string())?;
         if tailnet.me().id != self.me() || tailnet.owner() != self.state.owner {
             return Err("Tailscale identity changed; restart heighliner".into());

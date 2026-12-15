@@ -99,6 +99,7 @@ pub struct Client {
     addrs: Vec<SocketAddr>,
     last: AtomicUsize,
     me: NodeId,
+    dns_name: String,
     name: String,
     /// Whether the daemon is this device's.
     here: bool,
@@ -139,6 +140,7 @@ impl Client {
                 .collect(),
             last: AtomicUsize::new(0),
             me: device.id,
+            dns_name: device.dns_name,
             name: device.name,
             here,
         })
@@ -160,7 +162,15 @@ impl Client {
     }
 
     /// The daemon's web UI, at the address that last connected.
-    pub fn url(&self) -> String {
+    pub async fn url(&self) -> String {
+        let port: Result<Option<u16>, _> = self
+            .call(Method::GET, crate::api::HTTPS_PORT, None::<&()>)
+            .await;
+        if let Ok(Some(port)) = port
+            && !self.dns_name.is_empty()
+        {
+            return format!("https://{}:{port}/", self.dns_name);
+        }
         format!("http://{}/", self.addrs[self.last.load(Ordering::Relaxed)])
     }
 

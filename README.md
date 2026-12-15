@@ -42,8 +42,8 @@ Heighliner ships as a NixOS module. Add it to each Node's configuration:
 ```
 
 Heighliner and Syncthing run as `user`, and only that user's Tailscale devices
-can use them. The module opens heighliner's ports (7130, and 7131 for
-[Backups](#backups)) and Syncthing's (22000) on `tailscale0` only. See
+can use them. The module opens heighliner's ports (7130, 7131 for
+[Backups](#backups) and optionally 7132 for HTTPS) and Syncthing's (22000) on `tailscale0` only. See
 [nix/module.nix](nix/module.nix) for the other options, such as
 `retentionDays`.
 
@@ -113,6 +113,32 @@ Tailscale IP. The short MagicDNS name isn't accepted. Open Apps to find Home,
 Data, Peripherals, KB/M (Remote Input) and TV Remote. Home shows the Nodes
 and anything needing your attention. Data lists Items, Backups and Data
 Conflicts.
+
+To install Heighliner on a phone, choose a Node that stays online. Enable
+[MagicDNS and HTTPS certificates](https://tailscale.com/docs/how-to/set-up-https-certificates)
+in Tailscale and set `services.heighliner.https.enable = true;` on that Node.
+**This requests a certificate at startup and permanently publishes that
+Node's full DNS name in public Certificate Transparency logs.** The UI
+remains private to your devices.
+
+Open `https://<node>.<tailnet>.ts.net:7132/` and use Install or Add to Home
+Screen. The app opens Home. Use the full name on the certificate, even
+when the IP address works over HTTP. `heighliner ui` prefers HTTPS when
+available. NixOS renews the certificate automatically. If issuance fails,
+check `journalctl -u heighliner-certificate` and retry with
+`systemctl start heighliner-certificate`. HTTP and sync keep working.
+
+Over HTTPS, switching Nodes keeps the app on the original Node. A ⇄ by
+the selected Node means the original Node forwards the page and controls
+to it. Open the Node menu to see the route or open the page directly.
+Over HTTP, switching Nodes always opens the destination directly.
+
+The selected Node sees the forwarding Node as the caller. Only enable
+HTTPS if you trust the Fleet's Nodes to share one browser origin and
+want clients to use that Node's access to the others. With custom Tailscale
+grants, allow phones TCP 7132 to the HTTPS Node and allow that Node TCP
+7130 to the others. Keep TCP 7130 available from phones too if you want
+direct HTTP access.
 
 On a phone, the bottom bar opens Apps, KB/M, TV Remote, Bluetooth and, when
 available, Audio. Tap a menu's Close button or outside it to dismiss it.

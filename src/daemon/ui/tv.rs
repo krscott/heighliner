@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use super::local;
 use axum::Router;
 use axum::extract::ws::{self, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Path, State};
@@ -138,14 +139,14 @@ fn controls(tvs: &BTreeMap<TvName, Tv>, host: &str, requested: Option<&str>) -> 
                 ul {
                     @for (name, tv) in tvs {
                         li {
-                            a href=(remote_path(name))
+                            a href=(local(remote_path(name)))
                                 aria-current=[(requested == Some(name.as_str())).then_some("page")]
-                                data-socket={ "/ui/tv/" (name) } { (name) }
+                                data-socket={ (local("/ui/tv/")) (name) } { (name) }
                             span.note { (tv.address) }
                         }
                     }
                 }
-                div #other-tvs data-src=(OTHER_TVS) {}
+                div #other-tvs data-src=(local(OTHER_TVS)) {}
             }
             div.tv-status {
                 p.tv-state role="status" { "Connecting to the TV…" }
@@ -214,7 +215,7 @@ async fn remote<T: LocalApi + Clone>(
                     p { a href=(href) { "Open " (tv) " on " (view.node_name(&found.node)) } }
                 }
             }
-            p { a href=(PAGE) { "Open TV Remote" } }
+            p { a href=(local(PAGE)) { "Open TV Remote" } }
         };
         return page(
             &status,

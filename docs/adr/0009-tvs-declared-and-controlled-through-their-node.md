@@ -3,7 +3,7 @@
 A TV sits on a LAN, not on the tailnet, so a Node on that LAN talks to it on
 the UI's and CLI's behalf. Each TV is declared by name and IPv4 address, the
 family Wake-on-LAN's broadcast uses, in that Node's config file, by hand.
-Like Remote Input (ADR-0007), each TV's page is served by its Node, so the
+Over HTTP, as with Remote Input (ADR-0007), each TV's page is served by its Node, so the
 page's connection goes straight to the Node that talks to the TV. The TV
 Remote app on any Node lists the Fleet's TVs, asking each reachable Node for
 its own, and links to their pages.

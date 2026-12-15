@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::local;
 use axum::Router;
 use axum::extract::ws::{self, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, State};
@@ -84,7 +85,7 @@ fn modifier(key: &str, label: &str) -> Markup {
 /// scrolling.
 fn controls() -> Markup {
     html! {
-        section.remote data-socket=(SOCKET) data-max-text=(MAX_TEXT) {
+        section.remote data-socket=(local(SOCKET)) data-max-text=(MAX_TEXT) {
             noscript { p.callout { "Remote Input needs JavaScript." } }
             // Two views take turns: the touchpad with the keys used
             // most alongside it, and every key with room to spare.

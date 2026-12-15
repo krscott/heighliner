@@ -58,7 +58,7 @@ const LOGO: &str = "/ui/logo.svg";
 /// framed, and send forms only to it.
 const POLICY: &str = "default-src 'none'; script-src 'self' \
     'sha256-dSYZZJY3J1vGbUvdPCE+98pDbI6yDn9LFb8mwb4Lk5A='; style-src 'self'; \
-    connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; \
+    manifest-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; \
     frame-ancestors 'none'";
 
 pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
@@ -303,12 +303,16 @@ fn any_page(
                 meta name="viewport"
                     content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content";
                 title { (title) " · heighliner on " (me) }
-                link rel="icon" type="image/svg+xml" href=(LOGO);
-                link rel="stylesheet" href="/ui/style.css";
+                @if https::secure() || https::forwarded() {
+                    link rel="manifest" href="/manifest.webmanifest";
+                    link rel="apple-touch-icon" href="/icon-192.png";
+                }
+                link rel="icon" type="image/svg+xml" href=(local(LOGO));
+                link rel="stylesheet" href=(local("/ui/style.css"));
                 script data-audio[crate::daemon::audio::enabled()] {
                     (maud::PreEscaped(include_str!("ui/icons.js")))
                 }
-                script type="module" src="/ui/navigate.js" {}
+                script type="module" src=(local("/ui/navigate.js")) {}
                 @if kind == Kind::Live {
                     noscript { meta http-equiv="refresh" content=(TICK.as_secs()); }
                 }
@@ -377,7 +381,7 @@ fn node_name(status: &Status, node: &crate::model::NodeId) -> String {
 /// The web UI of `node`, if it is on the tailnet.
 fn node_url(node: &NodeStatus, port: u16) -> Option<String> {
     node.ip
-        .map(|ip| format!("http://{}/", SocketAddr::new(ip, port)))
+        .map(|ip| https::node_url(&node.node, SocketAddr::new(ip, port)))
 }
 
 /// The Nodes other than this one that haven't left the Fleet, with the
@@ -662,7 +666,7 @@ fn reach(now: Timestamp, node: &NodeStatus) -> Markup {
 /// A button that posts `fields` to `action`, one of [`actions`]' paths.
 fn button(action: &str, fields: &[(&str, &str)], label: &str) -> Markup {
     html! {
-        form.inline method="post" action=(action) {
+        form.inline method="post" action=(local(action)) {
             @for (name, value) in fields { input type="hidden" name=(name) value=(value); }
             button { (label) }
         }
@@ -710,7 +714,7 @@ fn track_form(status: &Status) -> Markup {
     html! {
         details.form {
             summary { "Track a directory" }
-            form.stack method="post" action=(actions::TRACK) {
+            form.stack method="post" action=(local(actions::TRACK)) {
                 label { "Node " (node_select(status)) }
                 label {
                     "Path "
@@ -765,7 +769,7 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                                 p.note {
                                     "Remove all this Node's Replicas and Backups from the Fleet. Files and snapshots stay. If the Node returns, its configuration applies again."
                                 }
-                                form method="post" action=(actions::FORGET) {
+                                form method="post" action=(local(actions::FORGET)) {
                                     input type="hidden" name="node" value=(node.node);
                                     label.check {
                                         input type="checkbox" name="confirm" required;
@@ -804,7 +808,7 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                 @for item in &status.items {
                     li.card {
                         p.title {
-                            a href=(item_href(item.id)) { (item.name) }
+                            a href=(local(item_href(item.id))) { (item.name) }
                             (flags(item))
                         }
                         p.note { (direction(status, item)) }
@@ -812,7 +816,7 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                         ul.replicas {
                             @for replica in &item.replicas {
                                 li {
-                                    a href=(replica_href(item.id, replica)) {
+                                    a href=(local(replica_href(item.id, replica))) {
                                         (node_name(status, &replica.node))
                                     }
                                     " " (state(now, status, replica))
@@ -878,7 +882,7 @@ async fn item<T: LocalApi + Clone>(
         @if item.inconsistent {
             p.callout {
                 "Its replicas give it different settings, or roles that don't fit together; "
-                a href=(ITEMS) { "the Data page's alerts" } " say how. Each Node uses its own settings."
+                a href=(local(ITEMS)) { "the Data page's alerts" } " say how. Each Node uses its own settings."
             }
         }
         @if item.duplicate_name {
@@ -925,7 +929,7 @@ async fn item<T: LocalApi + Clone>(
             @for replica in &item.replicas {
                 li.card {
                     p.title {
-                        a href=(replica_href(item.id, replica)) { (node_name(status, &replica.node)) }
+                        a href=(local(replica_href(item.id, replica))) { (node_name(status, &replica.node)) }
                         " " span.note { (role(replica.role)) }
                         @if replica.paused { " " span.badge.idle { "paused" } }
                         @if replica.departed { " " span.badge.idle { "departed" } }
@@ -938,7 +942,7 @@ async fn item<T: LocalApi + Clone>(
         }
         details.form {
             summary { "Add a replica" }
-            form.stack method="post" action=(actions::replicas(item.id)) {
+            form.stack method="post" action=(local(actions::replicas(item.id))) {
                 label { "Node " (node_select(status)) }
                 label {
                     "Path "
@@ -988,7 +992,7 @@ async fn replica<T: LocalApi + Clone>(
     let node = status.nodes.iter().find(|known| known.node == replica.node);
     let name = node_name(status, &replica.node);
     let main = html! {
-        h1 { a href=(item_href(item.id)) { (item.name) } " on " (name) }
+        h1 { a href=(local(item_href(item.id))) { (item.name) } " on " (name) }
         p { (state(now, status, replica)) }
         (replica_actions(item, replica, &href))
         dl {
@@ -1036,7 +1040,7 @@ fn conflict_list(now: Timestamp, listed: &api::Conflicts, back: &str) -> Markup 
             @for conflict in &listed.conflicts {
                 li.card {
                     p.title {
-                        a href=(item_href(conflict.item)) { (conflict.item_name) }
+                        a href=(local(item_href(conflict.item))) { (conflict.item_name) }
                         " " code { (conflict.path) }
                     }
                     p {
@@ -1210,6 +1214,8 @@ async fn peripherals<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response
     )
 }
 
+pub(super) mod https;
+use https::local;
 mod actions;
 mod bar;
 mod input;

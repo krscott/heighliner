@@ -294,7 +294,12 @@ async fn turning_on_one_in_standby_learns_its_mac_and_wakes_it() {
             watcher.changed().await,
             TvState::Waking | TvState::Off { .. }
         ) {}
-        assert!(!tvs.pairings.get(&f.name).macs.is_empty());
+        assert!(
+            !tvs.pairings
+                .get(&f.name, f.declared.address)
+                .macs
+                .is_empty()
+        );
         f.tv.screen().standby = false;
     };
     // Long enough for a retry to find it in standby, then on.
@@ -439,6 +444,19 @@ async fn a_changed_address_gets_a_new_connection() {
     let new = f.tvs.session(&f.name, &moved);
     assert!(!Arc::ptr_eq(&old, &new));
     assert!(Arc::ptr_eq(&new, &f.tvs.session(&f.name, &moved)));
+    assert_eq!(new.state.borrow().menus, Menus::default());
+    assert_eq!(
+        f.tvs.pairings.get(&f.name, moved.address),
+        Pairing::default()
+    );
+    assert!(f.tvs.apps(&f.name, &moved).await.is_err());
+    assert!(f.tvs.inputs(&f.name, &moved).await.is_err());
+    new.update_pairing(|pairing| pairing.key = Some("replacement".into()));
+    old.update_pairing(|pairing| pairing.key = Some("old".into()));
+    let saved = Pairings::open(f.state_dir.path()).get(&f.name, moved.address);
+    assert_eq!(saved.key.as_deref(), Some("replacement"));
+    assert!(saved.macs.is_empty());
+    assert_eq!(saved.menus, Menus::default());
 }
 
 #[tokio::test]
@@ -496,7 +514,10 @@ fn pairings_saved_after_a_failed_write() {
     // Unchanged, but not yet saved.
     pairings.update(&name, |pairing| pairing.key = Some("k".to_owned()));
     let reopened = Pairings::open(&state_dir);
-    assert_eq!(reopened.get(&name).key.as_deref(), Some("k"));
+    assert_eq!(
+        reopened.get(&name, Ipv4Addr::LOCALHOST).key.as_deref(),
+        Some("k")
+    );
 }
 
 #[tokio::test]
@@ -665,4 +686,17 @@ async fn a_selection_rechecks_the_tv_after_pairing() {
         .unwrap();
     assert!(matches!(result, Err(Error::Changed)));
     assert!(f.tv.screen().app.is_none());
+}
+
+#[tokio::test]
+async fn listing_after_power_loss_uses_the_saved_menus() {
+    let f = fixture().await;
+    f.pair().await;
+    f.tv.screen().silent = true;
+    let (apps, inputs) = tokio::join!(
+        f.tvs.apps(&f.name, &f.declared),
+        f.tvs.inputs(&f.name, &f.declared),
+    );
+    assert_eq!(apps.unwrap()[0].id, "hulu");
+    assert_eq!(inputs.unwrap()[0].connected, None);
 }

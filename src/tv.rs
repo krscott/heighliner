@@ -342,7 +342,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Changed => f.write_str("the TV declaration changed; reopen the remote"),
+            Self::Changed => {
+                f.write_str("the TV declaration changed; check the selected TV and try again")
+            }
             Self::Unreachable(why) => write!(f, "the TV is off or can't be reached: {why}"),
             Self::Pairing(why) | Self::Tls(why) => f.write_str(why),
             Self::Failed(error) => error.fmt(f),
@@ -380,6 +382,9 @@ fn sandboxed(ip: Ipv4Addr) -> String {
 /// What the daemon keeps of a TV it paired with.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Pairing {
+    /// Older records have only the TV name. Bind them on first use.
+    #[serde(default)]
+    address: Option<Ipv4Addr>,
     /// The key the TV last gave, which lets anything holding it control
     /// the TV.
     #[serde(default)]
@@ -431,12 +436,13 @@ impl Pairings {
         }
     }
 
-    fn get(&self, tv: &TvName) -> Pairing {
+    fn get(&self, tv: &TvName, ip: Ipv4Addr) -> Pairing {
         self.known
             .lock()
             .unwrap()
             .pairings
             .get(tv)
+            .filter(|p| p.address.is_none_or(|address| address == ip))
             .cloned()
             .unwrap_or_default()
     }
@@ -495,19 +501,26 @@ impl Tvs {
     /// address changed.
     fn session(&self, name: &TvName, tv: &Tv) -> Arc<Session> {
         let mut sessions = self.sessions.lock().unwrap();
-        if let Some(session) = sessions.get(name)
-            && session.ip == tv.address
-        {
-            return session.clone();
+        if let Some(session) = sessions.get(name) {
+            if session.ip == tv.address {
+                return session.clone();
+            }
+            session.replaced.store(true, Ordering::SeqCst);
         }
+        self.pairings.update(name, |p| {
+            if p.address.is_none() && p.key.is_some() {
+                p.address = Some(tv.address);
+            }
+        });
         let session = Arc::new(Session {
+            replaced: AtomicBool::new(false),
             name: name.clone(),
             ip: tv.address,
             transport: self.transport.clone(),
             pairings: self.pairings.clone(),
             state: watch::Sender::new(Connection {
                 link: Link::Idle,
-                menus: self.pairings.get(name).menus,
+                menus: self.pairings.get(name, tv.address).menus,
                 wakes: 0,
             }),
             holders: AtomicUsize::new(0),
@@ -627,38 +640,54 @@ impl Tvs {
         if !declared() {
             return Err(Error::Changed);
         }
-        if self.pairings.get(name).macs.is_empty() {
+        if self.pairings.get(name, tv.address).macs.is_empty() {
             return Err(Error::NoMac(why));
         }
         self.turn_on(name, tv).await?;
+        if !declared() {
+            return Err(Error::Changed);
+        }
         let ready = self.ready(name, tv).await?;
         declared().then_some(ready).ok_or(Error::Changed)
     }
 
-    pub async fn inputs(&self, name: &TvName, tv: &Tv) -> Result<Vec<Input>, Error> {
-        match self.ready(name, tv).await {
-            Ok((hold, client)) => {
-                let inputs = client.inputs().await.map_err(Error::Failed)?;
-                hold.0.update_menus(|m| m.inputs = Some(inputs.clone()));
-                Ok(inputs)
-            }
-            Err(error @ Error::Unreachable(_)) => {
-                self.pairings.get(name).menus.saved_inputs().ok_or(error)
-            }
-            Err(error) => Err(error),
+    /// A TV can disappear during the query. Preserve explicit refusals.
+    fn saved_menu<T>(
+        &self,
+        name: &TvName,
+        tv: &Tv,
+        error: Error,
+        menu: impl FnOnce(Menus) -> Option<T>,
+    ) -> Result<T, Error> {
+        match error {
+            Error::Unreachable(_)
+            | Error::Failed(
+                webos::Error::Closed(_) | webos::Error::Timeout(_) | webos::Error::Websocket(_),
+            ) => menu(self.pairings.get(name, tv.address).menus).ok_or(error),
+            _ => Err(error),
         }
     }
 
+    pub async fn inputs(&self, name: &TvName, tv: &Tv) -> Result<Vec<Input>, Error> {
+        let live = async {
+            let (hold, client) = self.ready(name, tv).await?;
+            let inputs = client.inputs().await.map_err(Error::Failed)?;
+            hold.0.update_menus(|m| m.inputs = Some(inputs.clone()));
+            Ok(inputs)
+        };
+        live.await
+            .or_else(|error| self.saved_menu(name, tv, error, |m| m.saved_inputs()))
+    }
+
     pub async fn apps(&self, name: &TvName, tv: &Tv) -> Result<Vec<App>, Error> {
-        match self.ready(name, tv).await {
-            Ok((hold, client)) => {
-                let apps = client.apps().await.map_err(Error::Failed)?;
-                hold.0.update_menus(|m| m.set_apps(apps));
-                Ok(hold.0.state.borrow().menus.apps.clone().unwrap_or_default())
-            }
-            Err(error @ Error::Unreachable(_)) => self.pairings.get(name).menus.apps.ok_or(error),
-            Err(error) => Err(error),
-        }
+        let live = async {
+            let (hold, client) = self.ready(name, tv).await?;
+            let apps = client.apps().await.map_err(Error::Failed)?;
+            hold.0.update_menus(|m| m.set_apps(apps));
+            Ok(hold.0.state.borrow().menus.apps.clone().unwrap_or_default())
+        };
+        live.await
+            .or_else(|error| self.saved_menu(name, tv, error, |m| m.apps))
     }
 
     /// Wakes the TV with Wake-on-LAN, then waits for it to answer. With its
@@ -666,12 +695,12 @@ impl Tvs {
     /// standby, to learn them.
     async fn turn_on(&self, name: &TvName, tv: &Tv) -> Result<(), Error> {
         let session = self.session(name, tv);
-        let mut macs = self.pairings.get(name).macs;
+        let mut macs = self.pairings.get(name, tv.address).macs;
         if macs.is_empty() {
             // Reaching it, on or in standby, learns them.
             let _hold = Hold::new(&session);
             let reached = session.client().await;
-            macs = self.pairings.get(name).macs;
+            macs = self.pairings.get(name, tv.address).macs;
             match reached {
                 Ok(_) => return Ok(()),
                 Err(Error::Unreachable(why)) if macs.is_empty() => return Err(Error::NoMac(why)),
@@ -777,6 +806,8 @@ impl Connection {
 
 /// A TV in use, and the task that connects to it.
 struct Session {
+    /// A session at the new address owns the saved pairing now.
+    replaced: AtomicBool,
     name: TvName,
     ip: Ipv4Addr,
     transport: Transport,
@@ -793,8 +824,23 @@ struct Session {
 }
 
 impl Session {
-    fn update_menus(&self, change: impl FnOnce(&mut Menus)) {
+    fn update_pairing(&self, change: impl FnOnce(&mut Pairing)) {
         self.pairings.update(&self.name, |pairing| {
+            if self.replaced.load(Ordering::SeqCst) {
+                return;
+            }
+            if pairing.address != Some(self.ip) {
+                *pairing = Pairing {
+                    address: Some(self.ip),
+                    ..Pairing::default()
+                };
+            }
+            change(pairing);
+        });
+    }
+
+    fn update_menus(&self, change: impl FnOnce(&mut Menus)) {
+        self.update_pairing(|pairing| {
             change(&mut pairing.menus);
             self.state.send_modify(|connection| {
                 connection.menus.clone_from(&pairing.menus);
@@ -980,7 +1026,7 @@ impl Session {
     /// Connects and pairs, saving what the TV gives, and makes the
     /// connection the session's.
     async fn connect(&self) -> Result<Arc<Client>, webos::Error> {
-        let key = self.pairings.get(&self.name).key;
+        let key = self.pairings.get(&self.name, self.ip).key;
         if !self.state.borrow().link.failed() {
             self.set_link(Link::Connecting);
         }
@@ -991,13 +1037,11 @@ impl Session {
         let paired =
             webos::connect(&self.transport, self.ip.into(), key.as_deref(), prompted).await?;
         let client = Arc::new(paired.client);
-        self.pairings
-            .update(&self.name, |pairing| pairing.key = Some(paired.key));
+        self.update_pairing(|pairing| pairing.key = Some(paired.key));
         // Read even in standby, so that the TV can be woken from it.
         match client.macs().await {
             Ok(macs) if !macs.is_empty() => {
-                self.pairings
-                    .update(&self.name, |pairing| pairing.macs = macs);
+                self.update_pairing(|pairing| pairing.macs = macs);
             }
             Ok(_) => {
                 tracing::warn!(tv = %self.name, "the TV gave no MAC address, so it can't be turned on")

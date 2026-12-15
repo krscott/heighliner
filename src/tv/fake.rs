@@ -30,6 +30,7 @@ pub(crate) struct Screen {
     pub input: String,
     pub app: Option<String>,
     pub refuse_apps: bool,
+    pub ignore_apps: bool,
     pub refuse_inputs: bool,
     /// The text in the field its system keyboard is open for, if open.
     pub text: Option<String>,
@@ -190,6 +191,9 @@ async fn serve(
                 "ssap://com.webos.service.tvpower/power/getPowerState" => Ok(json!({
                     "state": if screen.standby { "Active Standby" } else { "Active" },
                 })),
+                "ssap://com.webos.applicationManager/listLaunchPoints" if screen.ignore_apps => {
+                    continue;
+                }
                 "ssap://com.webos.applicationManager/listLaunchPoints" if screen.refuse_apps => {
                     Err("not supported")
                 }

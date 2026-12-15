@@ -758,10 +758,11 @@ struct Session {
 
 impl Session {
     fn update_menus(&self, change: impl FnOnce(&mut Menus)) {
-        self.state.send_modify(|connection| {
-            change(&mut connection.menus);
-            self.pairings
-                .update(&self.name, |p| p.menus.clone_from(&connection.menus));
+        self.pairings.update(&self.name, |pairing| {
+            change(&mut pairing.menus);
+            self.state.send_modify(|connection| {
+                connection.menus.clone_from(&pairing.menus);
+            });
         });
     }
 
@@ -972,18 +973,12 @@ impl Session {
         if client.in_standby().await {
             return Err(webos::Error::Closed(IN_STANDBY.to_owned()));
         }
-        let (inputs, apps) = tokio::join!(client.inputs(), client.apps());
-        self.update_menus(|menus| {
-            match inputs {
-                Ok(inputs) => menus.inputs = Some(inputs),
-                Err(error) => {
-                    menus.inputs = menus.saved_inputs();
-                    tracing::warn!(tv = %self.name, %error, "can't list the TV's inputs");
-                }
-            }
-            match apps {
-                Ok(apps) => menus.set_apps(apps),
-                Err(error) => tracing::warn!(tv = %self.name, %error, "can't list the TV's apps"),
+        let inputs = client.inputs().await;
+        self.update_menus(|menus| match inputs {
+            Ok(inputs) => menus.inputs = Some(inputs),
+            Err(error) => {
+                menus.inputs = menus.saved_inputs();
+                tracing::warn!(tv = %self.name, %error, "can't list the TV's inputs");
             }
         });
         // A request that timed out closed it.
@@ -994,6 +989,12 @@ impl Session {
         self.set_link(Link::On {
             client: client.clone(),
         });
+        // Apps are optional. The rest of the remote can already be used
+        // while a TV that ignores this request takes its time.
+        match client.apps().await {
+            Ok(apps) => self.update_menus(|menus| menus.set_apps(apps)),
+            Err(error) => tracing::warn!(tv = %self.name, %error, "can't list the TV's apps"),
+        }
         Ok(client)
     }
 }

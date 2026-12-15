@@ -67,7 +67,12 @@ export function tv(signal, check, replacePath) {
   ].map(({ id, action, items }) => {
     const popup = document.getElementById(id);
     const button = remote.querySelector(`[popovertarget="${id}"]`);
-    return { popup, button, action, items, list: popup.querySelector(".tv-choices") };
+    const picker = { popup, button, action, items, choices: [] };
+    // Keep the list still under a finger if another remote launches an app.
+    popup.addEventListener("beforetoggle", (event) => {
+      if (event.newState === "open") fillMenu(picker);
+    });
+    return picker;
   });
   const typing = remote.querySelector(".typing");
   const power = remote.querySelectorAll("[data-power]");
@@ -97,8 +102,8 @@ export function tv(signal, check, replacePath) {
   }
 
   function enableControls(state) {
-    for (const { button, list } of pickers) {
-      button.disabled = !list.childElementCount || (state !== "on" && state !== "off");
+    for (const { button, choices } of pickers) {
+      button.disabled = !choices.length || (state !== "on" && state !== "off");
     }
     for (const control of remote.querySelectorAll("[data-power], [data-press], .typing")) {
       control.disabled = control.dataset.power === "on"
@@ -112,7 +117,7 @@ export function tv(signal, check, replacePath) {
     if (tv.state !== "on") forget();
     for (const picker of pickers) {
       if (tv.state !== remote.dataset.tv) picker.popup.hidePopover();
-      fillMenu(picker, tv[picker.items] || []);
+      picker.choices = tv[picker.items] || [];
     }
     remote.dataset.tv = tv.state;
     off.hidden = tv.state !== "off";
@@ -170,9 +175,9 @@ export function tv(signal, check, replacePath) {
   }, { signal });
   window.addEventListener("resize", fit, { signal });
 
-  function fillMenu({ popup, list, action }, items) {
-    list.replaceChildren(
-      ...items.map((item) => {
+  function fillMenu({ popup, action, choices }) {
+    popup.querySelector(".tv-choices").replaceChildren(
+      ...choices.map((item) => {
         const button = document.createElement("button");
         button.type = "button";
         button.textContent = item.title ?? item.label;

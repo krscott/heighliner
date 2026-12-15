@@ -1475,6 +1475,9 @@ async fn the_tv_remote_page_pairs_presses_and_types() {
             Some("pairing") => fake.accept(),
             Some("on") => {
                 assert_eq!(said["inputs"][1]["label"], "Console");
+                if said["apps"] == serde_json::json!([]) {
+                    continue;
+                }
                 assert_eq!(said["apps"][0]["title"], "Hulu");
                 break;
             }

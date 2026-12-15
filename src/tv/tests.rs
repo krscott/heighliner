@@ -51,6 +51,18 @@ impl Fixture {
 
     /// Pairs, accepting the TV's prompt.
     async fn pair(&self) {
+        self.pair_without_waiting_for_apps().await;
+        let mut page = self.tvs.watch(&self.name, &self.declared);
+        tokio::time::timeout(WAIT, async {
+            while !matches!(page.state(), TvState::On { apps, .. } if !apps.is_empty()) {
+                page.changed().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn pair_without_waiting_for_apps(&self) {
         let pressing = self
             .tvs
             .act(&self.name, &self.declared, press(&[Button::Home]));
@@ -589,7 +601,7 @@ async fn selecting_an_app_or_input_wakes_before_acting() {
 async fn a_launch_before_app_discovery_counts_towards_recency() {
     let f = fixture().await;
     f.tv.screen().refuse_apps = true;
-    f.pair().await;
+    f.pair_without_waiting_for_apps().await;
     f.tv.screen().refuse_apps = false;
     f.act(Action::App {
         id: "netflix".into(),
@@ -609,4 +621,17 @@ async fn pairing_denied_during_wake_reports_the_refusal() {
         .await
         .unwrap();
     assert!(matches!(result, Err(Error::Pairing(why)) if why.contains("turned down pairing")));
+}
+
+#[tokio::test]
+async fn a_tv_that_ignores_app_discovery_still_accepts_commands() {
+    let f = fixture().await;
+    f.tv.screen().ignore_apps = true;
+    f.pair_without_waiting_for_apps().await;
+    f.act(Action::Input {
+        id: "HDMI_2".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.tv.screen().input, "HDMI_2");
 }

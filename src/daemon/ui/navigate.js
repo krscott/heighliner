@@ -20,7 +20,15 @@ function start() {
   switch (document.body.dataset.kind) {
     case "live": live(signal, refresh); break;
     case "controls": input(signal, check); break;
-    case "remote": tv(signal, check); break;
+    case "remote": tv(signal, check, replacePath); break;
+  }
+
+  function replacePath(path) {
+    // Back may have moved to another entry while TV discovery was in flight.
+    if (history.state?.index !== index) return false;
+    history.replaceState(history.state, "", path);
+    displayed = new URL(location.href);
+    return true;
   }
 
   // A refused socket may mean the controls are no longer available.

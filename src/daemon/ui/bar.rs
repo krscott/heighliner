@@ -458,12 +458,8 @@ fn reach_dot(color: &str, label: &str) -> Markup {
 /// `path` on its own UI.
 fn node_menu(status: &Status, port: u16, path: &str) -> Markup {
     let others = other_nodes(status, port);
-    // Keep an explicit Node switch on that Node even if all its TVs are elsewhere.
-    let path = if path == tv::PAGE {
-        "tv#available-tvs"
-    } else {
-        path.trim_start_matches('/')
-    };
+    let tv = path == tv::PAGE && super::https::installable();
+    let path = path.trim_start_matches('/');
     html! {
         ul {
             li {
@@ -476,7 +472,7 @@ fn node_menu(status: &Status, port: u16, path: &str) -> Markup {
             @for (node, url) in &others {
                 @let (color, label) = super::reach_label(node);
                 li {
-                    a href={ (url) (path) } {
+                    a href={ (url) (path) } data-owner=[tv.then(|| super::percent_encode(node.node.as_str()))] {
                         (reach_dot(color, label))
                         (node_name(status, &node.node))
                     }

@@ -1391,9 +1391,7 @@ async fn the_tv_remote_opens_with_a_picker_or_says_how_to_declare_a_tv() {
     );
 
     assert!(
-        remote.contains(&format!(
-            r#"href="http://127.0.0.2:{port}/tv#available-tvs""#
-        )),
+        remote.contains(&format!(r#"href="http://127.0.0.2:{port}/tv""#)),
         "{remote}"
     );
     let (code, _, others) = get_page(&daemon, "/ui/other-tvs").await;
@@ -1606,14 +1604,19 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     let desktop = device("desktop", laptop.user, "127.0.0.2");
     let fake = Fake::new(laptop.clone());
     let peer = Fake::new(desktop.clone());
-    let mut reported = desktop;
-    reported.ips.insert(0, "127.0.0.9".parse().unwrap());
-    fake.add_device(reported);
+    fake.add_device(desktop.clone());
     peer.add_device(laptop.clone());
     let input = Arc::new(VirtualInput::recorded());
+    let tv = crate::tv::fake::FakeTv::start().await;
+    std::fs::write(
+        peer_dir.path().join(crate::config_file::DEFAULT_NAME),
+        format!("[tvs.den]\naddress = \"{}\"\n", tv.addr.ip()),
+    )
+    .unwrap();
     let destination = Daemon::open(peer, peer_dir.path(), port)
         .await
         .unwrap()
+        .with_tvs(crate::tv::Tvs::plain(peer_dir.path(), tv.addr.port()))
         .with_remote_input(RemoteInput::Ready(input.clone()));
     let _peer = destination.listen().await.unwrap();
     let mut entry = Daemon::open(fake.clone(), dir.path(), port).await.unwrap();
@@ -1648,7 +1651,6 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     entry.https = Some((tls_port, pem));
     let _entry = entry.listen().await.unwrap();
     entry.pull_round().await.unwrap();
-    destination.pull_round().await.unwrap();
     let host = format!("{}:{tls_port}", laptop.dns_name);
     let client = crate::cli::Client::connect(&fake, port, None)
         .await
@@ -1671,6 +1673,11 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
         assert_eq!(status, StatusCode::OK, "{path}: {body:?}");
         String::from_utf8(body.to_vec()).unwrap()
     };
+    // The desktop need not have discovered the entry Node to address its TV.
+    let cold = get("/via/n-desktop/tv/n-laptop/office").await;
+    assert!(cold.contains(r#"data-entry="n-laptop""#));
+    assert!(cold.contains(r#"data-src="/ui/other-tvs""#));
+    destination.pull_round().await.unwrap();
     assert_eq!(
         crate::http::get(connect().await, "127.0.0.1:7132", "/")
             .await
@@ -1694,17 +1701,56 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     ] {
         assert!(controls.contains(expected), "{expected} missing");
     }
+    // The TV belongs to the desktop even when the laptop stays selected.
+    let picker = get("/ui/other-tvs").await;
+    assert!(picker.contains(r#"href="/tv/n-desktop/den""#), "{picker}");
+    let remote = get("/tv/n-desktop/den").await;
+    assert!(remote.contains(r#"data-node="n-laptop""#));
+    assert!(remote.contains(r#"href="/via/n-desktop/tv" data-owner="n-desktop""#));
+    assert!(remote.contains(r#"href="/input""#));
+    assert!(
+        get("/via/n-desktop/tv/den")
+            .await
+            .contains(r#"data-entry="n-laptop""#)
+    );
+    let (_, _, http) = get_page(&entry, "/tv").await;
+    assert!(http.contains("Choose a TV"));
+    assert!(http.contains(&format!(r#"href="http://127.0.0.2:{port}/tv/den""#)));
+    assert_eq!(
+        get_page(&entry, "/tv/n-desktop/den").await.0,
+        StatusCode::NOT_FOUND
+    );
+    let mut request = format!("wss://{host}/via/n-desktop/ui/tv/den")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(header::ORIGIN, format!("https://{host}").parse().unwrap());
+    let (mut remote, _) = tokio_tungstenite::client_async(request, connect().await)
+        .await
+        .unwrap();
+    loop {
+        let message = next_said(&mut remote).await;
+        match message["state"].as_str() {
+            Some("connecting") => {}
+            Some("pairing") => tv.accept(),
+            Some("on") => break,
+            _ => panic!("{message}"),
+        }
+    }
+    remote.close(None).await.unwrap();
+    // Forwarding falls back to the next address if the first is unreachable.
+    fake.remove_device(&desktop.id);
+    let mut reported = desktop;
+    reported.ips.insert(0, "127.0.0.9".parse().unwrap());
+    fake.add_device(reported);
     let items = get("/via/n-desktop/items").await;
     assert!(items.contains(r#"action="/via/n-desktop/ui/track""#));
-    // Only links back to the entry Node and its installation assets may
-    // escape the selected Node's prefix. In particular, never submit there.
+    // Only links back to the entry Node, TV discovery and installation
+    // assets may escape the selected Node's prefix. Never submit there.
     for page in ["", "input", "items", "peripherals", "conflicts", "tv"] {
         let html = get(&format!("/via/n-desktop/{page}")).await;
-        let back = if page == "tv" {
-            "/tv#available-tvs".to_owned()
-        } else {
-            format!("/{page}")
-        };
+        let back = format!("/{page}");
         for attribute in ["href", "action", "src", "data-src", "data-socket"] {
             let prefix = format!(" {attribute}=\"/");
             for value in html.split(&prefix).skip(1) {
@@ -1713,7 +1759,9 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
                     && (path == back
                         || matches!(path.as_str(), "/manifest.webmanifest" | "/icon-192.png"));
                 assert!(
-                    shared || path.starts_with("/via/n-desktop/"),
+                    shared
+                        || (page == "tv" && attribute == "data-src" && path == "/ui/other-tvs")
+                        || path.starts_with("/via/n-desktop/"),
                     "on {page}: {attribute}={path}"
                 );
             }

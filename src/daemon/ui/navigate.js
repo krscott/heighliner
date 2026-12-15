@@ -53,6 +53,11 @@ function show(page, top) {
   document.title = page.title;
   document.body.replaceWith(page.body);
   start();
+  // Give keyboard and screen reader users a starting point in the new page.
+  const main = document.querySelector("main");
+  main.tabIndex = -1;
+  main.setAttribute("aria-label", document.title);
+  main.focus({ preventScroll: true });
   window.scrollTo(0, top);
 }
 
@@ -79,7 +84,7 @@ function commit(url, destination, page) {
     history.pushState(index + 1, "", url);
     index++;
   }
-  const top = destination === undefined ? 0 : scroll[index] ?? 0;
+  const top = destination === undefined ? 0 : scroll[index] ?? window.scrollY;
   if (page) {
     show(page, top);
   } else {
@@ -116,7 +121,7 @@ async function visit(url, submission, destination) {
     return;
   }
   const controller = new AbortController();
-  pending = { controller, posting: !!submission || interrupted };
+  pending = { controller, posting: !!submission || interrupted, traversing: destination !== undefined };
   const { signal } = controller;
   busy(true);
   try {
@@ -131,7 +136,11 @@ async function visit(url, submission, destination) {
         submission?.form.closest("details.confirm")?.removeAttribute("open");
       }
       const reason = trouble(page) || `The daemon answered ${response.status}.`;
-      report(interrupted ? uncertain + " " + reason : reason);
+      if (submission && response.redirected) {
+        report("Action succeeded, but the page couldn't be refreshed. " + reason);
+      } else {
+        report(interrupted ? uncertain + " " + reason : reason);
+      }
       return;
     }
     commit(response.redirected ? new URL(response.url) : url, destination, page);
@@ -171,6 +180,13 @@ document.addEventListener("submit", (event) => {
 });
 
 window.addEventListener("popstate", (event) => {
+  // Fragment changes made outside the link handler create unnumbered entries.
+  if (event.state === null) {
+    history.replaceState(index + 1, "");
+    index++;
+    displayed = new URL(location.href);
+    return;
+  }
   // Capture before the browser restores scroll on the outgoing body.
   // Leave native restoration enabled for reloads and cross-Node trips.
   if (event.state === index) {
@@ -178,7 +194,7 @@ window.addEventListener("popstate", (event) => {
     cancel();
     if (interrupted) report(uncertain);
   } else {
-    scroll[index] = window.scrollY;
+    if (!pending?.traversing) scroll[index] = window.scrollY;
     visit(new URL(location.href), null, event.state);
   }
 });

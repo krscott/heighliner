@@ -19,7 +19,7 @@ use super::api::{Api, Refusal, rejected};
 use crate::api::{self, FleetTv, FleetTvs, Reach, Status, TvNode};
 use crate::protocol::{self, NodeTvs};
 use crate::tailscale::LocalApi;
-use crate::tv::{self, Action, Input, Tv, TvName};
+use crate::tv::{self, Action, App, Input, Tv, TvName};
 
 /// How long another Node may take to list its TVs.
 const LIST_TIMEOUT: Duration = Duration::from_secs(4);
@@ -28,6 +28,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
     Router::new()
         .route(api::TVS, get(list::<T>))
         .route("/api/v1/tvs/{tv}", post(act::<T>))
+        .route("/api/v1/tvs/{tv}/apps", get(apps::<T>))
         .route("/api/v1/tvs/{tv}/inputs", get(inputs::<T>))
         .route(protocol::TVS_PATH, get(node_list::<T>))
         .with_state(api)
@@ -40,6 +41,7 @@ fn refusal(error: tv::Error) -> Refusal {
         Error::TooLong => StatusCode::BAD_REQUEST,
         Error::Wake(_) => StatusCode::INTERNAL_SERVER_ERROR,
         Error::Unreachable(_)
+        | Error::Pairing(_)
         | Error::Tls(_)
         | Error::NoMac(_)
         | Error::Failed(_)
@@ -158,6 +160,14 @@ async fn act<T: LocalApi + Clone>(
     let Json(action) = action.map_err(rejected)?;
     api.act_on_tv(&tv, action).await?;
     Ok(Json(api::Done::default()))
+}
+
+async fn apps<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Path(tv): Path<String>,
+) -> Result<Json<Vec<App>>, Refusal> {
+    let (name, tv) = api.own_tv(&tv).await?;
+    api.tvs.apps(&name, &tv).await.map(Json).map_err(refusal)
 }
 
 async fn inputs<T: LocalApi + Clone>(

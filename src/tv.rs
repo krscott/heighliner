@@ -49,8 +49,8 @@ const IN_STANDBY: &str = "it's in standby";
 /// The most text one request may type.
 pub const MAX_TEXT: usize = 1000;
 
-/// The file in the state directory holding each TV's key and MAC
-/// addresses.
+/// The file in the state directory holding each TV's key, MAC
+/// addresses and menus.
 const PAIRINGS_FILE: &str = "tvs.json";
 
 /// A TV's name: its key in its Node's config file.
@@ -204,8 +204,58 @@ pub struct Input {
     /// What switching to it names it by.
     pub id: String,
     pub label: String,
-    /// Whether something is plugged into it.
-    pub connected: bool,
+    /// Whether something is plugged in, unknown for saved inputs.
+    pub connected: Option<bool>,
+}
+
+/// An app the TV offers in its launcher.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct App {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Menus {
+    inputs: Option<Vec<Input>>,
+    apps: Option<Vec<App>>,
+    #[serde(default)]
+    recent: Vec<String>,
+}
+
+impl Menus {
+    fn saved_inputs(&self) -> Option<Vec<Input>> {
+        let mut inputs = self.inputs.clone()?;
+        for input in &mut inputs {
+            input.connected = None;
+        }
+        Some(inputs)
+    }
+
+    fn set_apps(&mut self, mut apps: Vec<App>) {
+        self.recent
+            .retain(|id| apps.iter().any(|app| &app.id == id));
+        apps.sort_by_cached_key(|app| {
+            (
+                self.recent
+                    .iter()
+                    .position(|id| id == &app.id)
+                    .unwrap_or(usize::MAX),
+                app.title.to_lowercase(),
+            )
+        });
+        self.apps = Some(apps);
+    }
+
+    fn launched(&mut self, id: String) {
+        if let Some(apps) = &mut self.apps
+            && let Some(index) = apps.iter().position(|app| app.id == id)
+        {
+            apps[..=index].rotate_right(1);
+            self.recent.retain(|other| other != &id);
+            self.recent.insert(0, id);
+        }
+    }
 }
 
 /// What to do with a TV.
@@ -219,7 +269,11 @@ pub enum Action {
     Press {
         buttons: Vec<Button>,
     },
-    /// Switch to the input with this ID.
+    /// Wake if needed and launch an app by ID.
+    App {
+        id: String,
+    },
+    /// Wake if needed and switch to the input with this ID.
     Input {
         id: String,
     },
@@ -245,9 +299,10 @@ pub enum TvState {
     Connecting,
     /// It shows its pairing prompt, waiting for someone to accept it.
     Pairing,
-    /// It is on and connected, with these inputs.
+    /// It is on and connected.
     On {
         inputs: Vec<Input>,
+        apps: Vec<App>,
     },
     /// TCP connected but the secure session failed.
     TlsFailed {
@@ -256,14 +311,17 @@ pub enum TvState {
     /// It can't be reached, which usually means it's off.
     Off {
         why: String,
+        inputs: Vec<Input>,
+        apps: Vec<App>,
     },
 }
 
 /// Why something couldn't be done with a TV.
 #[derive(Debug)]
 pub enum Error {
-    /// It couldn't be reached or paired with.
+    /// It couldn't be reached.
     Unreachable(String),
+    Pairing(String),
     Tls(String),
     /// It refused or failed a request.
     Failed(webos::Error),
@@ -282,7 +340,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unreachable(why) => write!(f, "the TV is off or can't be reached: {why}"),
-            Self::Tls(why) => f.write_str(why),
+            Self::Pairing(why) | Self::Tls(why) => f.write_str(why),
             Self::Failed(error) => error.fmt(f),
             Self::NoMac(why) => write!(
                 f,
@@ -325,6 +383,13 @@ struct Pairing {
     /// Its network interfaces' MAC addresses.
     #[serde(default)]
     macs: Vec<Mac>,
+    #[serde(default, deserialize_with = "read_menus")]
+    menus: Menus,
+}
+
+// A damaged cache should never cost the TV its pairing key.
+fn read_menus<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Menus, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
 /// Each TV's [`Pairing`], in a file only the daemon reads.
@@ -438,6 +503,7 @@ impl Tvs {
             pairings: self.pairings.clone(),
             state: watch::Sender::new(Connection {
                 link: Link::Idle,
+                menus: self.pairings.get(name).menus,
                 wakes: 0,
             }),
             holders: AtomicUsize::new(0),
@@ -487,8 +553,14 @@ impl Tvs {
                 }
                 Ok(())
             }
+            Action::App { id } => {
+                let (hold, client) = self.for_selection(name, tv).await?;
+                client.launch(&id).await.map_err(Error::Failed)?;
+                hold.0.update_menus(|menus| menus.launched(id));
+                Ok(())
+            }
             Action::Input { id } => {
-                let (_hold, client) = self.ready(name, tv).await?;
+                let (_hold, client) = self.for_selection(name, tv).await?;
                 client.switch_input(&id).await.map_err(Error::Failed)
             }
             Action::Text {
@@ -517,9 +589,43 @@ impl Tvs {
         }
     }
 
+    async fn for_selection(&self, name: &TvName, tv: &Tv) -> Result<(Hold, Arc<Client>), Error> {
+        match self.ready(name, tv).await {
+            Err(Error::Unreachable(why)) => {
+                if self.pairings.get(name).macs.is_empty() {
+                    return Err(Error::NoMac(why));
+                }
+                self.turn_on(name, tv).await?;
+                self.ready(name, tv).await
+            }
+            result => result,
+        }
+    }
+
     pub async fn inputs(&self, name: &TvName, tv: &Tv) -> Result<Vec<Input>, Error> {
-        let (_hold, client) = self.ready(name, tv).await?;
-        client.inputs().await.map_err(Error::Failed)
+        match self.ready(name, tv).await {
+            Ok((hold, client)) => {
+                let inputs = client.inputs().await.map_err(Error::Failed)?;
+                hold.0.update_menus(|m| m.inputs = Some(inputs.clone()));
+                Ok(inputs)
+            }
+            Err(error @ Error::Unreachable(_)) => {
+                self.pairings.get(name).menus.saved_inputs().ok_or(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn apps(&self, name: &TvName, tv: &Tv) -> Result<Vec<App>, Error> {
+        match self.ready(name, tv).await {
+            Ok((hold, client)) => {
+                let apps = client.apps().await.map_err(Error::Failed)?;
+                hold.0.update_menus(|m| m.set_apps(apps));
+                Ok(hold.0.state.borrow().menus.apps.clone().unwrap_or_default())
+            }
+            Err(error @ Error::Unreachable(_)) => self.pairings.get(name).menus.apps.ok_or(error),
+            Err(error) => Err(error),
+        }
     }
 
     /// Wakes the TV with Wake-on-LAN, then waits for it to answer. With its
@@ -588,18 +694,19 @@ enum Link {
     Pairing,
     On {
         client: Arc<Client>,
-        inputs: Vec<Input>,
     },
     TlsFailed {
         why: String,
     },
     Off {
         why: String,
+        pairing_failed: bool,
     },
 }
 
 struct Connection {
     link: Link,
+    menus: Menus,
     /// Overlapping requests can finish independently.
     wakes: usize,
 }
@@ -614,14 +721,19 @@ impl Connection {
     fn state(&self) -> TvState {
         match &self.link {
             Link::Pairing => TvState::Pairing,
-            Link::On { inputs, .. } => TvState::On {
-                inputs: inputs.clone(),
+            Link::On { .. } => TvState::On {
+                inputs: self.menus.inputs.clone().unwrap_or_default(),
+                apps: self.menus.apps.clone().unwrap_or_default(),
             },
             // Even a TLS handshake can time out while the TV starts.
             _ if self.wakes > 0 => TvState::Waking,
             Link::Idle | Link::Connecting => TvState::Connecting,
             Link::TlsFailed { why } => TvState::TlsFailed { why: why.clone() },
-            Link::Off { why } => TvState::Off { why: why.clone() },
+            Link::Off { why, .. } => TvState::Off {
+                why: why.clone(),
+                inputs: self.menus.saved_inputs().unwrap_or_default(),
+                apps: self.menus.apps.clone().unwrap_or_default(),
+            },
         }
     }
 }
@@ -644,6 +756,14 @@ struct Session {
 }
 
 impl Session {
+    fn update_menus(&self, change: impl FnOnce(&mut Menus)) {
+        self.state.send_modify(|connection| {
+            change(&mut connection.menus);
+            self.pairings
+                .update(&self.name, |p| p.menus.clone_from(&connection.menus));
+        });
+    }
+
     fn set_link(&self, link: Link) {
         self.state.send_modify(|c| c.link = link);
     }
@@ -664,7 +784,7 @@ impl Session {
             }
             Err(match &session.state.borrow().link {
                 Link::TlsFailed { why } => Error::Tls(why.clone()),
-                Link::Off { why } => Error::DidNotWake(why.clone()),
+                Link::Off { why, .. } => Error::DidNotWake(why.clone()),
                 _ => Error::DidNotWake("it didn't answer in time".to_owned()),
             })
         })
@@ -723,7 +843,11 @@ impl Session {
             .expect("the session holds its sender");
         match &settled.link {
             Link::On { client, .. } => Ok(client.clone()),
-            Link::Off { why } => Err(Error::Unreachable(why.clone())),
+            Link::Off {
+                why,
+                pairing_failed: true,
+            } => Err(Error::Pairing(why.clone())),
+            Link::Off { why, .. } => Err(Error::Unreachable(why.clone())),
             Link::TlsFailed { why } => Err(Error::Tls(why.clone())),
             _ => unreachable!("waited for one of these"),
         }
@@ -767,7 +891,10 @@ impl Session {
                         }
                     };
                     tracing::info!(tv = %self.name, %why, "the connection to the TV ended");
-                    self.set_link(Link::Off { why });
+                    self.set_link(Link::Off {
+                        why,
+                        pairing_failed: false,
+                    });
                     false
                 }
                 Err(error) => {
@@ -776,7 +903,10 @@ impl Session {
                     tracing::debug!(tv = %self.name, %why, "can't connect to the TV");
                     self.set_link(match error {
                         webos::Error::Tls { .. } => Link::TlsFailed { why },
-                        _ => Link::Off { why },
+                        _ => Link::Off {
+                            why,
+                            pairing_failed: paused,
+                        },
                     });
                     paused
                 }
@@ -829,13 +959,17 @@ impl Session {
         if client.in_standby().await {
             return Err(webos::Error::Closed(IN_STANDBY.to_owned()));
         }
-        let inputs = match client.inputs().await {
-            Ok(inputs) => inputs,
-            Err(error) => {
-                tracing::warn!(tv = %self.name, %error, "can't list the TV's inputs");
-                Vec::new()
+        let (inputs, apps) = tokio::join!(client.inputs(), client.apps());
+        self.update_menus(|menus| {
+            match inputs {
+                Ok(inputs) => menus.inputs = Some(inputs),
+                Err(error) => tracing::warn!(tv = %self.name, %error, "can't list the TV's inputs"),
             }
-        };
+            match apps {
+                Ok(apps) => menus.set_apps(apps),
+                Err(error) => tracing::warn!(tv = %self.name, %error, "can't list the TV's apps"),
+            }
+        });
         // A request that timed out closed it.
         if client.is_closed() {
             return Err(webos::Error::Closed(client.closed().await));
@@ -843,7 +977,6 @@ impl Session {
         tracing::info!(tv = %self.name, "connected to the TV");
         self.set_link(Link::On {
             client: client.clone(),
-            inputs,
         });
         Ok(client)
     }

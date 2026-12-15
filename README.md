@@ -98,6 +98,8 @@ heighliner --on media audio mute input true   # Mute media's default microphone
 heighliner tv                                 # The TVs the Nodes declare
 heighliner --on media tv den press home ok    # Press buttons on media's TV den
 heighliner tv den                             # List its inputs
+heighliner tv den app                         # List its apps and their IDs
+heighliner tv den app netflix                 # Launch by ID
 heighliner tv den input HDMI_2                # Or on, off, type "text" --enter
 heighliner ui                                 # Open the web UI
 ```
@@ -191,10 +193,17 @@ devices, a program on the media PC included, can then type into any
 session on the Node, the login screen included.
 
 The TV Remote controls a smart TV on a Node's LAN, through that Node: its
-buttons, its inputs, turning it on and off, and typing into its text fields.
+buttons, apps, inputs, power and text fields.
 Choose a TV at the top of the remote to switch TVs, including those on other
 Nodes. The browser remembers the last TV for each Node. Bookmark a remote
 to open that TV directly.
+
+Choose **Apps** on the remote to launch an app installed on the TV, or
+**Input** to switch inputs. The Node remembers both lists and refreshes
+them when it reconnects. Apps launched through heighliner appear first,
+most recent first, followed by the rest alphabetically. The remote and CLI
+share this order for each TV. Listing apps or inputs leaves the TV off.
+Selecting one wakes the TV if needed, even if you then lock your phone.
 
 Only LG webOS TVs are supported. Declare each TV in the Node's
 [config file](#config-file), at an IPv4 address reserved for it, and on NixOS

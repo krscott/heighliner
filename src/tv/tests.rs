@@ -196,12 +196,12 @@ async fn inputs_are_listed() {
             Input {
                 id: "HDMI_1".into(),
                 label: "HDMI 1".into(),
-                connected: true
+                connected: Some(true)
             },
             Input {
                 id: "HDMI_2".into(),
                 label: "Console".into(),
-                connected: false
+                connected: Some(false)
             },
         ]
     );
@@ -358,12 +358,7 @@ async fn a_tv_in_use_that_goes_into_standby_is_off() {
     let state = tokio::time::timeout(CHECK_EVERY + WAIT, watcher.changed())
         .await
         .unwrap();
-    assert_eq!(
-        *state,
-        TvState::Off {
-            why: IN_STANDBY.to_owned()
-        }
-    );
+    assert!(matches!(state, TvState::Off { why, .. } if why == IN_STANDBY));
 }
 
 #[tokio::test]
@@ -378,12 +373,7 @@ async fn a_tv_in_use_that_stops_answering_is_off() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        *state,
-        TvState::Off {
-            why: "the TV stopped answering".to_owned()
-        }
-    );
+    assert!(matches!(state, TvState::Off { why, .. } if why == "the TV stopped answering"));
 }
 
 #[tokio::test]
@@ -410,17 +400,12 @@ async fn a_watching_page_sees_the_tv_turn_off_and_come_back() {
     assert!(matches!(watcher.state(), TvState::On { .. }));
     f.act(Action::Off).await.unwrap();
     let state = tokio::time::timeout(WAIT, watcher.changed()).await.unwrap();
-    assert_eq!(
-        *state,
-        TvState::Off {
-            why: "it was turned off".to_owned()
-        }
-    );
+    assert!(matches!(state, TvState::Off { why, .. } if why == "it was turned off"));
     // It comes back on, as Wake-on-LAN would have it.
     f.tv.screen().off = false;
     let state = tokio::time::timeout(WAIT, async {
         loop {
-            if let TvState::On { inputs } = watcher.changed().await {
+            if let TvState::On { inputs, .. } = watcher.changed().await {
                 return inputs.clone();
             }
         }
@@ -451,7 +436,7 @@ async fn a_denied_prompt_isnt_shown_again_until_asked() {
     let mut watcher = f.tvs.watch(&f.name, &f.declared);
     let state = tokio::time::timeout(WAIT, async {
         loop {
-            if let TvState::Off { why } = watcher.changed().await {
+            if let TvState::Off { why, .. } = watcher.changed().await {
                 return why.clone();
             }
         }
@@ -528,4 +513,71 @@ async fn a_failed_tls_handshake_does_not_report_the_tv_as_off() {
     .await
     .unwrap();
     rejecting.abort();
+}
+
+#[tokio::test]
+async fn only_successful_launches_reorder_apps_even_after_a_restart() {
+    let f = fixture().await;
+    f.pair().await;
+    let apps = f.tvs.apps(&f.name, &f.declared).await.unwrap();
+    assert_eq!(apps.len(), 2);
+    assert_eq!(apps[0].id, "hulu");
+    f.act(Action::App {
+        id: "netflix".into(),
+    })
+    .await
+    .unwrap();
+    f.tv.screen().refuse_apps = true;
+    assert!(f.act(Action::App { id: "hulu".into() }).await.is_err());
+    f.tv.turn_off();
+    let tvs = Tvs::plain(f.state_dir.path(), f.tv.addr.port());
+    let apps = tvs.apps(&f.name, &f.declared).await.unwrap();
+    assert_eq!(apps[0].id, "netflix");
+    let inputs = tvs.inputs(&f.name, &f.declared).await.unwrap();
+    assert_eq!(inputs[0].id, "HDMI_1");
+    assert_eq!(inputs[1].connected, None);
+    f.tv.screen().off = false;
+    tvs.act(&f.name, &f.declared, press(&[Button::Home]))
+        .await
+        .unwrap();
+    f.tv.screen().refuse_apps = false;
+    assert_eq!(tvs.apps(&f.name, &f.declared).await.unwrap(), apps);
+}
+
+#[tokio::test]
+async fn selecting_an_app_or_input_wakes_before_acting() {
+    for action in [
+        Action::App {
+            id: "netflix".into(),
+        },
+        Action::Input {
+            id: "HDMI_2".into(),
+        },
+    ] {
+        let f = fixture().await;
+        f.pair().await;
+        let mut page = f.tvs.watch(&f.name, &f.declared);
+        f.tv.turn_off();
+        assert!(matches!(page.changed().await, TvState::Off { .. }));
+        let wake = async {
+            while !matches!(page.changed().await, TvState::Waking) {}
+            f.tv.screen().off = false;
+        };
+        let selecting = f.act(action.clone());
+        tokio::pin!(selecting);
+        tokio::select! {
+            () = wake => {}
+            // The build sandbox may forbid UDP broadcasts.
+            result = &mut selecting => {
+                assert!(matches!(result, Err(Error::Wake(_))), "{result:?}");
+                continue;
+            }
+        }
+        selecting.await.unwrap();
+        match action {
+            Action::App { id } => assert_eq!(f.tv.screen().app, Some(id)),
+            Action::Input { id } => assert_eq!(f.tv.screen().input, id),
+            _ => unreachable!(),
+        }
+    }
 }

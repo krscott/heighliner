@@ -1,4 +1,4 @@
-// A TV's remote: sends its buttons, power, input switches and typing to
+// A TV's remote: sends its buttons, power, apps, input switches and typing to
 // this Node's daemon over a WebSocket, as actions like the API's, and shows
 // how the daemon's connection to the TV stands, which the daemon says
 // whenever it changes.
@@ -84,9 +84,14 @@ export function tv(signal, check) {
 
   const said = remote.querySelector(".tv-state");
   const off = remote.querySelector(".tv-off");
-  const inputPicker = remote.querySelector('[popovertarget="inputs"]');
-  const inputs = document.getElementById("inputs");
-  const inputList = inputs.querySelector(".input-list");
+  const pickers = [
+    { id: "tv-apps", action: "app", items: "apps" },
+    { id: "inputs", action: "input", items: "inputs" },
+  ].map(({ id, action, items }) => {
+    const popup = document.getElementById(id);
+    const button = remote.querySelector(`[popovertarget="${id}"]`);
+    return { popup, button, action, items, list: popup.querySelector(".tv-choices") };
+  });
   const typing = remote.querySelector(".typing");
   const power = remote.querySelectorAll("[data-power]");
   const note = document.querySelector(".bar-note");
@@ -116,7 +121,9 @@ export function tv(signal, check) {
   }
 
   function enableControls(state) {
-    inputPicker.disabled = state !== "on" || !inputList.childElementCount;
+    for (const { button, list } of pickers) {
+      button.disabled = !list.childElementCount || (state !== "on" && state !== "off");
+    }
     for (const control of remote.querySelectorAll("[data-power], [data-press], .typing")) {
       control.disabled = control.dataset.power === "on"
         ? state !== "off" && state !== "tls-failed"
@@ -126,11 +133,10 @@ export function tv(signal, check) {
 
   // Shows how the daemon's connection to the TV stands.
   function showTv(tv) {
-    // The input list and typed text belong to the live connection.
-    if (tv.state !== "on") {
-      inputs.hidePopover();
-      inputList.replaceChildren();
-      forget();
+    if (tv.state !== "on") forget();
+    for (const picker of pickers) {
+      if (tv.state !== remote.dataset.tv) picker.popup.hidePopover();
+      fillMenu(picker, tv[picker.items] || []);
     }
     remote.dataset.tv = tv.state;
     off.hidden = tv.state !== "off";
@@ -152,7 +158,6 @@ export function tv(signal, check) {
         break;
       case "on":
         said.textContent = "TV connected";
-        fillInputs(tv.inputs);
         break;
       case "tls-failed":
         said.textContent = tv.why;
@@ -189,17 +194,18 @@ export function tv(signal, check) {
   }, { signal });
   window.addEventListener("resize", fit, { signal });
 
-  function fillInputs(list) {
-    inputList.replaceChildren(
-      ...list.map((input) => {
+  function fillMenu({ popup, list, action }, items) {
+    list.replaceChildren(
+      ...items.map((item) => {
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = input.label;
-        button.title = input.connected ? input.id : `${input.id}, with nothing plugged in`;
-        button.classList.toggle("unplugged", !input.connected);
+        button.textContent = item.title ?? item.label;
+        const unplugged = item.connected === false;
+        button.title = unplugged ? `${item.id}, with nothing plugged in` : item.id;
+        button.classList.toggle("unplugged", unplugged);
         button.addEventListener("click", () => {
-          inputs.hidePopover();
-          send({ action: "input", id: input.id });
+          popup.hidePopover();
+          send({ action, id: item.id });
         });
         return button;
       }),

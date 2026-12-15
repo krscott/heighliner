@@ -1360,7 +1360,7 @@ async fn the_tv_remote_opens_with_a_picker_or_says_how_to_declare_a_tv() {
     assert_eq!(code, StatusCode::OK);
     assert!(remote.contains("<summary>Connection details</summary>"));
     assert!(remote.contains(r#"title="TV Remote" aria-current="page""#));
-    for id in ["tvs", "inputs"] {
+    for id in ["tvs", "inputs", "tv-apps"] {
         assert!(remote.contains(&format!(
             r#"popovertarget="{id}" popovertargetaction="hide""#
         )));
@@ -1477,6 +1477,7 @@ async fn the_tv_remote_page_pairs_presses_and_types() {
             Some("pairing") => fake.accept(),
             Some("on") => {
                 assert_eq!(said["inputs"][1]["label"], "Console");
+                assert_eq!(said["apps"][0]["title"], "Hulu");
                 break;
             }
             _ => panic!("{said}"),
@@ -1503,9 +1504,21 @@ async fn the_tv_remote_page_pairs_presses_and_types() {
     assert_eq!(fake.screen().presses, ["VOLUMEUP"]);
     assert_eq!(fake.screen().input, "HDMI_2");
 
+    socket
+        .send(tungstenite::Message::text(
+            r#"{"action":"app","id":"netflix"}"#,
+        ))
+        .await
+        .unwrap();
+    let said = next_said(&mut socket).await;
+    assert_eq!(said["apps"][0]["title"], "Netflix");
+    assert_eq!(fake.screen().app.as_deref(), Some("netflix"));
     fake.turn_off();
     let said = next_said(&mut socket).await;
     assert_eq!(said["state"], "off", "{said}");
+    assert_eq!(said["apps"][0]["id"], "netflix");
+    assert_eq!(said["inputs"][1]["id"], "HDMI_2");
+    assert!(said["inputs"][1]["connected"].is_null());
 
     // Declared elsewhere now, the TV's page is closed.
     std::fs::write(
@@ -1520,6 +1533,44 @@ async fn the_tv_remote_page_pairs_presses_and_types() {
     })
     .await
     .expect("the page's socket closes");
+}
+
+#[tokio::test]
+async fn a_tv_selection_finishes_after_the_page_closes() {
+    use crate::auth::{self, Authorizer};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = crate::tv::fake::FakeTv::start().await;
+    let daemon = daemon_with_tv(dir.path(), &fake).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let authorizer = Arc::new(Authorizer::new(daemon.api.clone()).await.unwrap());
+    tokio::spawn(auth::serve(listener, router(daemon.api()), authorizer));
+    let mut request = format!("ws://{addr}/ui/tv/living-room")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(header::ORIGIN, format!("http://{addr}").parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    // Hold the TV at its prompt until the server has processed the close.
+    while next_said(&mut socket).await["state"] != "pairing" {}
+    socket
+        .send(Message::text(r#"{"action":"app","id":"netflix"}"#))
+        .await
+        .unwrap();
+    socket.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(_)) = socket.next().await {}
+        fake.accept();
+        while fake.screen().app.as_deref() != Some("netflix") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -1570,6 +1621,17 @@ async fn tvs_are_controlled_through_the_api() {
     let (code, body) = call("GET", "/api/v1/tvs/living-room/inputs", None).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     assert!(body.contains("HDMI_2"), "{body}");
+    let (code, body) = call(
+        "POST",
+        "/api/v1/tvs/living-room",
+        Some(r#"{"action":"app","id":"netflix"}"#.into()),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (code, body) = call("GET", "/api/v1/tvs/living-room/apps", None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let apps: Vec<crate::tv::App> = serde_json::from_str(&body).unwrap();
+    assert_eq!(apps[0].id, "netflix");
 
     let (code, body) = call("POST", "/api/v1/tvs/den", Some(press)).await;
     assert_eq!(code, StatusCode::NOT_FOUND, "{body}");

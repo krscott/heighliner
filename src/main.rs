@@ -234,7 +234,9 @@ enum TvCommand {
         #[arg(required = true)]
         buttons: Vec<Button>,
     },
-    /// List its inputs, or switch to one by its ID.
+    /// List its apps, or wake the TV and launch one by its ID.
+    App { id: Option<String> },
+    /// List its inputs, or wake the TV and switch to one by its ID.
     Input { id: Option<String> },
     /// Type into the text field its on-screen keyboard is open for.
     Type {
@@ -476,6 +478,17 @@ async fn run_command(
                         .map(|inputs| print!("{}", cli::format_inputs(&inputs)))
                         .map_err(|error| error.to_string());
                 }
+                Some(TvCommand::App { id: None }) => {
+                    return waiting_for_tv(client.tv_apps(&name))
+                        .await
+                        .map(|apps| {
+                            for app in apps {
+                                println!("{}: {}", app.id, app.title);
+                            }
+                        })
+                        .map_err(|error| error.to_string());
+                }
+                Some(TvCommand::App { id: Some(id) }) => Action::App { id },
                 Some(TvCommand::On) => Action::On,
                 Some(TvCommand::Off) => Action::Off,
                 Some(TvCommand::Press { buttons }) => Action::Press { buttons },

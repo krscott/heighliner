@@ -25,7 +25,7 @@ use tokio_native_tls::{TlsConnector, native_tls};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{self, Message, http::Uri};
 
-use super::{Input, Mac};
+use super::{App, Input, Mac};
 
 /// The port TVs serve SSAP on over TLS.
 pub const PORT: u16 = 3001;
@@ -509,6 +509,52 @@ impl Client {
         }
     }
 
+    pub async fn apps(&self) -> Result<Vec<App>, Error> {
+        // A TV may ignore this optional query. Leave the remote usable in
+        // that case and discard the unanswered request.
+        let request = self.send_request(
+            "ssap://com.webos.applicationManager/listLaunchPoints",
+            json!({}),
+        );
+        let answer = tokio::time::timeout(REQUEST_TIMEOUT, request)
+            .await
+            .map_err(|_| {
+                self.pending
+                    .lock()
+                    .unwrap()
+                    .retain(|_, sender| !sender.is_closed());
+                Error::Timeout("listing apps")
+            })??;
+        let points = answer
+            .get("launchPoints")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error::Unexpected("no launchPoints in its list of apps".to_owned()))?;
+        let mut seen = std::collections::HashSet::new();
+        Ok(points
+            .iter()
+            .filter_map(|point| {
+                let id = point.get("id")?.as_str()?;
+                if id.is_empty() || point["visible"] == false || !seen.insert(id) {
+                    return None;
+                }
+                let title = point["title"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id);
+                Some(App {
+                    id: id.to_owned(),
+                    title: title.to_owned(),
+                })
+            })
+            .collect())
+    }
+
+    pub async fn launch(&self, id: &str) -> Result<(), Error> {
+        self.request("ssap://system.launcher/launch", json!({ "id": id }))
+            .await
+            .map(drop)
+    }
+
     pub async fn inputs(&self) -> Result<Vec<Input>, Error> {
         let answer = self
             .request("ssap://tv/getExternalInputList", json!({}))
@@ -526,10 +572,7 @@ impl Client {
                     .and_then(Value::as_str)
                     .unwrap_or(&id)
                     .to_owned();
-                let connected = device
-                    .get("connected")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let connected = device.get("connected").and_then(Value::as_bool);
                 Some(Input {
                     id,
                     label,

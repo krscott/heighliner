@@ -23,7 +23,7 @@ use crate::api::{
 use crate::http::{self, BoxError};
 use crate::model::{Direction, NodeId, ReplicaState};
 use crate::tailscale::{self, LocalApi};
-use crate::tv::{Action, Input, TvName};
+use crate::tv::{Action, App, Input, TvName};
 
 /// How long a request may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,8 +33,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const PERIPHERAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How long the daemon may take to act on a TV, which can involve waiting
-/// for someone to accept its pairing prompt, or for it to come on.
-const TV_TIMEOUT: Duration = Duration::from_secs(120);
+/// for someone to accept its pairing prompt, then waking it and selecting an app or input.
+const TV_TIMEOUT: Duration = Duration::from_secs(210);
 
 /// How long connecting to one of the daemon's addresses may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -228,6 +228,12 @@ impl Client {
         self.call_for::<api::Done>(Method::POST, &api::tv(tv), Some(action), TV_TIMEOUT)
             .await
             .map(drop)
+    }
+
+    /// The apps of the daemon's TV `tv`.
+    pub async fn tv_apps(&self, tv: &TvName) -> Result<Vec<App>, Error> {
+        self.call_for(Method::GET, &api::tv_apps(tv), None::<&()>, TV_TIMEOUT)
+            .await
     }
 
     /// The inputs of the daemon's TV `tv`.
@@ -641,7 +647,7 @@ pub fn format_tvs(view: &api::FleetTvs) -> String {
 pub fn format_inputs(inputs: &[Input]) -> String {
     let mut out = String::new();
     for input in inputs {
-        let unplugged = if input.connected {
+        let unplugged = if input.connected != Some(false) {
             ""
         } else {
             " (nothing plugged in)"

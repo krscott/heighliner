@@ -151,6 +151,14 @@ pub(super) fn installable() -> bool {
     route(|r| !matches!(r, Route::Http))
 }
 
+pub(super) fn entry_id(here: &NodeId) -> Option<String> {
+    route(|r| match r {
+        Route::Http => None,
+        Route::Https => Some(percent_encode(here.as_str())),
+        Route::Forwarded(r) => Some(percent_encode(r.entry.node.as_str())),
+    })
+}
+
 pub(super) fn forwarded() -> bool {
     route(|r| matches!(r, Route::Forwarded(_)))
 }

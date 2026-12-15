@@ -195,8 +195,12 @@ session on the Node, the login screen included.
 The TV Remote controls a smart TV on a Node's LAN, through that Node: its
 buttons, apps, inputs, power and text fields.
 Choose a TV at the top of the remote to switch TVs, including those on other
-Nodes. The browser remembers the last TV for each Node. Bookmark a remote
-to open that TV directly.
+Nodes. Over HTTPS, changing TVs keeps the selected Node, and changing Nodes
+keeps the TV. The browser remembers the last TV for that HTTPS address.
+A bookmark opens both the selected Node and the TV.
+
+Over HTTP, each Node remembers its last local TV. If it has none, choose
+a TV to open the remote on the Node that declares it.
 
 Choose **Apps** on the remote to launch an app installed on the TV, or
 **Input** to switch inputs. The Node remembers both lists and refreshes

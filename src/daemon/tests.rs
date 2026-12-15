@@ -16,7 +16,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
     /// the config file in it, written empty if missing, as one set up by
     /// hand would be, so that it can be edited at once.
     pub async fn open(api: T, state_dir: &std::path::Path, port: u16) -> Result<Self, Error> {
-        let config_file = state_dir.join(config_file::DEFAULT_NAME);
+        let config_file = config_file(state_dir);
         if !config_file.exists() {
             fs::create_dir_all(state_dir).unwrap();
             fs::write(&config_file, "").unwrap();
@@ -39,17 +39,18 @@ fn tailnet(me: &str, others: &[&str]) -> Fake {
     fake
 }
 
-/// Opens a state directory a dropped daemon used. A test that starts a
-/// process at the same moment forks this one, and the child holds the
-/// directory's lock until it execs, so this retries briefly.
+/// Reopens a dropped daemon's state without creating a missing config file.
+/// Retry briefly because a child forked by another test can hold the
+/// directory's lock until it execs.
 async fn reopen(api: Fake, dir: &std::path::Path) -> Result<Daemon<Fake>, Error> {
+    let open = || Daemon::open_with(api.clone(), dir, config_file(dir), 1);
     for _ in 0..50 {
-        match Daemon::open(api.clone(), dir, 1).await {
+        match open().await {
             Err(Error::StateLocked { .. }) => tokio::time::sleep(Duration::from_millis(20)).await,
             opened => return opened,
         }
     }
-    Daemon::open(api, dir, 1).await
+    open().await
 }
 
 /// A peer of `ITEM` named as every test's Replicas name it.
@@ -358,16 +359,13 @@ async fn the_daemon_remembers_when_replicas_were_current() {
     let syncthing = crate::syncthing::test_instance::Syncthing::start("127.0.0.1", port).await;
     let dir = tempfile::tempdir().unwrap();
     let api = tailnet("127.0.0.1", &[]);
-    let open = || async {
-        reopen(api.clone(), dir.path())
-            .await
-            .unwrap()
-            .with_driver(syncthing.driver.clone())
-    };
     api.add_device(device("elsewhere", OWNER, "127.0.0.2"));
     let elsewhere = NodeId::new("n-elsewhere").unwrap();
     let sender = || replica(AbsPath::new("/srv/docs").unwrap());
-    let daemon = open().await;
+    let daemon = Daemon::open(api.clone(), dir.path(), 1)
+        .await
+        .unwrap()
+        .with_driver(syncthing.driver.clone());
     track_here(
         &daemon,
         ITEM,
@@ -382,7 +380,10 @@ async fn the_daemon_remembers_when_replicas_were_current() {
     drop(daemon);
 
     // Running again, it gains a sender that it can't reach.
-    let daemon = open().await;
+    let daemon = reopen(api, dir.path())
+        .await
+        .unwrap()
+        .with_driver(syncthing.driver.clone());
     daemon
         .db()
         .lock()
@@ -1015,9 +1016,10 @@ fn settle(daemon: &Daemon<Fake>) -> bool {
 async fn a_missing_config_file_starts_with_the_replicas_held() {
     let dir = tempfile::tempdir().unwrap();
     let fake = tailnet("127.0.0.1", &[]);
-    let open = || Daemon::open_with(fake.clone(), dir.path(), config_file(dir.path()), 1);
     // Not until the first pull round, before which edits are refused.
-    let daemon = open().await.unwrap();
+    let daemon = Daemon::open_with(fake.clone(), dir.path(), config_file(dir.path()), 1)
+        .await
+        .unwrap();
     assert!(!config_file(dir.path()).exists());
     let replica = Replica::new(AbsPath::new("/srv/x").unwrap(), "docs", Role::Peer);
     let refused = daemon
@@ -1034,7 +1036,7 @@ async fn a_missing_config_file_starts_with_the_replicas_held() {
 
     // With saved state, from it, still after the first pull round.
     fs::remove_file(config_file(dir.path())).unwrap();
-    let reopened = open().await.unwrap();
+    let reopened = reopen(fake, dir.path()).await.unwrap();
     assert!(!config_file(dir.path()).exists());
     reopened.pull_round().await.unwrap();
     let text = fs::read_to_string(config_file(dir.path())).unwrap();

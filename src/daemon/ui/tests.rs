@@ -1651,7 +1651,6 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     entry.https = Some((tls_port, pem));
     let _entry = entry.listen().await.unwrap();
     entry.pull_round().await.unwrap();
-    destination.pull_round().await.unwrap();
     let host = format!("{}:{tls_port}", laptop.dns_name);
     let client = crate::cli::Client::connect(&fake, port, None)
         .await
@@ -1674,6 +1673,11 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
         assert_eq!(status, StatusCode::OK, "{path}: {body:?}");
         String::from_utf8(body.to_vec()).unwrap()
     };
+    // The desktop need not have discovered the entry Node to address its TV.
+    let cold = get("/via/n-desktop/tv/n-laptop/office").await;
+    assert!(cold.contains(r#"data-entry="n-laptop""#));
+    assert!(cold.contains(r#"data-src="/ui/other-tvs""#));
+    destination.pull_round().await.unwrap();
     assert_eq!(
         crate::http::get(connect().await, "127.0.0.1:7132", "/")
             .await
@@ -1707,7 +1711,7 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     assert!(
         get("/via/n-desktop/tv/den")
             .await
-            .contains(r#"href="/via/n-desktop/tv/n-desktop/den" aria-current="page""#)
+            .contains(r#"data-entry="n-laptop""#)
     );
     let (_, _, http) = get_page(&entry, "/tv").await;
     assert!(http.contains("Choose a TV"));
@@ -1742,8 +1746,8 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     fake.add_device(reported);
     let items = get("/via/n-desktop/items").await;
     assert!(items.contains(r#"action="/via/n-desktop/ui/track""#));
-    // Only links back to the entry Node and its installation assets may
-    // escape the selected Node's prefix. In particular, never submit there.
+    // Only links back to the entry Node, TV discovery and installation
+    // assets may escape the selected Node's prefix. Never submit there.
     for page in ["", "input", "items", "peripherals", "conflicts", "tv"] {
         let html = get(&format!("/via/n-desktop/{page}")).await;
         let back = format!("/{page}");
@@ -1755,7 +1759,9 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
                     && (path == back
                         || matches!(path.as_str(), "/manifest.webmanifest" | "/icon-192.png"));
                 assert!(
-                    shared || path.starts_with("/via/n-desktop/"),
+                    shared
+                        || (page == "tv" && attribute == "data-src" && path == "/ui/other-tvs")
+                        || path.starts_with("/via/n-desktop/"),
                     "on {page}: {attribute}={path}"
                 );
             }

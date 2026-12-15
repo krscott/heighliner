@@ -4,11 +4,12 @@ export function tv(signal, check, replacePath) {
   if (!remote) return; // Direct HTTP with no local TVs offers ordinary links.
 
   const root = new URL("../", import.meta.url).pathname;
-  const here = remote.dataset.owner;
+  const entry = remote.dataset.entry;
+  const here = encodeURIComponent(document.documentElement.dataset.node);
   const menu = document.getElementById("tvs");
   const others = document.getElementById("other-tvs");
   const nodes = [...document.querySelectorAll("#nodes a[data-owner]")];
-  const preference = here ? "fleet-tv" : "tv";
+  const preference = entry ? "fleet-tv" : "tv";
   let saved;
   try {
     saved = localStorage.getItem(preference);
@@ -36,10 +37,16 @@ export function tv(signal, check, replacePath) {
       if (!response.ok) throw new Error();
       others.innerHTML = await response.text();
       if (signal.aborted) return;
+      // Discovery runs on the entry Node. Keep the page on the selected Node.
+      if (entry) {
+        for (const link of others.querySelectorAll("a")) {
+          link.pathname = root + link.pathname.slice(1);
+        }
+      }
       const choices = markCurrent();
       if (first && choices.length === 1 && menu.matches(":popover-open")) {
         menu.hidePopover();
-        select(choices[0].pathname.slice(page.length));
+        selectFleet(choices[0].pathname.slice(page.length));
       } else if (!choices.length) {
         others.append("No TVs available. Check the Nodes or declare a TV in the configuration.");
       }
@@ -225,8 +232,8 @@ export function tv(signal, check, replacePath) {
       showTv({ state: "connecting" });
       show("lost", "Disconnected; trying again");
       retry = setTimeout(connect, RETRY_MS);
-      if (!connected && !here) check();
-      if (!connected && here) unavailable();
+      if (!connected && !entry) check();
+      if (!connected && entry) unavailable();
     }, { signal });
   }
 
@@ -239,6 +246,7 @@ export function tv(signal, check, replacePath) {
   // A hidden page closes its connection, so the daemon can let go of the
   // TV while the phone sleeps, and connects again when it is shown.
   document.addEventListener("visibilitychange", () => {
+    if (!socketPath) return;
     if (document.hidden) {
       const closing = socket;
       socket = null;
@@ -343,56 +351,60 @@ export function tv(signal, check, replacePath) {
     }
   });
 
-  function select(key) {
-    let path;
-    let label;
-    if (here) {
-      // Resolve even a remembered owner against this page's Node links.
-      // The entry Node has no /via/ prefix, including on forwarded pages.
-      const [owner, name, extra] = key.split("/");
-      const node = nodes.find(link => link.dataset.owner === owner);
-      if ((!node && owner !== here) || !name || extra !== undefined ||
-          !/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
-        unavailable();
-        return;
-      }
-      const base = node ? new URL("./", node.href).pathname : root;
-      socketPath = base + "ui/tv/" + name;
-      path = page + key;
-      label = node ? name + " · " + node.textContent.trim() : name;
-      for (const link of nodes) link.pathname += "/" + key;
-    } else {
-      const local = [...menu.querySelectorAll("a[data-socket]")];
-      const link = menu.querySelector("[aria-current]") ||
-        local.find(link => link.href === saved) || local[0];
-      path = link.pathname;
-      socketPath = link.dataset.socket;
-      label = link.textContent;
-      key = link.href;
-    }
+  function select(path, key, label, socketUrl) {
+    if (!replacePath(path)) return false;
+    socketPath = socketUrl;
     try {
       localStorage.setItem(preference, key);
     } catch {
       // The remote works without a preference.
     }
-    replacePath(path);
     markCurrent();
     remote.querySelector(".tv-picker span").textContent = label;
     document.title = label + " · " + document.title;
     show("connecting", "Connecting");
     connect();
+    return true;
+  }
+
+  function selectFleet(key) {
+    // Storage and bookmarks supply an encoded Node ID and TV name.
+    // Neither may change the socket's origin or escape its path segment.
+    const [owner, name, extra] = key.split("/");
+    if (!/^(?:[a-zA-Z0-9_.~-]|%[0-9a-fA-F]{2})+$/.test(owner) ||
+        /^(?:\.|%2e){1,2}$/i.test(owner) || extra !== undefined ||
+        !name || !/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
+      unavailable();
+      return;
+    }
+    const base = owner === entry ? "/" : "/via/" + owner + "/";
+    const node = nodes.find(link => link.dataset.owner === owner);
+    const label = owner === here ? name : name + " · " + (node?.textContent.trim() || owner);
+    if (!select(page + key, key, label, base + "ui/tv/" + name)) return;
+
+    for (const link of nodes) link.pathname += "/" + key;
+    const direct = document.getElementById("direct");
+    if (direct?.protocol === "https:") direct.pathname = "/tv/" + key;
+    else if (direct && owner === here) direct.pathname = "/tv/" + name;
   }
 
   showTv({ state: "connecting" });
+  if (!entry) {
+    const local = [...menu.querySelectorAll("a[data-socket]")];
+    const link = menu.querySelector("[aria-current]") ||
+      local.find(link => link.href === saved) || local[0];
+    select(link.pathname, link.href, link.textContent, link.dataset.socket);
+    return;
+  }
+
   // Legacy /tv/name bookmarks refer to a TV on the selected Node.
-  const requested = menu.querySelector("[aria-current]")?.pathname ||
-    (location.pathname.startsWith(page) ? location.pathname : null);
-  const key = requested ? requested.slice(page.length) : saved;
-  if (here && !key) {
+  const requested = location.pathname.slice(page.length);
+  const key = requested && !requested.includes("/") ? here + "/" + requested : requested || saved;
+  if (key) {
+    selectFleet(key);
+  } else {
     first = true;
     said.textContent = "Choose a TV";
     menu.showPopover();
-  } else {
-    select(key);
   }
 }

@@ -75,13 +75,13 @@ fn remote_href(status: &Status, port: u16, node: &NodeId, name: &TvName) -> Opti
 async fn other_tvs<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let status = api.status().await;
     let view = api.fleet_tvs(status.clone()).await;
-    respond(StatusCode::OK, elsewhere(&view, &status, api.port))
+    respond(StatusCode::OK, choices(&view, &status, api.port))
 }
 
-fn elsewhere(view: &FleetTvs, status: &Status, port: u16) -> Markup {
+fn choices(view: &FleetTvs, status: &Status, port: u16) -> Markup {
     html! {
         @for node in &view.nodes {
-            @if node.node != status.node {
+            @if https::installable() || node.node != status.node {
                 @let mut tvs = view.tvs.iter().filter(|tv| tv.node == node.node).peekable();
                 @if tvs.peek().is_some() || node.problem.is_some() {
                     h2 { (view.node_name(&node.node)) }
@@ -125,28 +125,30 @@ const FAST_FORWARD: &[&str] = &["M13 19l9-7-9-7z", "M2 19l9-7-9-7z"];
 /// The remote: the TV's state, power, the arrows around OK, the other
 /// buttons, its inputs, and a field to type into the TV's.
 fn controls(tvs: &BTreeMap<TvName, Tv>, status: &Status, requested: Option<&str>) -> Markup {
-    let fleet = https::installable();
+    let entry = https::entry_id(&status.node);
     html! {
         section.tv-remote data-max-text=(MAX_TEXT)
-            data-owner=[fleet.then(|| percent_encode(status.node.as_str()))] {
+            data-entry=[entry.as_deref()] {
             noscript { p.callout { "The TV Remote needs JavaScript." } }
             button.tv-picker type="button" popovertarget="tvs" title="Switch TV" {
                 span { (requested.unwrap_or("Choose a TV")) } (icon(MENU))
             }
             div #tvs .menu popover {
                 (sheet_heading("tvs", "Switch TV"))
-                @if !tvs.is_empty() { h2 { (node_name(status, &status.node)) } }
-                ul {
-                    @for (name, tv) in tvs {
-                        li {
-                            a href=(if fleet { fleet_path(&status.node, name) } else { format!("{PAGE}/{name}") })
-                                aria-current=[(requested == Some(name.as_str())).then_some("page")]
-                                data-socket={ (local("/ui/tv/")) (name) } { (name) }
-                            span.note { (tv.address) }
+                @if entry.is_none() {
+                    h2 { (node_name(status, &status.node)) }
+                    ul {
+                        @for (name, tv) in tvs {
+                            li {
+                                a href={ (PAGE) "/" (name) }
+                                    aria-current=[(requested == Some(name.as_str())).then_some("page")]
+                                    data-socket={ "/ui/tv/" (name) } { (name) }
+                                span.note { (tv.address) }
+                            }
                         }
                     }
                 }
-                div #other-tvs data-src=(local(OTHER_TVS)) {}
+                div #other-tvs data-src=(OTHER_TVS) {}
             }
             div.tv-status {
                 p.tv-state role="status" { "Connecting to the TV…" }
@@ -241,7 +243,7 @@ async fn remote<T: LocalApi + Clone>(
         html! {
             section #available-tvs {
                 h1 { "Choose a TV" }
-                (elsewhere(&view, &status, api.port))
+                (choices(&view, &status, api.port))
                 @if view.tvs.is_empty() {
                     p.note { "No Node that could be asked declares a TV. Declare one in its config file:" }
                     pre { "[tvs.living-room]\naddress = \"192.168.1.50\"" }
@@ -265,12 +267,12 @@ async fn remote<T: LocalApi + Clone>(
 async fn socket<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
     Extension(recheck): Extension<Recheck<T>>,
-    Path(tv): Path<String>,
+    Path(name): Path<TvName>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let (name, tv) = match api.own_tv(&tv).await {
-        Ok(found) => found,
-        Err(refusal) => return refusal.into_response(),
+    // A socket refusal carries no diagnostic. The picker lists alternatives.
+    let Some(tv) = api.own_tvs().remove(&name) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     upgrade
         .max_message_size(MAX_MESSAGE)

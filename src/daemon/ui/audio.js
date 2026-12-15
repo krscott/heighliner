@@ -137,7 +137,7 @@ function audio(signal) {
     if (edits.length > 1) return;
     reading?.abort();
     error.textContent = "";
-    while (edits.length) {
+    while (edits.length && !signal.aborted) {
       try {
         const response = await fetch(menu.dataset.src, {
           method: "POST",

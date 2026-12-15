@@ -216,7 +216,8 @@ export function bar(signal) {
     try {
       const response = await fetch(action, { method: "POST", body, redirect: "manual" });
       if (response.type !== "opaqueredirect") {
-        failed = trouble(await response.text()) || `The daemon answered ${response.status}.`;
+        const page = new DOMParser().parseFromString(await response.text(), "text/html");
+        failed = trouble(page) || `The daemon answered ${response.status}.`;
       }
     } catch {
       failed = "Couldn't reach this Node's daemon.";
@@ -227,9 +228,8 @@ export function bar(signal) {
   });
 }
 
-// What the daemon's page, or plain text, in `text` says went wrong.
-export function trouble(text) {
-  const page = new DOMParser().parseFromString(text, "text/html");
+// What the daemon's page, or plain text, in `page` says went wrong.
+export function trouble(page) {
   const heading = page.querySelector("main h1")?.textContent.trim();
   const details = [...page.querySelectorAll("main > .callout, main > ul > li")]
     .map((element) => element.textContent.trim())

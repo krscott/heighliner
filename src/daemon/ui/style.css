@@ -1432,3 +1432,11 @@ body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
   max-height: 50dvh;
   overflow: auto;
 }
+
+main form[inert] {
+  opacity: 0.5;
+}
+
+body[data-navigating] {
+  cursor: progress;
+}

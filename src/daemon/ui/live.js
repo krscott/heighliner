@@ -58,7 +58,7 @@ export function live(signal, refresh) {
       // A page that is gone answers with one saying so, which is shown too.
       const response = await fetch(url, { signal });
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
-      if (signal.aborted) return;
+      if (signal.aborted || document.body.hasAttribute("data-navigating")) return;
       const next = page.querySelector("main");
       const main = document.querySelector("main");
       // The page became another kind, such as KB/M's controls once Remote

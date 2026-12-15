@@ -7,6 +7,7 @@ import { tv } from "./tv.js";
 
 let active;
 let pending;
+let displayed;
 let index = history.state ?? 0;
 const scroll = [];
 history.scrollRestoration = "manual";
@@ -23,7 +24,8 @@ function start() {
   }
 
   // A refused socket may mean the controls are no longer available.
-  const url = location.href;
+  displayed = new URL(location.href);
+  const url = displayed.href;
   let checking = false;
   async function check() {
     if (checking || pending) return;
@@ -67,39 +69,76 @@ function report(message) {
   document.querySelector(".bar").append(notice);
 }
 
+// A fragment jump within the current page keeps its form edits. A link
+// from another page needs the fragment too, which fetch omits from its URL.
+function commit(url, destination, page) {
+  scroll[index] = window.scrollY;
+  if (destination !== undefined) {
+    index = destination;
+  } else if (url.href !== location.href) {
+    history.pushState(index + 1, "", url);
+    index++;
+  }
+  const top = destination === undefined ? 0 : scroll[index] ?? 0;
+  if (page) {
+    show(page, top);
+  } else {
+    displayed = url;
+    window.scrollTo(0, top);
+  }
+  if (destination === undefined && url.hash) {
+    document.getElementById(url.hash.slice(1))?.scrollIntoView();
+  }
+}
+
+function busy(value) {
+  document.body.toggleAttribute("data-navigating", value);
+  for (const form of document.querySelectorAll("main form")) form.inert = value;
+}
+
+function cancel() {
+  if (!pending) return;
+  pending.abort();
+  pending = null;
+  busy(false);
+}
+
 // Fetch before committing the URL. On Back/Forward the browser has already
 // moved, so return to the displayed entry if that fetch fails.
-async function visit(url, body, destination) {
-  pending?.abort();
-  const request = pending = new AbortController();
-  const { signal } = request;
+async function visit(url, submission, destination) {
+  cancel();
+  if (!submission && (url.hash || displayed.hash) &&
+      url.pathname === displayed.pathname && url.search === displayed.search) {
+    commit(url, destination);
+    return;
+  }
+  pending = new AbortController();
+  const { signal } = pending;
+  busy(true);
   try {
     const response = await fetch(url, {
-      method: body ? "POST" : "GET", body, signal, mode: "same-origin",
+      method: submission ? "POST" : "GET", body: submission?.body, signal, mode: "same-origin",
     });
     const text = await response.text();
     if (signal.aborted) return;
     const page = new DOMParser().parseFromString(text, "text/html");
     if (page.body.dataset.kind === "outcome" || !page.body.dataset.kind) {
-      report(trouble(text) || `The daemon answered ${response.status}.`);
+      if (response.ok && page.body.dataset.kind === "outcome") {
+        submission?.form.closest("details.confirm")?.removeAttribute("open");
+      }
+      report(trouble(page) || `The daemon answered ${response.status}.`);
       return;
     }
-    scroll[index] = window.scrollY;
-    if (destination !== undefined) {
-      index = destination;
-    } else if (response.url !== location.href) {
-      history.pushState(++index, "", response.url);
-    }
-    show(page, destination === undefined ? 0 : scroll[index] ?? 0);
+    commit(response.redirected ? new URL(response.url) : url, destination, page);
   } catch {
     if (!signal.aborted) {
-      report(body
+      report(submission
         ? "Couldn't confirm the result. Check the current state before trying again."
         : "Couldn't load the page. Check the connection and try again.");
     }
   } finally {
     if (!signal.aborted) {
-      pending = null;
+      cancel();
       if (destination !== undefined && destination !== index) history.go(index - destination);
     }
   }
@@ -109,11 +148,11 @@ document.addEventListener("click", (event) => {
   const link = event.target.closest("a[href]");
   if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey ||
       event.ctrlKey || event.shiftKey || event.altKey || link.target ||
-      link.hasAttribute("download") || link.origin !== location.origin || link.hash) return;
+      link.hasAttribute("download") || link.origin !== location.origin) return;
   event.preventDefault();
   if (history.state !== index) return;
   link.closest(":popover-open")?.hidePopover();
-  visit(link.href);
+  visit(new URL(link.href));
 });
 
 document.addEventListener("submit", (event) => {
@@ -121,13 +160,13 @@ document.addEventListener("submit", (event) => {
   if (event.defaultPrevented || !form.closest("main") || form.method !== "post") return;
   event.preventDefault();
   if (pending || history.state !== index) return;
-  visit(form.getAttribute("action"), new URLSearchParams(new FormData(form, event.submitter)));
+  const body = new URLSearchParams(new FormData(form, event.submitter));
+  visit(new URL(form.getAttribute("action"), location.href), { form, body });
 });
 
 window.addEventListener("popstate", (event) => {
-  pending?.abort();
-  pending = null;
-  if (event.state !== index) visit(location.href, null, event.state);
+  if (event.state === index) cancel();
+  else visit(new URL(location.href), null, event.state);
 });
 
 start();

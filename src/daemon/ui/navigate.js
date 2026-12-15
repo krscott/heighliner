@@ -20,7 +20,10 @@ function start() {
   switch (document.body.dataset.kind) {
     case "live": live(signal, refresh); break;
     case "controls": input(signal, check); break;
-    case "remote": tv(signal, check); break;
+    case "remote": tv(signal, check, path => {
+      history.replaceState(history.state, "", path);
+      displayed = new URL(location.href);
+    }); break;
   }
 
   // A refused socket may mean the controls are no longer available.

@@ -1,87 +1,57 @@
-// A TV's remote: sends its buttons, power, input switches and typing to
-// this Node's daemon over a WebSocket, as actions like the API's, and shows
-// how the daemon's connection to the TV stands, which the daemon says
-// whenever it changes.
-export function tv(signal, check) {
-  // Only follow links supplied by this Node, even if storage is stale.
+// The page belongs to the selected Node. Only the socket follows the TV.
+export function tv(signal, check, replacePath) {
   const remote = document.querySelector(".tv-remote");
+  if (!remote) return; // Direct HTTP with no local TVs offers ordinary links.
+
   const root = new URL("../", import.meta.url).pathname;
-  const preference = root === "/" ? "tv" : root + "tv";
+  const here = remote.dataset.owner;
+  const menu = document.getElementById("tvs");
+  const others = document.getElementById("other-tvs");
+  const nodes = [...document.querySelectorAll("#nodes a[data-owner]")];
+  const preference = here ? "fleet-tv" : "tv";
   let saved;
   try {
     saved = localStorage.getItem(preference);
   } catch {
     // Storage may be disabled.
   }
-  function remember(link) {
-    try {
-      localStorage.setItem(preference, link.href);
-    } catch {
-      // The remote works without a preference.
-    }
-  }
-  if (!remote) {
-    const links = [...document.querySelectorAll("#available-tvs a")];
-    const chosen = links.length === 1 ? links[0] : links.find(link => link.href === saved);
-    if (chosen && location.hash !== "#available-tvs") {
-      const host = document.querySelector(".host span").textContent;
-      location.replace(chosen.href + "#switched-from=" + encodeURIComponent(host));
-    }
-    for (const link of links) {
-      link.addEventListener("click", () => remember(link));
-    }
-    return;
+
+  function markCurrent() {
+    const choices = [...menu.querySelectorAll("a")];
+    choices.find(link => link.pathname === location.pathname)?.setAttribute("aria-current", "page");
+    return choices;
   }
 
-  const NOTICE_MS = 5000;
-
-  const menu = document.getElementById("tvs");
-  const local = [...menu.querySelectorAll("a[data-socket]")];
-  const selected = menu.querySelector("[aria-current]") ||
-    local.find(link => link.href === saved) || local[0];
-  selected.setAttribute("aria-current", "page");
-  remote.querySelector(".tv-picker span").textContent = selected.textContent;
-  document.title = selected.textContent + " · " + document.title;
-  // Consume the automatic switch once, keeping bookmarks and reloads quiet.
-  const from = new URLSearchParams(location.hash.slice(1)).get("switched-from");
-  if (location.pathname !== selected.pathname || from) {
-    history.replaceState(history.state, "", selected.pathname);
-  }
-  const switched = document.getElementById("node-switch");
-  if (from) {
-    switched.querySelector("strong").textContent = from;
-    switched.hidden = false;
-    const dismiss = () => switched.remove();
-    switched.addEventListener("click", dismiss);
-    window.addEventListener("pagehide", dismiss, { once: true, signal });
-    const timer = setTimeout(dismiss, NOTICE_MS);
-    signal.addEventListener("abort", () => clearTimeout(timer));
-  }
-  remember(selected);
-  const direct = document.getElementById("direct");
-  if (direct) direct.pathname = selected.pathname.slice(root.length - 1);
-
-  const others = document.getElementById("other-tvs");
   let loading = false;
+  let first = false;
+  let socketPath;
+  let refused = false;
+  const page = root + "tv/";
   menu.addEventListener("beforetoggle", async (event) => {
-    if (event.newState !== "open" || loading) {
-      return;
-    }
+    if (event.newState !== "open" || loading) return;
     loading = true;
     others.textContent = "Asking the other Nodes…";
     try {
       const response = await fetch(others.dataset.src, { signal });
-      if (!response.ok) {
-        throw new Error();
-      }
+      if (!response.ok) throw new Error();
       others.innerHTML = await response.text();
+      if (signal.aborted) return;
+      const choices = markCurrent();
+      if (first && choices.length === 1 && menu.matches(":popover-open")) {
+        menu.hidePopover();
+        select(choices[0].pathname.slice(page.length));
+      } else if (!choices.length) {
+        others.append("No TVs available. Check the Nodes or declare a TV in the configuration.");
+      }
     } catch {
       others.textContent = "Couldn’t list other TVs. Reopen to retry.";
     } finally {
       loading = false;
+      first = false;
     }
   });
 
+  const NOTICE_MS = 5000;
   const said = remote.querySelector(".tv-state");
   const off = remote.querySelector(".tv-off");
   const inputPicker = remote.querySelector('[popovertarget="inputs"]');
@@ -107,7 +77,6 @@ export function tv(signal, check) {
   let noticed = null;
 
   function notice(text) {
-    switched.remove();
     note.textContent = text;
     clearTimeout(noticed);
     noticed = setTimeout(() => {
@@ -206,18 +175,25 @@ export function tv(signal, check) {
     );
   }
 
+  function unavailable() {
+    said.textContent = "TV unavailable. Check its Node or choose another TV.";
+    if (!refused) menu.showPopover();
+    refused = true;
+  }
+
   function connect() {
     clearTimeout(retry);
-    if (socket || document.hidden) {
+    if (!socketPath || socket || document.hidden) {
       return;
     }
-    const url = new URL(selected.dataset.socket, location.href);
+    const url = new URL(socketPath, location.href);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     const opened = new WebSocket(url);
     socket = opened;
     let connected = false;
     opened.addEventListener("open", () => {
       connected = true;
+      refused = false;
       // What was typed while disconnected never arrived.
       forget();
       show("connected", "Connected");
@@ -249,11 +225,8 @@ export function tv(signal, check) {
       showTv({ state: "connecting" });
       show("lost", "Disconnected; trying again");
       retry = setTimeout(connect, RETRY_MS);
-      // Refused outright, as when the TV is no longer declared, the page
-      // may say why instead.
-      if (!connected) {
-        check();
-      }
+      if (!connected && !here) check();
+      if (!connected && here) unavailable();
     }, { signal });
   }
 
@@ -370,7 +343,56 @@ export function tv(signal, check) {
     }
   });
 
+  function select(key) {
+    let path;
+    let label;
+    if (here) {
+      // Resolve even a remembered owner against this page's Node links.
+      // The entry Node has no /via/ prefix, including on forwarded pages.
+      const [owner, name, extra] = key.split("/");
+      const node = nodes.find(link => link.dataset.owner === owner);
+      if ((!node && owner !== here) || !name || extra !== undefined ||
+          !/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
+        unavailable();
+        return;
+      }
+      const base = node ? new URL("./", node.href).pathname : root;
+      socketPath = base + "ui/tv/" + name;
+      path = page + key;
+      label = node ? name + " · " + node.textContent.trim() : name;
+      for (const link of nodes) link.pathname += "/" + key;
+    } else {
+      const local = [...menu.querySelectorAll("a[data-socket]")];
+      const link = menu.querySelector("[aria-current]") ||
+        local.find(link => link.href === saved) || local[0];
+      path = link.pathname;
+      socketPath = link.dataset.socket;
+      label = link.textContent;
+      key = link.href;
+    }
+    try {
+      localStorage.setItem(preference, key);
+    } catch {
+      // The remote works without a preference.
+    }
+    replacePath(path);
+    markCurrent();
+    remote.querySelector(".tv-picker span").textContent = label;
+    document.title = label + " · " + document.title;
+    show("connecting", "Connecting");
+    connect();
+  }
+
   showTv({ state: "connecting" });
-  show("connecting", "Connecting");
-  connect();
+  // Legacy /tv/name bookmarks refer to a TV on the selected Node.
+  const requested = menu.querySelector("[aria-current]")?.pathname ||
+    (location.pathname.startsWith(page) ? location.pathname : null);
+  const key = requested ? requested.slice(page.length) : saved;
+  if (here && !key) {
+    first = true;
+    said.textContent = "Choose a TV";
+    menu.showPopover();
+  } else {
+    select(key);
+  }
 }

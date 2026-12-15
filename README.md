@@ -193,8 +193,12 @@ session on the Node, the login screen included.
 The TV Remote controls a smart TV on a Node's LAN, through that Node: its
 buttons, its inputs, turning it on and off, and typing into its text fields.
 Choose a TV at the top of the remote to switch TVs, including those on other
-Nodes. The browser remembers the last TV for each Node. Bookmark a remote
-to open that TV directly.
+Nodes. Over HTTPS, changing TVs keeps the selected Node, and changing Nodes
+keeps the TV. The browser remembers the last TV for that HTTPS address.
+A bookmark opens both the selected Node and the TV.
+
+Over HTTP, each Node remembers its last local TV. If it has none, choose
+a TV to open the remote on the Node that declares it.
 
 Only LG webOS TVs are supported. Declare each TV in the Node's
 [config file](#config-file), at an IPv4 address reserved for it, and on NixOS

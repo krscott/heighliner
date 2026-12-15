@@ -16,6 +16,10 @@ use axum::{
 };
 use hyper_util::rt::TokioIo;
 use maud::{Markup, html};
+use openssl::{
+    asn1::{Asn1Time, Asn1TimeRef},
+    x509::X509,
+};
 use tokio::{net::TcpStream, sync::watch, task::JoinSet, time::timeout};
 use tokio_native_tls::{TlsAcceptor, native_tls};
 
@@ -29,28 +33,60 @@ use crate::{
 
 type Certificate = watch::Receiver<Option<TlsAcceptor>>;
 
-pub(in crate::daemon) fn watch(path: PathBuf, servers: &mut JoinSet<Infallible>) -> Certificate {
+fn current(cert: &X509, now: &Asn1TimeRef) -> bool {
+    cert.not_before() <= now && cert.not_after() > now
+}
+
+pub(super) fn certificate(
+    pem: &[u8],
+    dns: &str,
+    now: &Asn1TimeRef,
+) -> Result<(X509, TlsAcceptor), BoxError> {
+    let cert = X509::from_pem(pem)?;
+    if !current(&cert, now) {
+        return Err("certificate is outside its validity period".into());
+    }
+    if !cert.subject_alt_names().is_some_and(|names| {
+        names.iter().any(|n| {
+            n.dnsname()
+                .is_some_and(|name| name.eq_ignore_ascii_case(dns))
+        })
+    }) {
+        return Err(format!("certificate does not cover {dns}").into());
+    }
+    let identity = native_tls::Identity::from_pkcs8(pem, pem)?;
+    Ok((cert, native_tls::TlsAcceptor::new(identity)?.into()))
+}
+
+pub(in crate::daemon) fn watch(
+    path: PathBuf,
+    dns: String,
+    servers: &mut JoinSet<Infallible>,
+) -> Certificate {
     let (send, receive) = watch::channel(None);
     let reload = async move {
-        let mut previous = Vec::new();
+        let mut loaded: Option<(Vec<u8>, X509)> = None;
         loop {
-            match std::fs::read(&path) {
-                Ok(pem) if pem != previous => match native_tls::Identity::from_pkcs8(&pem, &pem)
-                    .and_then(native_tls::TlsAcceptor::new)
+            let mut refresh = || -> Result<_, BoxError> {
+                let now = Asn1Time::days_from_now(0)?;
+                if loaded
+                    .as_ref()
+                    .is_some_and(|(_, cert)| !current(cert, &now))
                 {
-                    Ok(tls) => {
-                        send.send_replace(Some(tls.into()));
-                        previous = pem;
-                        tracing::info!("loaded HTTPS certificate");
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, file=%path.display(),"invalid HTTPS certificate")
-                    }
-                },
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(%error,file=%path.display(),"can't read HTTPS certificate; check certificate provisioning")
+                    send.send_replace(None);
+                    loaded = None;
                 }
+                let pem = std::fs::read(&path)?;
+                if loaded.as_ref().is_none_or(|(previous, _)| *previous != pem) {
+                    let (cert, tls) = certificate(&pem, &dns, &now)?;
+                    send.send_replace(Some(tls));
+                    loaded = Some((pem, cert));
+                    tracing::info!("loaded HTTPS certificate");
+                }
+                Ok(())
+            };
+            if let Err(error) = refresh() {
+                tracing::warn!(%error, file=%path.display(),"can't load HTTPS certificate; check certificate provisioning");
             }
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
@@ -116,7 +152,7 @@ pub(super) fn connection(path: &str) -> Markup {
 pub(in crate::daemon) fn http(
     web: Router,
     me: Device,
-    port: u16,
+    addr: SocketAddr,
     tls: Option<(u16, Certificate)>,
 ) -> Router {
     let ready = move || {
@@ -131,7 +167,7 @@ pub(in crate::daemon) fn http(
             let entry = request.extensions().get::<Identity>().unwrap().clone();
             let direct = match ready() {
                 Some(port) => format!("https://{}:{port}", me.dns_name),
-                None => format!("http://{}", SocketAddr::new(me.ips[0], port)),
+                None => format!("http://{addr}"),
             };
             let route = Forwarded {
                 entry,
@@ -221,14 +257,9 @@ async fn forward<T: LocalApi + Clone>(
     let Ok(net) = api.current_tailnet().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Some(ip) = net
-        .owned_devices()
-        .find(|d| d.id == id)
-        .and_then(|d| d.ips.first())
-    else {
+    let Some(device) = net.owned_devices().find(|d| d.id == id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let addr = SocketAddr::new(*ip, api.port);
     let Some(path) = request
         .uri()
         .path_and_query()
@@ -245,7 +276,12 @@ async fn forward<T: LocalApi + Clone>(
     } else {
         30
     };
-    match timeout(Duration::from_secs(wait), relay::<T>(request, addr, &path)).await {
+    match timeout(
+        Duration::from_secs(wait),
+        relay::<T>(request, device, api.port, &path),
+    )
+    .await
+    {
         Ok(Ok(response)) => response,
         result => {
             tracing::warn!(%id,?result,"UI forwarding failed");
@@ -260,10 +296,20 @@ async fn forward<T: LocalApi + Clone>(
 
 async fn relay<T: LocalApi>(
     mut request: Request,
-    addr: SocketAddr,
+    device: &Device,
+    port: u16,
     path: &str,
 ) -> Result<Response, BoxError> {
-    let stream = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
+    // Try alternate addresses only before sending anything, never replay a POST.
+    let mut connected = None;
+    for ip in &device.ips {
+        let addr = SocketAddr::new(*ip, port);
+        if let Ok(Ok(stream)) = timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
+            connected = Some((addr, stream));
+            break;
+        }
+    }
+    let (addr, stream) = connected.ok_or("no reachable Tailscale address")?;
     stream.set_nodelay(true)?;
     let (mut client, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
@@ -313,6 +359,16 @@ async fn relay<T: LocalApi>(
         .await?;
     // TODO(#83): Drop the upgrade notice once every Node serves /forward.
     if !response.headers().contains_key("x-heighliner-ui") {
+        if response.status() != StatusCode::NOT_FOUND {
+            return Ok((
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "The destination Node refused forwarding ({}). Check its Tailscale connection.",
+                    response.status()
+                ),
+            )
+                .into_response());
+        }
         return Ok((
             StatusCode::BAD_GATEWAY,
             axum::response::Html(
@@ -335,13 +391,13 @@ async fn relay<T: LocalApi>(
             let mut browser = TokioIo::new(browser);
             let mut server = TokioIo::new(server);
             tokio::select! {
-                _=tokio::io::copy_bidirectional(&mut browser,&mut server)=>{},
-                _=async {
+                _ = tokio::io::copy_bidirectional(&mut browser, &mut server) => {},
+                _ = async {
                     loop {
                         tokio::time::sleep(super::input::RECHECK_EVERY).await;
-                        if recheck.authorize().await.is_err(){break}
+                        if recheck.authorize().await.is_err() { break; }
                     }
-                }=>{}
+                } => {}
             }
         });
     }

@@ -1606,7 +1606,9 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     let desktop = device("desktop", laptop.user, "127.0.0.2");
     let fake = Fake::new(laptop.clone());
     let peer = Fake::new(desktop.clone());
-    fake.add_device(desktop);
+    let mut reported = desktop;
+    reported.ips.insert(0, "127.0.0.9".parse().unwrap());
+    fake.add_device(reported);
     peer.add_device(laptop.clone());
     let input = Arc::new(VirtualInput::recorded());
     let destination = Daemon::open(peer, peer_dir.path(), port)
@@ -1622,6 +1624,12 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
         .unwrap();
     cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
         .unwrap();
+    cert.set_version(2).unwrap();
+    let san = openssl::x509::extension::SubjectAlternativeName::new()
+        .dns(&laptop.dns_name)
+        .build(&cert.x509v3_context(None, None))
+        .unwrap();
+    cert.append_extension(san).unwrap();
     cert.sign(&key, MessageDigest::sha256()).unwrap();
     let pem = dir.path().join("server.pem");
     std::fs::write(
@@ -1633,6 +1641,23 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
         .concat(),
     )
     .unwrap();
+    let bytes = std::fs::read(&pem).unwrap();
+    assert!(
+        https::certificate(
+            &bytes,
+            "renamed.tail.ts.net",
+            &Asn1Time::days_from_now(0).unwrap()
+        )
+        .is_err()
+    );
+    assert!(
+        https::certificate(
+            &bytes,
+            &laptop.dns_name,
+            &Asn1Time::days_from_now(2).unwrap()
+        )
+        .is_err()
+    );
     entry.https = Some((tls_port, pem));
     let _entry = entry.listen().await.unwrap();
     entry.pull_round().await.unwrap();

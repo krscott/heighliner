@@ -713,10 +713,12 @@ impl<T: LocalApi + Clone> Daemon<T> {
         let authorizer = Arc::new(Authorizer::for_tailnet(self.api.clone(), &self.tailnet));
         let mut servers = JoinSet::new();
         let me = self.tailnet.me();
-        let tls = self
-            .https
-            .as_ref()
-            .map(|(port, path)| (*port, ui::https::watch(path.clone(), &mut servers)));
+        let tls = self.https.as_ref().map(|(port, path)| {
+            (
+                *port,
+                ui::https::watch(path.clone(), me.dns_name.clone(), &mut servers),
+            )
+        });
         for ip in &me.ips {
             let addr = SocketAddr::new(*ip, self.port);
             let listener = match TcpListener::bind(addr).await {
@@ -738,9 +740,13 @@ impl<T: LocalApi + Clone> Daemon<T> {
                 match TcpListener::bind(addr).await {
                     Ok(listener) => {
                         let host = format!("{}:{port}", me.dns_name.to_ascii_lowercase());
+                        let mut allowed = BTreeSet::from([host]);
+                        if *port == 443 {
+                            allowed.insert(me.dns_name.to_ascii_lowercase());
+                        }
                         let router = auth::only_for_hosts(
                             ui::https::router(web.clone(), api.clone()),
-                            BTreeSet::from([host]),
+                            allowed,
                         );
                         servers.spawn(auth::serve_with(
                             listener,
@@ -756,7 +762,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             }
             let router = protocol::router(self.db.clone())
                 .merge(api::router(api.clone()))
-                .merge(ui::https::http(web, me.clone(), self.port, secure_port))
+                .merge(ui::https::http(web, me.clone(), addr, secure_port))
                 .merge(peripherals::router(api.clone()))
                 .merge(tvs::router(api));
             let router = auth::only_for_hosts(router, hosts(self.tailnet.me(), self.port));

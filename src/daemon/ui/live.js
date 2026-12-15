@@ -105,19 +105,28 @@ export function live(signal, refresh) {
     }
   }
 
-  const events = new EventSource(new URL("events", import.meta.url));
-  signal.addEventListener("abort", () => events.close());
-  let opened = false;
-  events.addEventListener("changed", update, { signal });
-  events.addEventListener("open", () => {
-    // Catch up on what changed while disconnected.
-    if (opened) {
-      update();
-    } else {
-      show("connected", "Live");
-    }
-    opened = true;
-  }, { signal });
-  events.addEventListener("error", lost, { signal });
+  let events;
+  let retry;
+  let catchUp = false;
+  function connect() {
+    events = new EventSource(new URL("events", import.meta.url));
+    events.addEventListener("changed", update);
+    events.onopen = () => {
+      if (catchUp) update();
+      else show("connected", "Live");
+    };
+    events.onerror = () => {
+      lost();
+      catchUp = true;
+      // A forwarding Node can answer 502 during a restart. Unlike a
+      // dropped connection, this permanently closes the event source.
+      if (events.readyState === EventSource.CLOSED) retry = setTimeout(connect, 3000);
+    };
+  }
+  signal.addEventListener("abort", () => {
+    clearTimeout(retry);
+    events.close();
+  });
   show("connecting", "Connecting");
+  connect();
 }

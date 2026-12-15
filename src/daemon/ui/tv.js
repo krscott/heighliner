@@ -5,15 +5,17 @@
 export function tv(signal, check) {
   // Only follow links supplied by this Node, even if storage is stale.
   const remote = document.querySelector(".tv-remote");
+  const root = new URL("../", import.meta.url).pathname;
+  const preference = root === "/" ? "tv" : root + "tv";
   let saved;
   try {
-    saved = localStorage.getItem("tv");
+    saved = localStorage.getItem(preference);
   } catch {
     // Storage may be disabled.
   }
   function remember(link) {
     try {
-      localStorage.setItem("tv", link.href);
+      localStorage.setItem(preference, link.href);
     } catch {
       // The remote works without a preference.
     }
@@ -57,7 +59,7 @@ export function tv(signal, check) {
   }
   remember(selected);
   const direct = document.getElementById("direct");
-  if (direct) direct.pathname = selected.pathname.slice(new URL("../", import.meta.url).pathname.length - 1);
+  if (direct) direct.pathname = selected.pathname.slice(root.length - 1);
 
   const others = document.getElementById("other-tvs");
   let loading = false;

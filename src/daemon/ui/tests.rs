@@ -1709,6 +1709,29 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     }
     let items = get("/via/n-desktop/items").await;
     assert!(items.contains(r#"action="/via/n-desktop/ui/track""#));
+    // Only links back to the entry Node and its installation assets may
+    // escape the selected Node's prefix. In particular, never submit there.
+    for page in ["", "input", "items", "peripherals", "conflicts", "tv"] {
+        let html = get(&format!("/via/n-desktop/{page}")).await;
+        let back = if page == "tv" {
+            "/tv#available-tvs".to_owned()
+        } else {
+            format!("/{page}")
+        };
+        for attribute in ["href", "action", "src", "data-src", "data-socket"] {
+            let prefix = format!(" {attribute}=\"/");
+            for value in html.split(&prefix).skip(1) {
+                let path = format!("/{}", value.split('"').next().unwrap());
+                let shared = attribute == "href"
+                    && (path == back
+                        || matches!(path.as_str(), "/manifest.webmanifest" | "/icon-192.png"));
+                assert!(
+                    shared || path.starts_with("/via/n-desktop/"),
+                    "on {page}: {attribute}={path}"
+                );
+            }
+        }
+    }
     let post = Request::post("/via/n-desktop/ui/track")
         .header(header::HOST, &host)
         .header(header::ORIGIN, format!("https://{host}"))

@@ -83,14 +83,9 @@ pub(super) async fn same_origin(request: Request, next: Next) -> Response {
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
     let ours = match (origin, host) {
-        (Some(origin), Some(host)) => origin.eq_ignore_ascii_case(&format!(
-            "{}://{host}",
-            if super::https::secure() {
-                "https"
-            } else {
-                "http"
-            }
-        )),
+        (Some(origin), Some(host)) => {
+            origin.eq_ignore_ascii_case(&format!("{}://{host}", super::https::listener_scheme()))
+        }
         _ => false,
     };
     if ours {

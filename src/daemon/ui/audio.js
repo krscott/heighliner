@@ -92,8 +92,8 @@ function audio(signal) {
     if (devices.length || open()) root.dataset.audio = icon;
     else delete root.dataset.audio;
     try {
-      if (devices.length) sessionStorage.setItem("audio-icon", icon);
-      else sessionStorage.removeItem("audio-icon");
+      if (devices.length) sessionStorage.setItem("audio-icon:" + document.documentElement.dataset.node, icon);
+      else sessionStorage.removeItem("audio-icon:" + document.documentElement.dataset.node);
     } catch {
       // Live updates work without storage.
     }

@@ -65,6 +65,7 @@ pub(in crate::daemon) fn watch(
 ) -> Certificate {
     let (send, receive) = watch::channel(None);
     let reload = async move {
+        let mut last_error = None;
         let mut loaded: Option<(Vec<u8>, X509)> = None;
         loop {
             let mut refresh = || -> Result<_, BoxError> {
@@ -85,9 +86,13 @@ pub(in crate::daemon) fn watch(
                 }
                 Ok(())
             };
-            if let Err(error) = refresh() {
+            let error = refresh().err().map(|e| e.to_string());
+            if let Some(error) = &error
+                && Some(error) != last_error.as_ref()
+            {
                 tracing::warn!(%error, file=%path.display(),"can't load HTTPS certificate; check certificate provisioning");
             }
+            last_error = error;
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     };
@@ -101,52 +106,62 @@ struct Forwarded {
     direct: String,
 }
 
-// Scoped to polling one request, including its HTML fragments and redirects.
-// An HTTPS request here has no prefix. Ordinary HTTP has no routing context.
-tokio::task_local! { static ROUTE: Option<Forwarded>; }
+enum Route {
+    Http,
+    Https,
+    Forwarded(Forwarded),
+}
+
+// Scope the rendering context to one request, including fragments and redirects.
+tokio::task_local! { static ROUTE: Route; }
+
+fn route<R>(f: impl Fn(&Route) -> R) -> R {
+    ROUTE.try_with(&f).unwrap_or_else(|_| f(&Route::Http))
+}
 
 pub(super) fn local(path: impl AsRef<str>) -> String {
     let path = path.as_ref();
-    ROUTE
-        .try_with(|route| route.as_ref().map(|r| format!("{}{path}", r.prefix)))
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| path.to_owned())
+    route(|route| match route {
+        Route::Forwarded(r) => format!("{}{path}", r.prefix),
+        _ => path.to_owned(),
+    })
 }
 
 pub(super) fn node_url(id: &NodeId, addr: SocketAddr) -> String {
-    ROUTE
-        .try_with(|route| {
-            if route.as_ref().is_some_and(|r| &r.entry.node == id) {
-                "/".to_owned()
-            } else {
-                format!("/via/{}/", percent_encode(id.as_str()))
-            }
-        })
-        .unwrap_or_else(|_| format!("http://{addr}/"))
+    route(|route| match route {
+        Route::Http => format!("http://{addr}/"),
+        Route::Forwarded(r) if &r.entry.node == id => "/".to_owned(),
+        _ => format!("/via/{}/", percent_encode(id.as_str())),
+    })
 }
 
-pub(super) fn secure() -> bool {
-    ROUTE.try_with(Option::is_none).unwrap_or(false)
+// Forwarded requests arrive over HTTP after the entry Node checks the browser's HTTPS origin.
+pub(super) fn listener_scheme() -> &'static str {
+    route(|r| match r {
+        Route::Https => "https",
+        Route::Forwarded(_) | Route::Http => "http",
+    })
+}
+
+pub(super) fn installable() -> bool {
+    route(|r| !matches!(r, Route::Http))
 }
 
 pub(super) fn forwarded() -> bool {
-    ROUTE.try_with(Option::is_some).unwrap_or(false)
+    route(|r| matches!(r, Route::Forwarded(_)))
 }
 
 pub(super) fn connection(path: &str) -> Markup {
-    ROUTE
-        .try_with(|route| {
-            html! {
-                @if let Some(r)=route {
-                    p.note { "Connected via " (r.entry.name) }
-                    a #direct href={ (r.direct) (path) } target="_blank" rel="noopener noreferrer" {
-                        "Open directly" @if r.direct.starts_with("http:") { " over HTTP" } " ↗"
-                    }
+    route(|route| {
+        html! {
+            @if let Route::Forwarded(r) = route {
+                p.note { "Connected via " (r.entry.name) }
+                a #direct href={ (r.direct) (path) } target="_blank" rel="noopener noreferrer" {
+                    "Open directly" @if r.direct.starts_with("http:") { " over HTTP" } " ↗"
                 }
             }
-        })
-        .unwrap_or_default()
+        }
+    })
 }
 
 pub(in crate::daemon) fn http(
@@ -175,7 +190,9 @@ pub(in crate::daemon) fn http(
                 direct,
             };
             async move {
-                let mut response = ROUTE.scope(Some(route), next.run(request)).await;
+                let mut response = ROUTE
+                    .scope(Route::Forwarded(route), next.run(request))
+                    .await;
                 response
                     .headers_mut()
                     .insert("x-heighliner-ui", "1".parse().unwrap());
@@ -223,10 +240,8 @@ pub(in crate::daemon) fn router<T: LocalApi + Clone>(web: Router, api: Api<T>) -
         )
         .layer(middleware::from_fn(|req: Request, next: Next| async move {
             ROUTE
-                .scope(None, async move {
-                    if req.method() != Method::GET && req.method() != Method::HEAD
-                        || req.headers().contains_key(header::UPGRADE)
-                    {
+                .scope(Route::Https, async move {
+                    if needs_origin(&req) {
                         actions::same_origin(req, next).await
                     } else {
                         next.run(req).await
@@ -234,6 +249,11 @@ pub(in crate::daemon) fn router<T: LocalApi + Clone>(web: Router, api: Api<T>) -
                 })
                 .await
         }))
+}
+
+fn needs_origin(req: &Request) -> bool {
+    !matches!(*req.method(), Method::GET | Method::HEAD)
+        || req.headers().contains_key(header::UPGRADE)
 }
 
 #[derive(serde::Deserialize)]
@@ -329,7 +349,7 @@ async fn relay<T: LocalApi>(
         }
     }
     let upgrade = request.headers().contains_key(header::UPGRADE);
-    if upgrade || request.method() == Method::POST {
+    if needs_origin(&request) {
         builder = builder.header(header::ORIGIN, format!("http://{addr}"));
     }
     let browser = if upgrade {

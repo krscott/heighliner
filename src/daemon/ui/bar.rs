@@ -311,7 +311,7 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
             button.host type="button" popovertarget="nodes" title="Switch Node" {
                 span { (node_name(status, &status.node)) }
                 @if super::https::forwarded() {
-                    span title="Forwarded" aria-label="Forwarded" { "⇄" }
+                    span role="img" title="Forwarded" aria-label="Forwarded" { "⇄" }
                 }
                 (icon(MENU))
             }

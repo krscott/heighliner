@@ -291,7 +291,6 @@ in
       description = "Renew Heighliner's Tailscale certificate";
       after = [ "tailscaled.service" ];
       wants = [ "tailscaled.service" ];
-      wantedBy = [ "multi-user.target" ];
       path = [
         config.services.tailscale.package
         pkgs.jq
@@ -321,7 +320,11 @@ in
     };
     systemd.timers.heighliner-certificate = lib.mkIf cfg.https.enable {
       wantedBy = [ "timers.target" ];
-      timerConfig.OnCalendar = "daily";
+      # Start issuance on activation without holding up boot or a switch.
+      timerConfig = {
+        OnActiveSec = "1s";
+        OnCalendar = "daily";
+      };
     };
 
     systemd.services.heighliner-syncthing = {

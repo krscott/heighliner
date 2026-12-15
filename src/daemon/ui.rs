@@ -57,7 +57,7 @@ const LOGO: &str = "/ui/logo.svg";
 /// Pages load only the daemon's own script, style and images, can't be
 /// framed, and send forms only to it.
 const POLICY: &str = "default-src 'none'; script-src 'self' \
-    'sha256-dSYZZJY3J1vGbUvdPCE+98pDbI6yDn9LFb8mwb4Lk5A='; style-src 'self'; \
+    'sha256-tpOSFwOX6CmwRwBOltg6YXcgib4GVxEt0d8kvBsUhQc='; style-src 'self'; \
     manifest-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; \
     frame-ancestors 'none'";
 
@@ -296,14 +296,14 @@ fn any_page(
     let me = node_name(status, &status.node);
     let markup = html! {
         (DOCTYPE)
-        html lang="en" {
+        html lang="en" data-node=(status.node) {
             head {
                 meta charset="utf-8";
                 // Keep controls above the phone keyboard when the browser can resize the page.
                 meta name="viewport"
                     content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content";
                 title { (title) " · heighliner on " (me) }
-                @if https::secure() || https::forwarded() {
+                @if https::installable() {
                     link rel="manifest" href="/manifest.webmanifest";
                     link rel="apple-touch-icon" href="/icon-192.png";
                 }

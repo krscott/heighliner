@@ -296,11 +296,8 @@ async fn forward<T: LocalApi + Clone>(
         incompatible
     };
     // Pairing a Peripheral can take minutes.
-    let wait = if request.method() == Method::POST {
-        300
-    } else {
-        30
-    };
+    let posting = request.method() == Method::POST;
+    let wait = if posting { 300 } else { 30 };
     match timeout(
         Duration::from_secs(wait),
         relay::<T>(request, device, api.port, &path, incompatible),
@@ -309,10 +306,14 @@ async fn forward<T: LocalApi + Clone>(
     {
         Ok(Ok(response)) => response,
         result => {
-            tracing::warn!(%id,?result,"UI forwarding failed");
+            tracing::warn!(%id, ?result, "UI forwarding failed");
             (
                 StatusCode::BAD_GATEWAY,
-                "Lost contact with this Node. An action may have succeeded. Check the current state before trying again.",
+                if posting {
+                    "Could not confirm the action. Check the current state before trying again."
+                } else {
+                    "Lost contact with this Node. Check its connection before retrying."
+                },
             )
                 .into_response()
         }
@@ -335,7 +336,13 @@ async fn relay<T: LocalApi>(
             break;
         }
     }
-    let (addr, stream) = connected.ok_or("no reachable Tailscale address")?;
+    let Some((addr, stream)) = connected else {
+        return Ok((
+            StatusCode::BAD_GATEWAY,
+            "Could not reach this Node. Check its connection before retrying.",
+        )
+            .into_response());
+    };
     if incompatible {
         return Ok(upgrade_notice(addr, path));
     }

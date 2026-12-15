@@ -9,9 +9,9 @@ let active;
 let pending;
 const uncertain = "Couldn't confirm the result. Check the current state before trying again.";
 let displayed;
-let index = history.state ?? 0;
+let index = history.state?.index ?? 0;
 const scroll = [];
-history.replaceState(index, "");
+if (!history.state) history.replaceState({ index }, "");
 
 function start() {
   active = new AbortController();
@@ -80,11 +80,14 @@ function commit(url, destination, page) {
   if (destination !== undefined) {
     index = destination;
   } else if (url.href !== location.href) {
+    // A reload discards the in-memory positions. A short outgoing page
+    // can clamp the browser's restored scroll before the next body arrives.
     scroll[index] = window.scrollY;
-    history.pushState(index + 1, "", url);
+    history.replaceState({ index, top: window.scrollY }, "");
+    history.pushState({ index: index + 1 }, "", url);
     index++;
   }
-  const top = destination === undefined ? 0 : scroll[index] ?? window.scrollY;
+  const top = destination === undefined ? 0 : scroll[index] ?? history.state.top ?? window.scrollY;
   if (page) {
     show(page, top);
   } else {
@@ -132,7 +135,7 @@ async function visit(url, submission, destination) {
     if (signal.aborted) return;
     const page = new DOMParser().parseFromString(text, "text/html");
     if (page.body.dataset.kind === "outcome" || !page.body.dataset.kind) {
-      if (response.ok && page.body.dataset.kind === "outcome") {
+      if (response.redirected || (response.ok && page.body.dataset.kind === "outcome")) {
         submission?.form.closest("details.confirm")?.removeAttribute("open");
       }
       const reason = trouble(page) || `The daemon answered ${response.status}.`;
@@ -165,7 +168,7 @@ document.addEventListener("click", (event) => {
       event.ctrlKey || event.shiftKey || event.altKey || link.target ||
       link.hasAttribute("download") || link.origin !== location.origin) return;
   event.preventDefault();
-  if (history.state !== index) return;
+  if (history.state.index !== index) return;
   link.closest(":popover-open")?.hidePopover();
   visit(new URL(link.href));
 });
@@ -174,7 +177,7 @@ document.addEventListener("submit", (event) => {
   const form = event.target;
   if (event.defaultPrevented || !form.closest("main") || form.method !== "post") return;
   event.preventDefault();
-  if (pending || history.state !== index) return;
+  if (pending || history.state.index !== index) return;
   const body = new URLSearchParams(new FormData(form, event.submitter));
   visit(new URL(form.getAttribute("action"), location.href), { form, body });
 });
@@ -182,20 +185,20 @@ document.addEventListener("submit", (event) => {
 window.addEventListener("popstate", (event) => {
   // Fragment changes made outside the link handler create unnumbered entries.
   if (event.state === null) {
-    history.replaceState(index + 1, "");
+    history.replaceState({ index: index + 1 }, "");
     index++;
     displayed = new URL(location.href);
     return;
   }
   // Capture before the browser restores scroll on the outgoing body.
   // Leave native restoration enabled for reloads and cross-Node trips.
-  if (event.state === index) {
+  if (event.state.index === index) {
     const interrupted = pending?.posting;
     cancel();
     if (interrupted) report(uncertain);
   } else {
     if (!pending?.traversing) scroll[index] = window.scrollY;
-    visit(new URL(location.href), null, event.state);
+    visit(new URL(location.href), null, event.state.index);
   }
 });
 

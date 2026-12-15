@@ -7,10 +7,10 @@ import { tv } from "./tv.js";
 
 let active;
 let pending;
+const uncertain = "Couldn't confirm the result. Check the current state before trying again.";
 let displayed;
 let index = history.state ?? 0;
 const scroll = [];
-history.scrollRestoration = "manual";
 history.replaceState(index, "");
 
 function start() {
@@ -72,10 +72,10 @@ function report(message) {
 // A fragment jump within the current page keeps its form edits. A link
 // from another page needs the fragment too, which fetch omits from its URL.
 function commit(url, destination, page) {
-  scroll[index] = window.scrollY;
   if (destination !== undefined) {
     index = destination;
   } else if (url.href !== location.href) {
+    scroll[index] = window.scrollY;
     history.pushState(index + 1, "", url);
     index++;
   }
@@ -98,7 +98,7 @@ function busy(value) {
 
 function cancel() {
   if (!pending) return;
-  pending.abort();
+  pending.controller.abort();
   pending = null;
   busy(false);
 }
@@ -106,14 +106,18 @@ function cancel() {
 // Fetch before committing the URL. On Back/Forward the browser has already
 // moved, so return to the displayed entry if that fetch fails.
 async function visit(url, submission, destination) {
+  // An aborted POST may already have taken effect on the Node.
+  const interrupted = pending?.posting;
   cancel();
   if (!submission && (url.hash || displayed.hash) &&
       url.pathname === displayed.pathname && url.search === displayed.search) {
     commit(url, destination);
+    if (interrupted) report(uncertain);
     return;
   }
-  pending = new AbortController();
-  const { signal } = pending;
+  const controller = new AbortController();
+  pending = { controller, posting: !!submission || interrupted };
+  const { signal } = controller;
   busy(true);
   try {
     const response = await fetch(url, {
@@ -126,14 +130,16 @@ async function visit(url, submission, destination) {
       if (response.ok && page.body.dataset.kind === "outcome") {
         submission?.form.closest("details.confirm")?.removeAttribute("open");
       }
-      report(trouble(page) || `The daemon answered ${response.status}.`);
+      const reason = trouble(page) || `The daemon answered ${response.status}.`;
+      report(interrupted ? uncertain + " " + reason : reason);
       return;
     }
     commit(response.redirected ? new URL(response.url) : url, destination, page);
+    if (interrupted) report(uncertain);
   } catch {
     if (!signal.aborted) {
-      report(submission
-        ? "Couldn't confirm the result. Check the current state before trying again."
+      report(submission || interrupted
+        ? uncertain
         : "Couldn't load the page. Check the connection and try again.");
     }
   } finally {
@@ -165,8 +171,16 @@ document.addEventListener("submit", (event) => {
 });
 
 window.addEventListener("popstate", (event) => {
-  if (event.state === index) cancel();
-  else visit(new URL(location.href), null, event.state);
+  // Capture before the browser restores scroll on the outgoing body.
+  // Leave native restoration enabled for reloads and cross-Node trips.
+  if (event.state === index) {
+    const interrupted = pending?.posting;
+    cancel();
+    if (interrupted) report(uncertain);
+  } else {
+    scroll[index] = window.scrollY;
+    visit(new URL(location.href), null, event.state);
+  }
 });
 
 start();

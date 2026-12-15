@@ -1632,32 +1632,19 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     cert.append_extension(san).unwrap();
     cert.sign(&key, MessageDigest::sha256()).unwrap();
     let pem = dir.path().join("server.pem");
-    std::fs::write(
-        &pem,
-        [
-            key.private_key_to_pem_pkcs8().unwrap(),
-            cert.build().to_pem().unwrap(),
-        ]
-        .concat(),
-    )
-    .unwrap();
-    let bytes = std::fs::read(&pem).unwrap();
-    assert!(
-        https::certificate(
-            &bytes,
-            "renamed.tail.ts.net",
-            &Asn1Time::days_from_now(0).unwrap()
-        )
-        .is_err()
-    );
-    assert!(
-        https::certificate(
-            &bytes,
-            &laptop.dns_name,
-            &Asn1Time::days_from_now(2).unwrap()
-        )
-        .is_err()
-    );
+    let leaf = cert.build().to_pem().unwrap();
+    let wrong_key = PKey::generate_ed25519()
+        .unwrap()
+        .private_key_to_pem_pkcs8()
+        .unwrap();
+    let mismatched = [wrong_key, leaf.clone()].concat();
+    let bytes = [key.private_key_to_pem_pkcs8().unwrap(), leaf].concat();
+    let now = Asn1Time::days_from_now(0).unwrap();
+    let expired = Asn1Time::days_from_now(2).unwrap();
+    assert!(https::certificate(&mismatched, &laptop.dns_name, &now).is_err());
+    assert!(https::certificate(&bytes, "renamed.tail.ts.net", &now).is_err());
+    assert!(https::certificate(&bytes, &laptop.dns_name, &expired).is_err());
+    std::fs::write(&pem, bytes).unwrap();
     entry.https = Some((tls_port, pem));
     let _entry = entry.listen().await.unwrap();
     entry.pull_round().await.unwrap();
@@ -1767,6 +1754,19 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
             "{path}"
         );
     }
+    let peer_id = destination.tailnet.me().id.clone();
+    entry
+        .remote
+        .lock()
+        .unwrap()
+        .incompatible
+        .insert(peer_id.clone(), protocol::MAJOR + 1);
+    let (status, body) = crate::http::get(connect().await, &host, "/via/n-desktop/input")
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(String::from_utf8_lossy(&body).contains(&format!("http://127.0.0.2:{port}/input")));
+    entry.remote.lock().unwrap().incompatible.remove(&peer_id);
     let socket = async |origin: &str| {
         let mut request = format!("wss://{host}/via/n-desktop/ui/input")
             .into_client_request()

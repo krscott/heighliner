@@ -152,7 +152,11 @@ in
       port = lib.mkOption {
         type = lib.types.port;
         default = 7132;
-        description = "Port for the HTTPS UI on this Node's Tailscale addresses.";
+        description = ''
+          Port for the HTTPS UI on this Node's Tailscale addresses.
+          Choose a port the service user can bind. The module does not
+          grant permission to bind privileged ports such as 443.
+        '';
       };
     };
 

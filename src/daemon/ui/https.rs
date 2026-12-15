@@ -54,6 +54,10 @@ pub(super) fn certificate(
     }) {
         return Err(format!("certificate does not cover {dns}").into());
     }
+    let key = openssl::pkey::PKey::private_key_from_pem(pem)?;
+    if !cert.public_key()?.public_eq(&key) {
+        return Err("certificate and private key do not match".into());
+    }
     let identity = native_tls::Identity::from_pkcs8(pem, pem)?;
     Ok((cert, native_tls::TlsAcceptor::new(identity)?.into()))
 }
@@ -267,13 +271,6 @@ async fn forward<T: LocalApi + Clone>(
     request: Request,
 ) -> Response {
     let id = target.node;
-    if !api.remote.lock().unwrap().states.contains_key(&id) {
-        return (
-            StatusCode::NOT_FOUND,
-            "Unknown Node. Wait for Fleet discovery or open the Node directly.",
-        )
-            .into_response();
-    }
     let Ok(net) = api.current_tailnet().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -290,6 +287,14 @@ async fn forward<T: LocalApi + Clone>(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let path = format!("/{path}");
+    let incompatible = {
+        let remote = api.remote.lock().unwrap();
+        let incompatible = remote.incompatible.contains_key(&id);
+        if !incompatible && !remote.states.contains_key(&id) {
+            return (StatusCode::NOT_FOUND, "Could not verify this Node. Check that both Nodes are online and running Heighliner.").into_response();
+        }
+        incompatible
+    };
     // Pairing a Peripheral can take minutes.
     let wait = if request.method() == Method::POST {
         300
@@ -298,7 +303,7 @@ async fn forward<T: LocalApi + Clone>(
     };
     match timeout(
         Duration::from_secs(wait),
-        relay::<T>(request, device, api.port, &path),
+        relay::<T>(request, device, api.port, &path, incompatible),
     )
     .await
     {
@@ -307,7 +312,7 @@ async fn forward<T: LocalApi + Clone>(
             tracing::warn!(%id,?result,"UI forwarding failed");
             (
                 StatusCode::BAD_GATEWAY,
-                "Could not reach this Node. Check its connection before retrying.",
+                "Lost contact with this Node. An action may have succeeded. Check the current state before trying again.",
             )
                 .into_response()
         }
@@ -319,6 +324,7 @@ async fn relay<T: LocalApi>(
     device: &Device,
     port: u16,
     path: &str,
+    incompatible: bool,
 ) -> Result<Response, BoxError> {
     // Try alternate addresses only before sending anything, never replay a POST.
     let mut connected = None;
@@ -330,6 +336,9 @@ async fn relay<T: LocalApi>(
         }
     }
     let (addr, stream) = connected.ok_or("no reachable Tailscale address")?;
+    if incompatible {
+        return Ok(upgrade_notice(addr, path));
+    }
     stream.set_nodelay(true)?;
     let (mut client, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
@@ -389,17 +398,7 @@ async fn relay<T: LocalApi>(
             )
                 .into_response());
         }
-        return Ok((
-            StatusCode::BAD_GATEWAY,
-            axum::response::Html(
-                html! {
-                    p {"Upgrade this Node to use it through Heighliner."}
-                    a href={ "http://" (addr) (path) } {"Open directly over HTTP"}
-                }
-                .into_string(),
-            ),
-        )
-            .into_response());
+        return Ok(upgrade_notice(addr, path));
     }
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         let (browser, recheck) = browser.ok_or("unexpected upgrade")?;
@@ -425,4 +424,16 @@ async fn relay<T: LocalApi>(
     response.headers_mut().remove(header::SET_COOKIE);
     response.headers_mut().remove("x-heighliner-ui");
     Ok(response.map(Body::new))
+}
+
+fn upgrade_notice(addr: SocketAddr, path: &str) -> Response {
+    let notice = html! {
+        p {"These Nodes can't forward this page. Upgrade the older version of Heighliner."}
+        a href={ "http://" (addr) (path) } {"Open directly over HTTP"}
+    };
+    (
+        StatusCode::BAD_GATEWAY,
+        axum::response::Html(notice.into_string()),
+    )
+        .into_response()
 }

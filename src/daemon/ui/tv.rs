@@ -304,10 +304,11 @@ async fn serve<T: LocalApi + Clone>(
     let worker = {
         let (api, name, tv) = (api.clone(), name.clone(), tv.clone());
         tokio::spawn(async move {
+            let declared = || api.own_tvs().get(&name) == Some(&tv);
             while let Some(action) = queued.recv().await {
                 // One queued before the declaration changed is dropped,
                 // and the socket closes at its next check.
-                if api.own_tvs().get(&name) != Some(&tv) {
+                if !declared() {
                     continue;
                 }
                 // A phone can sleep immediately after a selection. Finish it,
@@ -316,7 +317,7 @@ async fn serve<T: LocalApi + Clone>(
                 let result = tokio::select! {
                     biased;
                     () = refuse.closed(), if !selection => continue,
-                    result = api.tvs.act(&name, &tv, action) => result,
+                    result = api.tvs.act_if_declared(&name, &tv, action, declared) => result,
                 };
                 if let Err(refused) = result {
                     let message = match refused {

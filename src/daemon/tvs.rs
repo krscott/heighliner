@@ -38,6 +38,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
 fn refusal(error: tv::Error) -> Refusal {
     use tv::Error;
     let status = match &error {
+        Error::Changed => StatusCode::CONFLICT,
         Error::TooLong => StatusCode::BAD_REQUEST,
         Error::Wake(_) => StatusCode::INTERNAL_SERVER_ERROR,
         Error::Unreachable(_)
@@ -140,11 +141,15 @@ impl<T: LocalApi + Clone> Api<T> {
     /// the request is dropped.
     pub(super) async fn act_on_tv(&self, name: &str, action: Action) -> Result<(), Refusal> {
         let (name, tv) = self.own_tv(name).await?;
-        let tvs = self.tvs.clone();
-        tokio::spawn(async move { tvs.act(&name, &tv, action).await })
-            .await
-            .expect("TV actions don't panic")
-            .map_err(refusal)
+        let api = self.clone();
+        tokio::spawn(async move {
+            api.tvs
+                .act_if_declared(&name, &tv, action, || api.own_tvs().get(&name) == Some(&tv))
+                .await
+        })
+        .await
+        .expect("TV actions don't panic")
+        .map_err(refusal)
     }
 }
 

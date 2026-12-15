@@ -572,11 +572,15 @@ async fn selecting_an_app_or_input_wakes_before_acting() {
         let f = fixture().await;
         f.pair().await;
         let mut page = f.tvs.watch(&f.name, &f.declared);
-        f.tv.turn_off();
-        assert!(matches!(page.changed().await, TvState::Off { .. }));
+        if matches!(action, Action::App { .. }) {
+            f.act(Action::Off).await.unwrap();
+        } else {
+            f.tv.screen().standby = true;
+        }
         let wake = async {
             while !matches!(page.changed().await, TvState::Waking) {}
             f.tv.screen().off = false;
+            f.tv.screen().standby = false;
         };
         let selecting = f.act(action.clone());
         tokio::pin!(selecting);
@@ -634,4 +638,31 @@ async fn a_tv_that_ignores_app_discovery_still_accepts_commands() {
     .await
     .unwrap();
     assert_eq!(f.tv.screen().input, "HDMI_2");
+}
+
+#[tokio::test]
+async fn a_selection_rechecks_the_tv_after_pairing() {
+    let f = fixture().await;
+    let mut page = f.tvs.watch(&f.name, &f.declared);
+    let declared = AtomicBool::new(true);
+    let selecting = f.tvs.act_if_declared(
+        &f.name,
+        &f.declared,
+        Action::App {
+            id: "netflix".into(),
+        },
+        || declared.load(Ordering::SeqCst),
+    );
+    let remove = async {
+        while !matches!(page.state(), TvState::Pairing) {
+            page.changed().await;
+        }
+        declared.store(false, Ordering::SeqCst);
+        f.tv.accept();
+    };
+    let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(selecting, remove) })
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(Error::Changed)));
+    assert!(f.tv.screen().app.is_none());
 }

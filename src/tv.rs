@@ -320,6 +320,8 @@ pub enum TvState {
 /// Why something couldn't be done with a TV.
 #[derive(Debug)]
 pub enum Error {
+    /// The TV was removed or reassigned while waiting for it.
+    Changed,
     /// It couldn't be reached.
     Unreachable(String),
     Pairing(String),
@@ -340,6 +342,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Changed => f.write_str("the TV declaration changed; reopen the remote"),
             Self::Unreachable(why) => write!(f, "the TV is off or can't be reached: {why}"),
             Self::Pairing(why) | Self::Tls(why) => f.write_str(why),
             Self::Failed(error) => error.fmt(f),
@@ -541,6 +544,17 @@ impl Tvs {
 
     /// Carries out `action` on the TV.
     pub async fn act(&self, name: &TvName, tv: &Tv, action: Action) -> Result<(), Error> {
+        self.act_if_declared(name, tv, action, || true).await
+    }
+
+    /// Recheck the destination after waiting for a selection's TV to wake.
+    pub(crate) async fn act_if_declared(
+        &self,
+        name: &TvName,
+        tv: &Tv,
+        action: Action,
+        declared: impl Fn() -> bool,
+    ) -> Result<(), Error> {
         match action {
             Action::On => self.turn_on(name, tv).await,
             Action::Off => {
@@ -555,13 +569,13 @@ impl Tvs {
                 Ok(())
             }
             Action::App { id } => {
-                let (hold, client) = self.for_selection(name, tv).await?;
+                let (hold, client) = self.for_selection(name, tv, declared).await?;
                 client.launch(&id).await.map_err(Error::Failed)?;
                 hold.0.update_menus(|menus| menus.launched(id));
                 Ok(())
             }
             Action::Input { id } => {
-                let (_hold, client) = self.for_selection(name, tv).await?;
+                let (_hold, client) = self.for_selection(name, tv, declared).await?;
                 client.switch_input(&id).await.map_err(Error::Failed)
             }
             Action::Text {
@@ -590,17 +604,35 @@ impl Tvs {
         }
     }
 
-    async fn for_selection(&self, name: &TvName, tv: &Tv) -> Result<(Hold, Arc<Client>), Error> {
-        match self.ready(name, tv).await {
-            Err(Error::Unreachable(why)) => {
-                if self.pairings.get(name).macs.is_empty() {
-                    return Err(Error::NoMac(why));
+    async fn for_selection(
+        &self,
+        name: &TvName,
+        tv: &Tv,
+        declared: impl Fn() -> bool,
+    ) -> Result<(Hold, Arc<Client>), Error> {
+        // A TV can enter standby without closing the socket between power checks.
+        let why = match self.ready(name, tv).await {
+            Ok((hold, client)) => {
+                if client.in_standby().await {
+                    client.close(IN_STANDBY);
                 }
-                self.turn_on(name, tv).await?;
-                self.ready(name, tv).await
+                if !client.is_closed() {
+                    return declared().then_some((hold, client)).ok_or(Error::Changed);
+                }
+                client.closed().await
             }
-            result => result,
+            Err(Error::Unreachable(why)) => why,
+            Err(error) => return Err(error),
+        };
+        if !declared() {
+            return Err(Error::Changed);
         }
+        if self.pairings.get(name).macs.is_empty() {
+            return Err(Error::NoMac(why));
+        }
+        self.turn_on(name, tv).await?;
+        let ready = self.ready(name, tv).await?;
+        declared().then_some(ready).ok_or(Error::Changed)
     }
 
     pub async fn inputs(&self, name: &TvName, tv: &Tv) -> Result<Vec<Input>, Error> {
@@ -713,6 +745,10 @@ struct Connection {
 }
 
 impl Link {
+    fn ready(&self) -> bool {
+        matches!(self, Self::On { client } if !client.is_closed())
+    }
+
     fn failed(&self) -> bool {
         matches!(self, Self::Off { .. } | Self::TlsFailed { .. })
     }
@@ -779,14 +815,14 @@ impl Session {
         tokio::spawn(async move {
             let session = &hold.0;
             let settled = states.wait_for(|c| {
-                matches!(
-                    c.link,
-                    Link::On { .. }
-                        | Link::Off {
+                c.link.ready()
+                    || matches!(
+                        c.link,
+                        Link::Off {
                             pairing_failed: true,
                             ..
                         }
-                )
+                    )
             });
             let result = match tokio::time::timeout(timeout, settled).await {
                 Ok(Ok(state)) => match &state.link {
@@ -852,7 +888,7 @@ impl Session {
         self.retry();
         let mut states = self.state.subscribe();
         let settled = states
-            .wait_for(|c| matches!(c.link, Link::On { .. }) || c.link.failed())
+            .wait_for(|c| c.link.ready() || c.link.failed())
             .await
             .expect("the session holds its sender");
         match &settled.link {

@@ -536,10 +536,13 @@ async fn only_successful_launches_reorder_apps_even_after_a_restart() {
     let inputs = tvs.inputs(&f.name, &f.declared).await.unwrap();
     assert_eq!(inputs[0].id, "HDMI_1");
     assert_eq!(inputs[1].connected, None);
+    f.tv.screen().refuse_inputs = true;
     f.tv.screen().off = false;
     tvs.act(&f.name, &f.declared, press(&[Button::Home]))
         .await
         .unwrap();
+    let page = tvs.watch(&f.name, &f.declared);
+    assert!(matches!(page.state(), TvState::On { inputs: saved, .. } if saved == &inputs));
     f.tv.screen().refuse_apps = false;
     assert_eq!(tvs.apps(&f.name, &f.declared).await.unwrap(), apps);
 }
@@ -580,4 +583,30 @@ async fn selecting_an_app_or_input_wakes_before_acting() {
             _ => unreachable!(),
         }
     }
+}
+
+#[tokio::test]
+async fn a_launch_before_app_discovery_counts_towards_recency() {
+    let f = fixture().await;
+    f.tv.screen().refuse_apps = true;
+    f.pair().await;
+    f.tv.screen().refuse_apps = false;
+    f.act(Action::App {
+        id: "netflix".into(),
+    })
+    .await
+    .unwrap();
+    let apps = f.tvs.apps(&f.name, &f.declared).await.unwrap();
+    assert_eq!(apps[0].id, "netflix");
+}
+
+#[tokio::test]
+async fn pairing_denied_during_wake_reports_the_refusal() {
+    let f = fixture().await;
+    f.tv.screen().deny = true;
+    let session = f.tvs.session(&f.name, &f.declared);
+    let result = tokio::time::timeout(WAIT, session.wait_for_wake(WAKE_TIMEOUT))
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(Error::Pairing(why)) if why.contains("turned down pairing")));
 }

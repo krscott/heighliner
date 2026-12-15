@@ -572,7 +572,12 @@ impl Client {
                     .and_then(Value::as_str)
                     .unwrap_or(&id)
                     .to_owned();
-                let connected = device.get("connected").and_then(Value::as_bool);
+                let connected = Some(
+                    device
+                        .get("connected")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                );
                 Some(Input {
                     id,
                     label,

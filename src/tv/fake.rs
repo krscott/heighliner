@@ -30,6 +30,7 @@ pub(crate) struct Screen {
     pub input: String,
     pub app: Option<String>,
     pub refuse_apps: bool,
+    pub refuse_inputs: bool,
     /// The text in the field its system keyboard is open for, if open.
     pub text: Option<String>,
     pub presses: Vec<String>,
@@ -208,6 +209,7 @@ async fn serve(
                     }
                     _ => Err("can't launch app"),
                 },
+                "ssap://tv/getExternalInputList" if screen.refuse_inputs => Err("not supported"),
                 "ssap://tv/getExternalInputList" => Ok(json!({ "devices": [
                     { "id": "HDMI_1", "label": "HDMI 1", "connected": true },
                     { "id": "HDMI_2", "label": "Console", "connected": false },

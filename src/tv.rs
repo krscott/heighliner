@@ -5,8 +5,8 @@
 //! The daemon holds one connection to a TV while it is in use: while a TV
 //! page is open, and for [`IDLE`] after its last command. Using a TV with no
 //! saved key pairs with it, which has the TV show a prompt to accept. The
-//! key it returns, and its MAC addresses, which turning it on needs, are
-//! kept in the state directory.
+//! state directory holds its key, MAC addresses for wake, the last known
+//! apps and inputs, and the order apps were launched in.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -252,9 +252,10 @@ impl Menus {
             && let Some(index) = apps.iter().position(|app| app.id == id)
         {
             apps[..=index].rotate_right(1);
-            self.recent.retain(|other| other != &id);
-            self.recent.insert(0, id);
         }
+        // The CLI can launch by ID before discovery succeeds.
+        self.recent.retain(|other| other != &id);
+        self.recent.insert(0, id);
     }
 }
 
@@ -776,17 +777,29 @@ impl Session {
         let mut states = self.state.subscribe();
         tokio::spawn(async move {
             let session = &hold.0;
-            let on = states.wait_for(|c| matches!(c.link, Link::On { .. }));
-            let ready = matches!(tokio::time::timeout(timeout, on).await, Ok(Ok(_)));
+            let settled = states.wait_for(|c| {
+                matches!(
+                    c.link,
+                    Link::On { .. }
+                        | Link::Off {
+                            pairing_failed: true,
+                            ..
+                        }
+                )
+            });
+            let result = match tokio::time::timeout(timeout, settled).await {
+                Ok(Ok(state)) => match &state.link {
+                    Link::Off { why, .. } => Err(Error::Pairing(why.clone())),
+                    _ => Ok(()),
+                },
+                _ => Err(match &session.state.borrow().link {
+                    Link::TlsFailed { why } => Error::Tls(why.clone()),
+                    Link::Off { why, .. } => Error::DidNotWake(why.clone()),
+                    _ => Error::DidNotWake("it didn't answer in time".to_owned()),
+                }),
+            };
             session.state.send_modify(|c| c.wakes -= 1);
-            if ready {
-                return Ok(());
-            }
-            Err(match &session.state.borrow().link {
-                Link::TlsFailed { why } => Error::Tls(why.clone()),
-                Link::Off { why, .. } => Error::DidNotWake(why.clone()),
-                _ => Error::DidNotWake("it didn't answer in time".to_owned()),
-            })
+            result
         })
         .await
         .expect("the wake task completes")
@@ -963,7 +976,10 @@ impl Session {
         self.update_menus(|menus| {
             match inputs {
                 Ok(inputs) => menus.inputs = Some(inputs),
-                Err(error) => tracing::warn!(tv = %self.name, %error, "can't list the TV's inputs"),
+                Err(error) => {
+                    menus.inputs = menus.saved_inputs();
+                    tracing::warn!(tv = %self.name, %error, "can't list the TV's inputs");
+                }
             }
             match apps {
                 Ok(apps) => menus.set_apps(apps),

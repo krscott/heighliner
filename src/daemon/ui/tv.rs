@@ -293,19 +293,20 @@ async fn serve<T: LocalApi + Clone>(
         let (api, name, tv) = (api.clone(), name.clone(), tv.clone());
         tokio::spawn(async move {
             while let Some(action) = queued.recv().await {
-                // A phone can sleep immediately after a selection. Finish
-                // those requests, but discard other queued keys on disconnect.
-                if refuse.is_closed()
-                    && !matches!(action, Action::App { .. } | Action::Input { .. })
-                {
-                    continue;
-                }
                 // One queued before the declaration changed is dropped,
                 // and the socket closes at its next check.
                 if api.own_tvs().get(&name) != Some(&tv) {
                     continue;
                 }
-                if let Err(refused) = api.tvs.act(&name, &tv, action).await {
+                // A phone can sleep immediately after a selection. Finish it,
+                // but cancel other commands as soon as the page leaves.
+                let selection = matches!(action, Action::App { .. } | Action::Input { .. });
+                let result = tokio::select! {
+                    biased;
+                    () = refuse.closed(), if !selection => continue,
+                    result = api.tvs.act(&name, &tv, action) => result,
+                };
+                if let Err(refused) = result {
                     let message = match refused {
                         crate::tv::Error::DidNotWake(_) => {
                             "the TV didn't respond within a minute. Check its network and mobile wake settings."
@@ -379,11 +380,7 @@ async fn serve<T: LocalApi + Clone>(
                 Err(error) => Some(format!("can't read the message: {error}")),
             },
             ws::Message::Binary(_) => Some("messages must be text".to_owned()),
-            ws::Message::Close(_) => {
-                drop(refusals);
-                let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
-                return;
-            }
+            ws::Message::Close(_) => break,
             ws::Message::Ping(_) | ws::Message::Pong(_) => None,
         };
         if let Some(refused) = refused {
@@ -393,4 +390,9 @@ async fn serve<T: LocalApi + Clone>(
             }
         }
     }
+    if !declared() {
+        worker.abort();
+    }
+    drop(refusals);
+    let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
 }

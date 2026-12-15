@@ -1557,6 +1557,11 @@ async fn a_tv_selection_finishes_after_the_page_closes() {
     let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     // Hold the TV at its prompt until the server has processed the close.
     while next_said(&mut socket).await["state"] != "pairing" {}
+    fake.screen().text = Some(String::new());
+    socket
+        .send(Message::text(r#"{"action":"text","text":"cancel me"}"#))
+        .await
+        .unwrap();
     socket
         .send(Message::text(r#"{"action":"app","id":"netflix"}"#))
         .await
@@ -1571,6 +1576,7 @@ async fn a_tv_selection_finishes_after_the_page_closes() {
     })
     .await
     .unwrap();
+    assert_eq!(fake.screen().text.as_deref(), Some(""));
 }
 
 #[tokio::test]

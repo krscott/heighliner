@@ -72,6 +72,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
         .route(EVENTS, get(events::<T>))
         .route("/ui/style.css", get(style))
         .route("/ui/live.js", get(script))
+        .route("/ui/navigate.js", get(navigate))
         .route(LOGO, get(logo))
         .with_state(api.clone())
         .merge(bar::router(api.clone()))
@@ -111,6 +112,13 @@ async fn script() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         include_str!("ui/live.js"),
+    )
+}
+
+async fn navigate() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("ui/navigate.js"),
     )
 }
 
@@ -300,15 +308,9 @@ fn any_page(
                 script data-audio[crate::daemon::audio::enabled()] {
                     (maud::PreEscaped(include_str!("ui/icons.js")))
                 }
-                script src="/ui/bar.js" defer {}
-                @match kind {
-                    Kind::Live => {
-                        script src="/ui/live.js" defer {}
-                        noscript { meta http-equiv="refresh" content=(TICK.as_secs()); }
-                    }
-                    Kind::Outcome => {}
-                    Kind::Controls => { script src="/ui/input.js" defer {} }
-                    Kind::Remote => { script src="/ui/tv.js" defer {} }
+                script type="module" src="/ui/navigate.js" {}
+                @if kind == Kind::Live {
+                    noscript { meta http-equiv="refresh" content=(TICK.as_secs()); }
                 }
             }
             body data-kind=(kind.name()) {

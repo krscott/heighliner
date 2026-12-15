@@ -1,0 +1,133 @@
+// Keep the fullscreen document and its history. Each server-rendered body
+// owns its connections, timers and listeners until the next one takes over.
+import { bar, trouble } from "./bar.js";
+import { input } from "./input.js";
+import { live } from "./live.js";
+import { tv } from "./tv.js";
+
+let active;
+let pending;
+let index = history.state ?? 0;
+const scroll = [];
+history.scrollRestoration = "manual";
+history.replaceState(index, "");
+
+function start() {
+  active = new AbortController();
+  const { signal } = active;
+  bar(signal);
+  switch (document.body.dataset.kind) {
+    case "live": live(signal, refresh); break;
+    case "controls": input(signal, check); break;
+    case "remote": tv(signal, check); break;
+  }
+
+  // A refused socket may mean the controls are no longer available.
+  const url = location.href;
+  let checking = false;
+  async function check() {
+    if (checking || pending) return;
+    checking = true;
+    try {
+      const response = await fetch(url, { signal });
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      if (page.body.dataset.kind && page.body.dataset.kind !== document.body.dataset.kind) {
+        refresh(page);
+      }
+    } catch {
+      // Check again on the next refusal.
+    } finally {
+      checking = false;
+    }
+  }
+
+  function refresh(page) {
+    if (!signal.aborted && !pending) show(page, window.scrollY);
+  }
+}
+
+function show(page, top) {
+  active.abort();
+  document.title = page.title;
+  document.body.replaceWith(page.body);
+  start();
+  window.scrollTo(0, top);
+}
+
+function report(message) {
+  document.querySelector(".navigation-error")?.remove();
+  const notice = document.createElement("div");
+  notice.className = "bar-note navigation-error";
+  notice.setAttribute("role", "alert");
+  const close = document.createElement("button");
+  close.type = "button";
+  close.textContent = "Dismiss";
+  close.onclick = () => notice.remove();
+  notice.append(message, " ", close);
+  document.querySelector(".bar").append(notice);
+}
+
+// Fetch before committing the URL. On Back/Forward the browser has already
+// moved, so return to the displayed entry if that fetch fails.
+async function visit(url, body, destination) {
+  pending?.abort();
+  const request = pending = new AbortController();
+  const { signal } = request;
+  try {
+    const response = await fetch(url, {
+      method: body ? "POST" : "GET", body, signal, mode: "same-origin",
+    });
+    const text = await response.text();
+    if (signal.aborted) return;
+    const page = new DOMParser().parseFromString(text, "text/html");
+    if (page.body.dataset.kind === "outcome" || !page.body.dataset.kind) {
+      report(trouble(text) || `The daemon answered ${response.status}.`);
+      return;
+    }
+    scroll[index] = window.scrollY;
+    if (destination !== undefined) {
+      index = destination;
+    } else if (response.url !== location.href) {
+      history.pushState(++index, "", response.url);
+    }
+    show(page, destination === undefined ? 0 : scroll[index] ?? 0);
+  } catch {
+    if (!signal.aborted) {
+      report(body
+        ? "Couldn't confirm the result. Check the current state before trying again."
+        : "Couldn't load the page. Check the connection and try again.");
+    }
+  } finally {
+    if (!signal.aborted) {
+      pending = null;
+      if (destination !== undefined && destination !== index) history.go(index - destination);
+    }
+  }
+}
+
+document.addEventListener("click", (event) => {
+  const link = event.target.closest("a[href]");
+  if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey ||
+      event.ctrlKey || event.shiftKey || event.altKey || link.target ||
+      link.hasAttribute("download") || link.origin !== location.origin || link.hash) return;
+  event.preventDefault();
+  if (history.state !== index) return;
+  link.closest(":popover-open")?.hidePopover();
+  visit(link.href);
+});
+
+document.addEventListener("submit", (event) => {
+  const form = event.target;
+  if (event.defaultPrevented || !form.closest("main") || form.method !== "post") return;
+  event.preventDefault();
+  if (pending || history.state !== index) return;
+  visit(form.getAttribute("action"), new URLSearchParams(new FormData(form, event.submitter)));
+});
+
+window.addEventListener("popstate", (event) => {
+  pending?.abort();
+  pending = null;
+  if (event.state !== index) visit(location.href, null, event.state);
+});
+
+start();

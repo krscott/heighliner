@@ -39,18 +39,22 @@
             meta.mainProgram = "heighliner";
           };
 
-        vmTestsFor = vmPackage: {
-          egress = import ./nix/tests/egress.nix {
-            inherit pkgs;
-            module = ./nix/module.nix;
-            package = vmPackage;
+        vmTestsFor =
+          vmPackage:
+          let
+            vmTest =
+              path:
+              import path {
+                inherit pkgs;
+                module = ./nix/module.nix;
+                package = vmPackage;
+              };
+          in
+          {
+            databases = vmTest ./nix/tests/databases.nix;
+            egress = vmTest ./nix/tests/egress.nix;
+            fleet = vmTest ./nix/tests/fleet.nix;
           };
-          fleet = import ./nix/tests/fleet.nix {
-            inherit pkgs;
-            module = ./nix/module.nix;
-            package = vmPackage;
-          };
-        };
       in
       {
         packages = {

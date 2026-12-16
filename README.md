@@ -47,6 +47,20 @@ can use them. The module opens heighliner's ports (7130, 7131 for
 [nix/module.nix](nix/module.nix) for the other options, such as
 `retentionDays`.
 
+### Local CouchDB
+
+Set `services.heighliner.databases.enable = true;` on a Node to provision
+a standalone CouchDB at `127.0.0.1:15984`. Leave that port free. The
+`heighliner-couchdb` service keeps its data in `/var/lib/heighliner-couchdb`
+and can run alongside the default NixOS CouchDB service. It opens no
+firewall ports and works offline.
+
+The module generates a local password for the `heighliner` administrator
+and supplies it to both services as the systemd credential `couchdb-password`.
+Treat the Heighliner service user as a database administrator. This option
+is off by default and only provisions CouchDB. It doesn't place databases
+or replicate them between Nodes.
+
 ## Tailscale setup
 
 - Log each Node in to Tailscale as the user who owns the Fleet. A tagged device

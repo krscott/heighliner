@@ -442,7 +442,9 @@ pkgs.testers.runNixOSTest {
 
         def caught_up(source):
             seq = admin(source, f"/{names[source]}/_changes?since=now")["last_seq"]
-            info = scheduled(other(source)).get("info") or {}
+            info = scheduled(other(source)).get("info")
+            if not isinstance(info, dict):
+                return False
             assert info.get("doc_write_failures", 0) == 0, info
             return info.get("checkpointed_source_seq") == seq == checkpoint(source).get("source_last_seq")
 
@@ -507,7 +509,8 @@ pkgs.testers.runNixOSTest {
             f" | grep -qF 'the local CouchDB database beta-notes holds Database {database}, so it can'\"'\"'t hold {reused}'",
             timeout=60,
         )
-        # Once alpha pulls, beta has had time to hear of alpha's declaration.
+        # alpha pulls once it hears of beta's declaration. The wait lets beta
+        # hear of alpha's too, so the refusal comes from the collision.
         retry(lambda _: job_id(alpha, reused) in jobs(alpha), timeout=datetime.timedelta(seconds=60))
         time.sleep(10)
         code = alpha.succeed(

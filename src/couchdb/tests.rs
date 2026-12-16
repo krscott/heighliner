@@ -153,7 +153,10 @@ async fn saving_a_pull_does_not_imply_the_scheduler_can_authenticate() {
     assert_eq!(client.document_ids().await.unwrap(), ["_design/other", id]);
     assert!(client.job(id).await.unwrap().is_none());
     assert!(client.scheduler_status(id).await.unwrap().is_none());
-    assert!(client.ensure_pull(id, &pull("notes")).await.unwrap());
+    assert_eq!(
+        client.ensure_pull(id, &pull("notes")).await.unwrap(),
+        Saved::Written
+    );
     let status = client.scheduler_status(id).await.unwrap().unwrap();
     assert_eq!(status.state, None);
     assert_eq!(status.error_count, 0);
@@ -194,7 +197,10 @@ async fn pulls_are_saved_with_the_observed_revision() {
     ])
     .await;
     let pull = pull("new");
-    assert!(client.ensure_pull("pull", &pull).await.unwrap());
+    assert_eq!(
+        client.ensure_pull("pull", &pull).await.unwrap(),
+        Saved::Written
+    );
     assert!(matches!(
         client.ensure_pull("pull", &pull).await,
         Err(Error::Status(StatusCode::CONFLICT))

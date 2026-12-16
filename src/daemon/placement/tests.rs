@@ -29,6 +29,8 @@ struct Couch {
     down: bool,
     /// A Database whose requests fail.
     broken: Option<String>,
+    /// What `_scheduler/docs` says of each job it knows.
+    scheduler: BTreeMap<String, Value>,
 }
 
 type Shared = Arc<Mutex<Couch>>;
@@ -51,6 +53,12 @@ fn answer(couch: &mut Couch, method: &Method, path: &str, body: Value) -> (Statu
     let conflict = (StatusCode::CONFLICT, Value::Null);
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     match (method.clone(), segments.as_slice()) {
+        (Method::GET, ["_scheduler", "docs", "_replicator", id]) => {
+            match couch.scheduler.get(*id) {
+                Some(status) => (StatusCode::OK, status.clone()),
+                None => not_found,
+            }
+        }
         (Method::GET, ["_replicator", "_all_docs"]) => {
             let rows: Vec<_> = couch.jobs.keys().map(|id| json!({"id": id})).collect();
             (StatusCode::OK, json!({ "rows": rows }))
@@ -313,25 +321,26 @@ async fn pausing_renaming_and_removing_move_or_stop_pulls_but_keep_documents() {
     let pull = job("b", U);
     assert_eq!(placement.jobs()[&pull], placement.pulls("notes", "b", U));
 
-    // The pull moves to the new name, stopped before that is created. The
-    // old Database stays as it was.
+    // The pull moves to the new name, stopped a round before that is
+    // created. The old Database stays as it was.
     let renamed = [("renamed", U, false)];
     placement.take_writes();
-    placement
-        .reconcile(&fleet(&renamed, &active))
-        .await
-        .unwrap();
-    assert_eq!(placement.jobs()[&pull], placement.pulls("renamed", "b", U));
     let path = crate::http::percent_encode(&pull);
-    assert_eq!(
-        placement.take_writes(),
-        [
-            format!("DELETE /_replicator/{path}?rev=1-x"),
+    for writes in [
+        vec![format!("DELETE /_replicator/{path}?rev=1-x")],
+        vec![
             "PUT /renamed".into(),
             "PUT /renamed/_security".into(),
             format!("PUT /_replicator/{path}"),
-        ]
-    );
+        ],
+    ] {
+        placement
+            .reconcile(&fleet(&renamed, &active))
+            .await
+            .unwrap();
+        assert_eq!(placement.take_writes(), writes);
+    }
+    assert_eq!(placement.jobs()[&pull], placement.pulls("renamed", "b", U));
     assert_eq!(
         placement.claimed(),
         Claimed::from([(name("renamed"), uuid(U))])
@@ -376,7 +385,11 @@ async fn pausing_renaming_and_removing_move_or_stop_pulls_but_keep_documents() {
         .reconcile(&fleet(&renamed, &active))
         .await
         .unwrap();
-    placement.reconcile(&fleet(&[], &active)).await.unwrap();
+    // Serving stops with the declaration; the round after the pull stops
+    // also forgets the name.
+    for _ in 0..2 {
+        placement.reconcile(&fleet(&[], &active)).await.unwrap();
+    }
     assert!(placement.jobs().is_empty());
     assert!(placement.claimed().is_empty());
     let couch = placement.couch.lock().unwrap();
@@ -399,10 +412,8 @@ async fn names_holding_other_documents_fail_closed() {
     placement.add_database("app", unmarked.clone(), 1);
     placement.add_database("fresh", json!({}), 0);
     // A job left from before `notes` held V.
-    placement.add_job(
-        &job("b", U),
-        json!({"target":{"url":"http://127.0.0.1:15984/notes"}}),
-    );
+    let target = format!("http://{}/notes", placement.addr);
+    placement.add_job(&job("b", U), json!({ "target": { "url": target } }));
     let declared = [("notes", U, false), ("app", W, false), ("fresh", V, false)];
     let theirs = [("x", U, false), ("y", W, false), ("z", V, false)];
     placement
@@ -425,7 +436,7 @@ async fn names_holding_other_documents_fail_closed() {
 }
 
 #[tokio::test]
-async fn a_name_reused_after_deletion_is_created_only_once_no_pull_writes_into_it() {
+async fn a_reused_name_is_created_only_after_stale_pulls_into_it_stop() {
     let placement = Placement::new().await;
     let theirs = [("x", U, false), ("y", V, false)];
     placement
@@ -435,17 +446,18 @@ async fn a_name_reused_after_deletion_is_created_only_once_no_pull_writes_into_i
     // The user deletes notes, then gives its name to V and moves U.
     placement.couch.lock().unwrap().databases.remove("notes");
     placement.take_writes();
-    let moved = [("archive", U, false), ("notes", V, false)];
-    placement
-        .reconcile(&config(&[("a", &moved), ("b", &theirs)]))
-        .await
-        .unwrap();
-    let writes = placement.take_writes();
+    let moved = config(&[
+        ("a", &[("archive", U, false), ("notes", V, false)]),
+        ("b", &theirs),
+    ]);
+    placement.reconcile(&moved).await.unwrap();
     let stopped = format!(
         "DELETE /_replicator/{}?rev=1-x",
         crate::http::percent_encode(&job("b", U))
     );
-    assert_eq!(writes[0], stopped, "{writes:?}");
+    // CouchDB stops the job after the deletion, so nothing else happens yet.
+    assert_eq!(placement.take_writes(), [stopped]);
+    placement.reconcile(&moved).await.unwrap();
     assert_eq!(
         placement.jobs(),
         BTreeMap::from([
@@ -463,20 +475,66 @@ async fn one_failing_database_leaves_the_others_placed() {
     let both = config(&[("a", &declared), ("b", &declared)]);
     placement.reconcile(&both).await.unwrap();
     placement.couch.lock().unwrap().broken = Some("notes".into());
-    // Pausing other stops its pull; notes' pull stays as it was.
+    // Pausing other stops its pull; notes' pull stays as it was, and so
+    // does serving it.
     let paused = [("notes", U, false), ("other", V, true)];
-    placement
-        .reconcile(&config(&[("a", &declared), ("b", &paused)]))
-        .await
-        .unwrap();
+    for _ in 0..2 {
+        placement
+            .reconcile(&config(&[("a", &declared), ("b", &paused)]))
+            .await
+            .unwrap();
+    }
     assert_eq!(
         placement.jobs(),
         BTreeMap::from([(job("b", U), placement.pulls("notes", "b", U))])
     );
+    let both = Claimed::from([(name("notes"), uuid(U)), (name("other"), uuid(V))]);
+    assert_eq!(placement.claimed(), both);
+    // Unless notes now holds another Database.
+    let reassigned = [("notes", W, false), ("other", V, false)];
+    placement
+        .reconcile(&config(&[("a", &reassigned), ("b", &declared)]))
+        .await
+        .unwrap();
+    placement
+        .reconcile(&config(&[("a", &reassigned), ("b", &declared)]))
+        .await
+        .unwrap();
     assert_eq!(
         placement.claimed(),
         Claimed::from([(name("other"), uuid(V))])
     );
+}
+
+#[tokio::test]
+async fn a_pull_that_keeps_crashing_is_started_afresh() {
+    let placement = Placement::new().await;
+    let active = [("notes", U, false)];
+    let both = config(&[("a", &active), ("b", &active)]);
+    placement.reconcile(&both).await.unwrap();
+    let pull = job("b", U);
+    let crashing = |count| json!({"state": "crashing", "error_count": count});
+    placement
+        .couch
+        .lock()
+        .unwrap()
+        .scheduler
+        .insert(pull.clone(), crashing(4));
+    placement.take_writes();
+    placement.reconcile(&both).await.unwrap();
+    assert_eq!(placement.take_writes(), Vec::<String>::new());
+    // CouchDB would wait 8 minutes before the next try, then longer.
+    placement
+        .couch
+        .lock()
+        .unwrap()
+        .scheduler
+        .insert(pull.clone(), crashing(5));
+    placement.reconcile(&both).await.unwrap();
+    assert!(placement.jobs().is_empty());
+    placement.couch.lock().unwrap().scheduler.clear();
+    placement.reconcile(&both).await.unwrap();
+    assert_eq!(placement.jobs()[&pull], placement.pulls("notes", "b", U));
 }
 
 #[tokio::test]

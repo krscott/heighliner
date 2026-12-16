@@ -1469,8 +1469,9 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 delay = (delay * 2).min(Duration::from_secs(60));
             }
             loop {
-                // First after a pull round, which restores a lost state
-                // directory's records before they could look removed.
+                // First after a pull round, failed or not, so that one
+                // that succeeds restores a lost state directory's records
+                // before they could look removed.
                 placing.notified().await;
                 let config = db.lock().unwrap().config();
                 if let Err(error) = placement::reconcile(&couchdb, &me, &config, &claimed).await {

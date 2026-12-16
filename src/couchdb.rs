@@ -84,6 +84,17 @@ pub enum Collision {
     Unmarked,
 }
 
+/// What [`Client::ensure_pull`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Saved {
+    Unchanged,
+    Written,
+    /// Saved again because CouchDB had marked it failed, which it never
+    /// retries, for example because another job has the same source and
+    /// target.
+    Failed,
+}
+
 /// A snapshot of one replication document: its ID, revision and target.
 /// Removing it uses its original ID and revision together. On HTTP 409,
 /// read it again before deciding what to do.
@@ -318,21 +329,21 @@ impl Client {
         })
     }
 
-    /// Saves job `id` as `pull`, unless it already is, and says whether it
-    /// wrote. It reads the saved job's credentials to compare them, so call
-    /// it only for jobs the caller owns.
-    pub async fn ensure_pull(&self, id: &str, pull: &Pull) -> Result<bool, Error> {
+    /// Saves job `id` as `pull`, unless it already is. It reads the saved
+    /// job's credentials to compare them, so call it only for jobs the
+    /// caller owns.
+    pub async fn ensure_pull(&self, id: &str, pull: &Pull) -> Result<Saved, Error> {
         let path = job_path(id)?;
         let mut doc = self.pull_document(pull);
+        let mut saved_as = Saved::Written;
         match self.get::<Value>(&path).await {
             Ok(saved) => {
-                // CouchDB adds fields of its own, such as the owner. It
-                // never retries a job it marked failed, such as a duplicate
-                // of another document's replication, so that is saved again.
+                // CouchDB adds fields of its own, such as the owner.
                 let same = |field| saved.get(field) == doc.get(field);
-                let failed = saved.get("_replication_state") == Some(&json!("failed"));
-                if !failed && ["source", "target", "continuous"].into_iter().all(same) {
-                    return Ok(false);
+                if saved.get("_replication_state") == Some(&json!("failed")) {
+                    saved_as = Saved::Failed;
+                } else if ["source", "target", "continuous"].into_iter().all(same) {
+                    return Ok(Saved::Unchanged);
                 }
                 let rev = saved.get("_rev").and_then(Value::as_str);
                 doc["_rev"] = json!(
@@ -344,7 +355,7 @@ impl Client {
             Err(e) => return Err(e),
         }
         self.request(Method::PUT, &path, Some(doc)).await?;
-        Ok(true)
+        Ok(saved_as)
     }
 
     /// Creates the replication account, or resets its password.

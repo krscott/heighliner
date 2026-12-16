@@ -79,7 +79,9 @@ declaration isn't paused, the daemon keeps a continuous job,
 declares the Database without pausing it. Pausing or removing a declaration removes
 the jobs that pull the Database into or from that Node, and keeps every
 document. Resuming catches up
-from the jobs' checkpoints. Jobs with other IDs are left alone, but delete any
+from the jobs' checkpoints. A job that keeps failing, as while its source is
+offline, is started afresh every few minutes, so it doesn't wait hours to
+retry. Jobs with other IDs are left alone, but delete any
 with the same source and target as one of these, which CouchDB refuses to run
 alongside it.
 
@@ -88,7 +90,8 @@ Database first placed there. If a name already holds another Database, or
 documents heighliner didn't place there, the daemon logs an error, and that
 Database isn't replicated on this Node until it's declared under a free name.
 To bring such documents into a Database, replicate them locally into its
-name once it's placed.
+name once it's placed. When editing a placed Database's `_security`, keep its
+`heighliner` key.
 Renaming a declaration starts a new local copy from the other Nodes. The old
 Database keeps its documents, including any that hadn't replicated yet.
 

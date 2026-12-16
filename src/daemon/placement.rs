@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use crate::config::Config;
-use crate::couchdb::{Client, Collision, Error, Pull};
+use crate::couchdb::{Client, Collision, Error, Pull, Saved, State};
 use crate::database::{DatabaseId, DatabaseName};
 use crate::model::NodeId;
 
@@ -26,6 +26,10 @@ use crate::model::NodeId;
 pub(crate) type Claimed = BTreeMap<DatabaseName, DatabaseId>;
 
 const JOB_PREFIX: &str = "heighliner-pull:";
+
+/// After this many crashes in a row, a job is started afresh. CouchDB waits
+/// twice as long after each, up to hours, even once the source is back.
+const RESTART_AFTER_CRASHES: u64 = 5;
 
 /// The ID of the job that pulls Database `id` from `source`.
 pub(crate) fn job_id(source: &NodeId, id: DatabaseId) -> String {
@@ -40,10 +44,10 @@ fn parse_job_id(job: &str) -> Option<(NodeId, DatabaseId)> {
 }
 
 /// Brings the local CouchDB in line with `config`, and records in `claimed`
-/// the names that may be served. Until every pull writes only where it
-/// should, a failed request stops the round with no name created. After
-/// that, each name and job succeeds or fails on its own, and the next round
-/// retries what failed.
+/// the names that may be served. A round that stops a pull ends there,
+/// since CouchDB stops it a little later, and a failed request before then
+/// also ends it, with no name created. After that, each name and job
+/// succeeds or fails on its own. The next round retries what failed.
 pub(crate) async fn reconcile(
     couchdb: &Client,
     me: &NodeId,
@@ -83,17 +87,32 @@ pub(crate) async fn reconcile(
     // A name may have been deleted and declared for another Database, so
     // before any is created, stop the pulls that aren't wanted or write
     // elsewhere. A pull to a new name starts afresh anyway.
+    let mut stopped = false;
     for pull @ (source, id) in &owned {
-        let Some(saved) = couchdb.job(&job_id(source, *id)).await? else {
+        let job = job_id(source, *id);
+        let Some(saved) = couchdb.job(&job).await? else {
             continue;
         };
-        if wanted
-            .get(pull)
-            .is_none_or(|name| !couchdb.targets(&saved, name))
-        {
-            couchdb.remove(&saved).await?;
-            tracing::info!("stopped pulling Database {id} from {source}");
-        }
+        let restart = || async {
+            let status = couchdb.scheduler_status(&job).await?;
+            Ok::<_, Error>(status.is_some_and(|status| {
+                status.state == Some(State::Crashing) && status.error_count >= RESTART_AFTER_CRASHES
+            }))
+        };
+        let reason = match wanted.get(pull) {
+            None => "it isn't wanted",
+            Some(name) if !couchdb.targets(&saved, name) => "it writes elsewhere",
+            Some(_) if restart().await? => {
+                "it keeps failing, and CouchDB waits ever longer to retry it"
+            }
+            Some(_) => continue,
+        };
+        couchdb.remove(&saved).await?;
+        tracing::info!("stopped pulling Database {id} from {source}, since {reason}");
+        stopped = true;
+    }
+    if stopped {
+        return Ok(());
     }
 
     let mut verified = Claimed::new();
@@ -116,7 +135,17 @@ pub(crate) async fn reconcile(
             }
         }
     }
-    *claimed.lock().unwrap() = verified.clone();
+    {
+        // A name that can't be checked now keeps serving as it did.
+        let mut claimed = claimed.lock().unwrap();
+        let kept = unknown.iter().filter_map(|name| {
+            let id = claimed.get(*name)?;
+            (mine.get(*name)?.id == *id).then(|| ((*name).clone(), *id))
+        });
+        let kept: Vec<_> = kept.collect();
+        *claimed = verified.clone();
+        claimed.extend(kept);
+    }
 
     for ((source, id), target) in wanted {
         let job = job_id(&source, id);
@@ -129,16 +158,24 @@ pub(crate) async fn reconcile(
                 target: target.clone(),
             };
             match couchdb.ensure_pull(&job, &pull).await {
-                Ok(true) => {
+                Ok(Saved::Unchanged) => Ok(()),
+                Ok(Saved::Written) => {
                     tracing::info!("pulling Database {id} from {source} into {target}");
                     Ok(())
                 }
-                Ok(false) => Ok(()),
+                Ok(Saved::Failed) => {
+                    tracing::warn!(%job, "CouchDB stopped pulling Database {id} from {source} for good, so the job is saved again; delete any other job with the same source and target");
+                    Ok(())
+                }
                 Err(error) => Err(error),
             }
         } else {
             match couchdb.job(&job).await {
-                Ok(Some(saved)) => couchdb.remove(&saved).await,
+                Ok(Some(saved)) => couchdb.remove(&saved).await.map(|()| {
+                    tracing::info!(
+                        "stopped pulling Database {id} from {source}, since {target} can't hold it"
+                    );
+                }),
                 Ok(None) => Ok(()),
                 Err(error) => Err(error),
             }

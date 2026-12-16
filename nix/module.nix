@@ -111,6 +111,8 @@ let
   };
 in
 {
+  imports = [ ./databases.nix ];
+
   options.services.heighliner = {
     enable = lib.mkEnableOption "heighliner, a control plane for the owner's Tailscale devices that keeps directories replicated with Syncthing, moves Bluetooth Peripherals between them, takes Remote Input from its web UI, and controls TVs on their LANs";
 

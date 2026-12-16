@@ -37,9 +37,14 @@ async fn couchdb() -> (SocketAddrV4, mpsc::UnboundedReceiver<Seen>) {
             let cookie = headers.contains_key(COOKIE);
             let authorization = headers.get(AUTHORIZATION).cloned();
             let changes = uri.path().ends_with("/_changes");
+            let longpoll = uri.query().is_some_and(|q| q.contains("feed=longpoll"));
             send.send((method, uri.to_string(), authorization, cookie, body))
                 .unwrap();
             async move {
+                if longpoll {
+                    // Answers only once a change comes, which none does.
+                    std::future::pending::<()>().await;
+                }
                 let mut response = if changes {
                     let line = futures_util::stream::once(async {
                         Ok::<_, std::io::Error>(Bytes::from("{\"seq\":1}\n"))
@@ -250,13 +255,65 @@ async fn pulls_reach_the_source_as_its_replication_account_and_stream_back() {
         frame.unwrap().unwrap().into_data().unwrap(),
         "{\"seq\":1}\n"
     );
-    // And it ends soon after the source pauses the Database.
-    declare(fleet.source_dir.path(), "notes", true);
-    settle(&fleet.source);
-    let end = tokio::time::timeout(Duration::from_secs(5), body.frame())
-        .await
-        .expect("the feed ends once access does");
-    assert!(end.is_none_or(|frame| frame.is_err()));
+}
+
+#[tokio::test]
+async fn open_requests_end_once_access_does() {
+    type Event = (&'static str, fn(&Fleet));
+    let events: [Event; 4] = [
+        ("the source pauses", |fleet| {
+            declare(fleet.source_dir.path(), "notes", true);
+            settle(&fleet.source);
+        }),
+        ("the source renames its copy", |fleet| {
+            declare(fleet.source_dir.path(), "renamed", false);
+            settle(&fleet.source);
+        }),
+        ("the target pauses", |fleet| {
+            declare(fleet.target_dir.path(), "local-notes", true);
+            settle(&fleet.target);
+        }),
+        ("the target changes owner", |fleet| {
+            let other = device("127.0.0.1", UserId::new(2), "127.0.0.1");
+            fleet.target_tailnet.set_me(other);
+        }),
+    ];
+    for (event, happen) in events {
+        let fleet = fleet().await;
+        let credential = (AUTHORIZATION, fleet.target_replicator.authorization());
+        let feed = format!("/n-127.0.0.2/{ID}/_changes?feed=continuous");
+        let response = send(
+            fleet.forwarder,
+            Method::GET,
+            &feed,
+            std::slice::from_ref(&credential),
+            "",
+        )
+        .await;
+        let mut body = response.into_body();
+        body.frame().await.unwrap().unwrap();
+        // A long poll whose response hasn't started.
+        let (forwarder, poll) = (
+            fleet.forwarder,
+            format!("/n-127.0.0.2/{ID}/_changes?feed=longpoll"),
+        );
+        let waiting = tokio::spawn(async move {
+            send(forwarder, Method::GET, &poll, &[credential], "")
+                .await
+                .status()
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        happen(&fleet);
+        let end = tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .unwrap_or_else(|_| panic!("the feed goes on after {event}"));
+        assert!(end.is_none_or(|frame| frame.is_err()), "{event}");
+        let status = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap_or_else(|_| panic!("the long poll goes on after {event}"))
+            .unwrap();
+        assert_ne!(status, StatusCode::OK, "{event}");
+    }
 }
 
 #[tokio::test]

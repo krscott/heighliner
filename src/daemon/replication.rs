@@ -8,11 +8,10 @@
 //! identifies the calling device with WhoIs, as for any request, so it
 //! trusts every local user of a participating Node, as the rest of
 //! heighliner does, and relays to its own CouchDB as the replication
-//! account. Each side relays only while both
-//! Nodes actively declare the Database, and only the requests a pull makes
-//! of its source, with no credentials or cookies from the request. Both
-//! sides check again while a response streams, such as a continuous feed,
-//! and end it once access ends.
+//! account. Each side relays only while both Nodes actively declare the
+//! Database, and only the requests a pull makes of its source, with no
+//! credentials or cookies from the request. Both sides check again while a
+//! request is open, such as a continuous feed, and end it once access ends.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -48,12 +47,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// streams for as long as CouchDB keeps it open.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How often access is checked again while a response streams, as for the
-/// web UI's connections.
+/// How often access is checked again while a request is open.
 const RECHECK_EVERY: Duration = if cfg!(test) {
     Duration::from_millis(100)
 } else {
-    super::ui::input::RECHECK_EVERY
+    crate::auth::RECHECK_EVERY
 };
 
 pub(crate) struct Transport<T> {
@@ -176,9 +174,8 @@ async fn from_couchdb<T: LocalApi>(
                 let participating = transport.participating(&node, id).is_some();
                 let transport = transport.clone();
                 async move {
-                    let me = transport.tailscale.this_device().await;
                     participating
-                        && me.is_ok_and(|me| {
+                        && (transport.tailscale.this_device().await).is_ok_and(|me| {
                             me.id == transport.me && transport.owner.owns(me.user, me.tagged)
                         })
                 }

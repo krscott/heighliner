@@ -149,9 +149,9 @@ impl<T: LocalApi> Authorizer<T> {
 /// authorized again, since either device can change while it is open. A
 /// connection upgraded to a WebSocket is no longer this server's, so its
 /// handler authorizes its caller again itself, with the [`Recheck`], as
-/// does one whose response streams for long. A
-/// caller that doesn't send a request's headers within [`HEADER_TIMEOUT`]
-/// is disconnected.
+/// does a handler whose response may stream for a long time. A caller that
+/// doesn't send a request's headers within [`HEADER_TIMEOUT`] is
+/// disconnected.
 pub async fn serve<T: LocalApi>(
     listener: TcpListener,
     router: Router,
@@ -159,6 +159,10 @@ pub async fn serve<T: LocalApi>(
 ) -> Infallible {
     serve_with(listener, router, authorizer, HEADER_TIMEOUT, None).await
 }
+
+/// How often a handler that goes on serving a caller, as over a WebSocket
+/// or a long response, authorizes it again.
+pub(crate) const RECHECK_EVERY: Duration = Duration::from_secs(30);
 
 /// How long a caller has to send a request's headers.
 pub(crate) const HEADER_TIMEOUT: Duration = Duration::from_secs(10);

@@ -428,7 +428,7 @@ async fn relay<T: LocalApi>(
                 _ = tokio::io::copy_bidirectional(&mut browser, &mut server) => {},
                 _ = async {
                     loop {
-                        tokio::time::sleep(super::input::RECHECK_EVERY).await;
+                        tokio::time::sleep(crate::auth::RECHECK_EVERY).await;
                         if recheck.authorize().await.is_err() { break; }
                     }
                 } => {}

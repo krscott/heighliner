@@ -1218,7 +1218,7 @@ pub(super) mod https;
 use https::local;
 mod actions;
 mod bar;
-pub(super) mod input;
+mod input;
 mod tv;
 
 #[cfg(test)]

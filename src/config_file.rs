@@ -261,7 +261,20 @@ impl ConfigFile {
             path: self.path.clone(),
             error,
         };
-        let contents: Contents = toml_edit::de::from_str(text)
+        let doc = toml_edit::Document::parse(text)
+            .map_err(|e| invalid(e.to_string().trim_end().to_owned()))?;
+        // Serde also accepts positional arrays for structs and can silently
+        // ignore extra elements. Require named fields for each Database.
+        if let Some(databases) = doc.get("databases").and_then(Item::as_table_like) {
+            for (name, entry) in databases.iter() {
+                if !entry.is_table_like() {
+                    return Err(invalid(format!(
+                        "databases.{name}: expected a table with an id"
+                    )));
+                }
+            }
+        }
+        let contents = Contents::deserialize(toml_edit::de::Deserializer::from(doc))
             .map_err(|e| invalid(e.to_string().trim_end().to_owned()))?;
         let mut declared = Declared::default();
         for (key, declaration) in contents.replicas {

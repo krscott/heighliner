@@ -94,6 +94,8 @@ paused = true
 #[test]
 fn database_names_are_safe_local_names() {
     let config = file(Path::new("config.toml"));
+    assert!(DatabaseName::new("a".repeat(128)).is_ok());
+    assert!(DatabaseName::new("a".repeat(129)).is_err());
     for name in [
         "",
         "_users",
@@ -232,6 +234,7 @@ fn mistakes_are_refused_saying_where() {
     let config = file(Path::new("/etc/heighliner.toml"));
     for (text, expected) in [
         ("[databases.brain]".into(), "missing field `id`"),
+        (format!("databases.brain = ['{ITEM}', false, true]"), "table"),
         ("[databases.brain]\nid = 'abc'".into(), "databases.brain.id: invalid database ID"),
         ("[databases.brain]\nid = '00000000-0000-0000-0000-000000000000'".into(), "nil UUID"),
         (format!("[databases.brain]\nid = '{ITEM}'\npaused = 'yes'"), "boolean"),

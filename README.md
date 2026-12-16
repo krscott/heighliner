@@ -289,11 +289,12 @@ id = "dd7d9254-577f-44a8-a71c-2b25ec016a71"
 paused = false  # optional, defaults to false
 ```
 
-The key is the stable local CouchDB name. Start with a lowercase ASCII letter
-and use only lowercase ASCII letters, digits, `_` and `-`. Choose a non-nil
-UUID once per Database and use it on every participating Node, under just
-one name per Node. In the [planned design](docs/adr/0012-independent-couchdb-instances.md),
-`paused` suspends replication while allowing local writes.
+The key is the stable local CouchDB name. Heighliner allows up to 128 characters.
+Start with a lowercase ASCII letter and use only lowercase ASCII letters,
+digits, `_` and `-`. Choose a non-nil UUID once per Database and use it on
+every participating Node, under just one name per Node. In the
+[planned design](docs/adr/0012-independent-couchdb-instances.md), `paused`
+suspends replication while allowing local writes.
 
 An Item's name, excludes and retention come from its Replicas, and its
 direction from their roles: one-way with one `source` and the rest `mirror`,

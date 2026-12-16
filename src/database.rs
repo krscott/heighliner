@@ -38,7 +38,8 @@ impl fmt::Display for DatabaseId {
 }
 
 /// The stable name applications use to reach a Database in local CouchDB.
-/// Restrict it to a bare TOML key that fits in one URL path segment.
+/// Keep it to one URL path segment and a bare TOML key, leaving room
+/// for CouchDB's suffixes in shard filenames.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DatabaseName(String);
 
@@ -46,13 +47,14 @@ impl DatabaseName {
     pub fn new(name: impl Into<String>) -> Result<Self, InvalidValue> {
         let name = name.into();
         let mut bytes = name.bytes();
-        if !matches!(bytes.next(), Some(b'a'..=b'z'))
+        if name.len() > 128
+            || !matches!(bytes.next(), Some(b'a'..=b'z'))
             || !bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
         {
             return Err(InvalidValue {
                 what: "database name",
                 value: name,
-                reason: "start with a-z and use only a-z, 0-9, _ and -",
+                reason: "start with a-z and use only a-z, 0-9, _ and - (128 characters at most)",
             });
         }
         Ok(Self(name))

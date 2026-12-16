@@ -18,6 +18,9 @@ let
     state
     runtime
     (dirOf password)
+    # DynamicUser stores state under private, and /var/run links to /run.
+    "/var/lib/private/heighliner-couchdb"
+    "/var/run/heighliner-couchdb"
   ];
   isReserved = path: lib.any (dir: lib.path.hasPrefix (/. + dir) (/. + toString path)) reserved;
 
@@ -91,7 +94,7 @@ in
       script = ''
         set -euo pipefail
         cd "$STATE_DIRECTORY"
-        if [[ ! -e password || ! $(<password) =~ ^[0-9a-f]{64}$ ]]; then
+        if [[ ! -e password || $(stat -c %s password) != 64 || ! $(<password) =~ ^[0-9a-f]{64}$ ]]; then
           ${lib.getExe pkgs.openssl} rand -hex 32 | tr -d '\n' >password.new
           mv password.new password
         fi

@@ -467,6 +467,35 @@ async fn a_reused_name_is_created_only_after_stale_pulls_into_it_stop() {
 }
 
 #[tokio::test]
+async fn a_deleted_target_is_pulled_into_only_once_marked_again() {
+    let placement = Placement::new().await;
+    let both = config(&[("a", &[("notes", U, false)]), ("b", &[("x", U, false)])]);
+    placement.reconcile(&both).await.unwrap();
+    let job = crate::http::percent_encode(&job("b", U));
+    let replaced = [
+        format!("DELETE /_replicator/{job}?rev=1-x"),
+        "PUT /notes/_security".into(),
+        format!("PUT /_replicator/{job}"),
+    ];
+    // Deleted, or recreated empty by an app, notes gets its pull back only
+    // after it is marked, so nothing heighliner didn't place lands there
+    // unmarked.
+    placement.couch.lock().unwrap().databases.remove("notes");
+    placement.take_writes();
+    placement.reconcile(&both).await.unwrap();
+    let mut writes = placement.take_writes();
+    assert_eq!(writes.remove(1), "PUT /notes");
+    assert_eq!(writes, replaced);
+    placement.add_database("notes", json!({}), 0);
+    placement.reconcile(&both).await.unwrap();
+    assert_eq!(placement.take_writes(), replaced);
+    assert_eq!(
+        placement.claimed(),
+        Claimed::from([(name("notes"), uuid(U))])
+    );
+}
+
+#[tokio::test]
 async fn one_failing_database_leaves_the_others_placed() {
     let placement = Placement::new().await;
     let declared = [("notes", U, false), ("other", V, false)];

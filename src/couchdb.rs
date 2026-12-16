@@ -402,26 +402,25 @@ impl Client {
             }
             security => (false, security?),
         };
+        let held = marked(&security);
         let security_object = security.as_object_mut().ok_or(Error::InvalidResponse)?;
         let mut changed = false;
-        if let Some(mark) = security_object.get(MARK) {
-            let held = mark.get("database").and_then(Value::as_str);
-            match held.and_then(|held| held.parse::<DatabaseId>().ok()) {
-                Some(held) if held == id => {}
-                Some(held) => return Ok(Err(Collision::Holds(held))),
-                None => return Ok(Err(Collision::Unmarked)),
-            }
-        } else {
-            // Whatever reached one this call created was written under its
-            // declared name.
-            if !created {
-                let info: Info = self.get(&format!("/{name}")).await?;
-                if info.doc_count > 0 || info.doc_del_count > 0 {
-                    return Ok(Err(Collision::Unmarked));
+        match held {
+            Some(Some(held)) if held == id => {}
+            Some(Some(held)) => return Ok(Err(Collision::Holds(held))),
+            Some(None) => return Ok(Err(Collision::Unmarked)),
+            None => {
+                // Whatever reached one this call created was written under
+                // its declared name.
+                if !created {
+                    let info: Info = self.get(&format!("/{name}")).await?;
+                    if info.doc_count > 0 || info.doc_del_count > 0 {
+                        return Ok(Err(Collision::Unmarked));
+                    }
                 }
+                security_object.insert(MARK.into(), json!({"database": id.to_string()}));
+                changed = true;
             }
-            security_object.insert(MARK.into(), json!({"database": id.to_string()}));
-            changed = true;
         }
         let names = security_object
             .entry("admins")
@@ -437,6 +436,15 @@ impl Client {
             self.request(Method::PUT, &path, Some(security)).await?;
         }
         Ok(Ok(()))
+    }
+
+    /// Whether Database `name` exists and is marked as holding `id`.
+    pub async fn holds(&self, name: &DatabaseName, id: DatabaseId) -> Result<bool, Error> {
+        match self.get(&format!("/{name}/_security")).await {
+            Ok(security) => Ok(marked(&security) == Some(Some(id))),
+            Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Removes only this revision of the job. Neither Database is touched.
@@ -460,6 +468,13 @@ impl Client {
             Err(e) => Err(e),
         }
     }
+}
+
+/// The Database a `_security` object is marked as holding: None without a
+/// mark, and Some(None) for a mark heighliner didn't write.
+fn marked(security: &Value) -> Option<Option<DatabaseId>> {
+    let held = security.get(MARK)?.get("database").and_then(Value::as_str);
+    Some(held.and_then(|held| held.parse().ok()))
 }
 
 fn job_path(id: &str) -> Result<String, Error> {

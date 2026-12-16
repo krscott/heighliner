@@ -33,11 +33,12 @@ const JOB_PREFIX: &str = "heighliner-pull:";
 const RESTART_AFTER_CRASHES: u64 = 5;
 
 /// How long CouchDB gets to stop the jobs a round removed before the round
-/// goes on. It stops one shortly after its document is deleted.
+/// goes on. It stops one shortly after its document is deleted, giving it
+/// up to 5 seconds to finish.
 const STOP_GRACE: Duration = if cfg!(test) {
     Duration::ZERO
 } else {
-    Duration::from_secs(5)
+    Duration::from_secs(10)
 };
 
 /// The ID of the job that pulls Database `id` from `source`.
@@ -92,10 +93,11 @@ pub(crate) async fn reconcile(
         }
     }
 
-    // A name may have been deleted and declared for another Database, so
-    // before any is created, stop the pulls that aren't wanted or write
-    // elsewhere. A pull to a new name starts afresh anyway. So does one
-    // that keeps failing, saved again below.
+    // A pull writes into its target whatever that holds, so before any name
+    // is created or marked, stop each pull that isn't wanted, writes
+    // elsewhere, or whose target isn't marked as holding its Database: one
+    // that was deleted, perhaps to be declared for another. A pull saved
+    // again below starts afresh anyway. So does one that keeps failing.
     let mut stopped = false;
     for pull @ (source, id) in &owned {
         let job = job_id(source, *id);
@@ -110,10 +112,14 @@ pub(crate) async fn reconcile(
             })
         };
         let reason = match wanted.get(pull) {
-            None => "it isn't wanted",
-            Some(name) if !couchdb.targets(&saved, name) => "it writes elsewhere",
+            None => "it isn't wanted".into(),
+            Some(name) if !couchdb.targets(&saved, name) => "it writes elsewhere".into(),
+            // Kept if unknown, as when sources can't be read.
+            Some(name) if !couchdb.holds(name, *id).await.unwrap_or(true) => {
+                format!("{name} isn't marked as holding it")
+            }
             Some(_) if restart().await => {
-                "it keeps failing, and CouchDB waits ever longer to retry it"
+                "it keeps failing, and CouchDB waits ever longer to retry it".into()
             }
             Some(_) => continue,
         };
@@ -158,40 +164,26 @@ pub(crate) async fn reconcile(
     }
 
     for ((source, id), target) in wanted {
-        let job = job_id(&source, id);
-        let result = if unknown.contains(target) {
+        if !verified.contains_key(target) {
             continue;
-        } else if verified.contains_key(target) {
-            let pull = Pull {
-                source: source.clone(),
-                id,
-                target: target.clone(),
-            };
-            match couchdb.ensure_pull(&job, &pull).await {
-                Ok(Saved::Unchanged) => Ok(()),
-                Ok(Saved::Written) => {
-                    tracing::info!("pulling Database {id} from {source} into {target}");
-                    Ok(())
-                }
-                Ok(Saved::Failed) => {
-                    tracing::warn!(%job, "CouchDB stopped pulling Database {id} from {source} for good, so the job is saved again; delete any other job with the same source and target");
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
-        } else {
-            match couchdb.job(&job).await {
-                Ok(Some(saved)) => couchdb.remove(&saved).await.map(|()| {
-                    tracing::info!(
-                        "stopped pulling Database {id} from {source}, since {target} can't hold it"
-                    );
-                }),
-                Ok(None) => Ok(()),
-                Err(error) => Err(error),
-            }
+        }
+        let job = job_id(&source, id);
+        let pull = Pull {
+            source: source.clone(),
+            id,
+            target: target.clone(),
         };
-        if let Err(error) = result {
-            tracing::warn!(%job, %error, "can't update the pull of Database {id} from {source}; retrying after the next pull round");
+        match couchdb.ensure_pull(&job, &pull).await {
+            Ok(Saved::Unchanged) => {}
+            Ok(Saved::Written) => {
+                tracing::info!("pulling Database {id} from {source} into {target}");
+            }
+            Ok(Saved::Failed) => {
+                tracing::warn!(%job, "CouchDB stopped pulling Database {id} from {source} for good, so the job is saved again; delete any other job with the same source and target");
+            }
+            Err(error) => {
+                tracing::warn!(%job, %error, "can't update the pull of Database {id} from {source}; retrying after the next pull round");
+            }
         }
     }
     Ok(())

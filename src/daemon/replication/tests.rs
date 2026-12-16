@@ -87,6 +87,7 @@ fn settle(daemon: &Daemon<Fake>) {
 struct Fleet {
     source: Daemon<Fake>,
     source_dir: tempfile::TempDir,
+    source_tailnet: Fake,
     source_couchdb: mpsc::UnboundedReceiver<Seen>,
     source_replicator: Replicator,
     target: Daemon<Fake>,
@@ -107,14 +108,11 @@ async fn fleet() -> Fleet {
     declare(source_dir.path(), "notes", false);
     declare(target_dir.path(), "local-notes", false);
     let (source_addr, source_couchdb) = couchdb().await;
-    let source = Daemon::open(
-        tailnet("127.0.0.2", &["127.0.0.1", "127.0.0.3"]),
-        source_dir.path(),
-        port,
-    )
-    .await
-    .unwrap()
-    .with_databases(Client::at(source_addr, SOURCE_PASSWORD));
+    let source_tailnet = tailnet("127.0.0.2", &["127.0.0.1", "127.0.0.3"]);
+    let source = Daemon::open(source_tailnet.clone(), source_dir.path(), port)
+        .await
+        .unwrap()
+        .with_databases(Client::at(source_addr, SOURCE_PASSWORD));
     let (target_addr, _) = couchdb().await;
     let target_tailnet = tailnet("127.0.0.1", &["127.0.0.2"]);
     let target = Daemon::open(target_tailnet.clone(), target_dir.path(), port)
@@ -136,6 +134,7 @@ async fn fleet() -> Fleet {
         target_replicator: target.replication().unwrap().replicator.clone(),
         source,
         source_dir,
+        source_tailnet,
         source_couchdb,
         target,
         target_dir,
@@ -177,6 +176,11 @@ impl Fleet {
         send(self.forwarder, method, &path, &[authorization], "")
             .await
             .status()
+    }
+
+    /// The path and query of the source CouchDB's next request, once it comes.
+    async fn next_path(&mut self) -> String {
+        self.source_couchdb.recv().await.unwrap().1
     }
 
     /// The source CouchDB's next request, if one came.
@@ -260,7 +264,7 @@ async fn pulls_reach_the_source_as_its_replication_account_and_stream_back() {
 #[tokio::test]
 async fn open_requests_end_once_access_does() {
     type Event = (&'static str, fn(&Fleet));
-    let events: [Event; 4] = [
+    let events: [Event; 5] = [
         ("the source pauses", |fleet| {
             declare(fleet.source_dir.path(), "notes", true);
             settle(&fleet.source);
@@ -268,6 +272,10 @@ async fn open_requests_end_once_access_does() {
         ("the source renames its copy", |fleet| {
             declare(fleet.source_dir.path(), "renamed", false);
             settle(&fleet.source);
+        }),
+        ("the target's device changes owner", |fleet| {
+            let other = device("127.0.0.1", UserId::new(2), "127.0.0.1");
+            fleet.source_tailnet.add_device(other);
         }),
         ("the target pauses", |fleet| {
             declare(fleet.target_dir.path(), "local-notes", true);
@@ -279,7 +287,7 @@ async fn open_requests_end_once_access_does() {
         }),
     ];
     for (event, happen) in events {
-        let fleet = fleet().await;
+        let mut fleet = fleet().await;
         let credential = (AUTHORIZATION, fleet.target_replicator.authorization());
         let feed = format!("/n-127.0.0.2/{ID}/_changes?feed=continuous");
         let response = send(
@@ -302,7 +310,8 @@ async fn open_requests_end_once_access_does() {
                 .await
                 .status()
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(fleet.next_path().await.ends_with("feed=continuous"));
+        assert!(fleet.next_path().await.ends_with("feed=longpoll"));
         happen(&fleet);
         let end = tokio::time::timeout(Duration::from_secs(5), body.frame())
             .await
@@ -312,7 +321,8 @@ async fn open_requests_end_once_access_does() {
             .await
             .unwrap_or_else(|_| panic!("the long poll goes on after {event}"))
             .unwrap();
-        assert_ne!(status, StatusCode::OK, "{event}");
+        // Possibly a failed lookup, so CouchDB's replicator may retry.
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{event}");
     }
 }
 

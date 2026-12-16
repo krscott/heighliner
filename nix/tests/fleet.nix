@@ -381,13 +381,23 @@ pkgs.testers.runNixOSTest {
         replicated("plain")
         replicated("_design/app")
         assert admin(beta, "/beta-notes/_design/app")["views"] == design["views"]
-        first = info()
-        assert first["doc_write_failures"] == 0, first
-        # Checkpoints reach the source, through the transport, too.
-        alpha.wait_until_succeeds(
-            f"curl -fsS -u heighliner:{password(alpha)} {couchdb}/notes/_local_docs | grep -q _local/",
-            timeout=60,
-        )
+        # CouchDB checkpoints every 30 seconds, on both ends: the source's
+        # through the transport. On this idle source, a checkpoint covers
+        # every change once it names the feed's last sequence. Sequences
+        # are opaque, so only equality counts.
+        def checkpoint():
+            rows = admin(alpha, "/notes/_local_docs?include_docs=true")["rows"]
+            assert len(rows) <= 1, rows
+            return rows[0]["doc"] if rows else {}
+
+        def caught_up(_):
+            seq = admin(alpha, "/notes/_changes?since=now")["last_seq"]
+            job = info()
+            assert job["doc_write_failures"] == 0, job
+            return job["checkpointed_source_seq"] == seq == checkpoint().get("source_last_seq")
+
+        retry(caught_up, timeout=datetime.timedelta(seconds=120))
+        first = checkpoint()["source_last_seq"]
 
         # The job resumes after either end restarts, from its checkpoint.
         beta.succeed("systemctl restart heighliner-couchdb.service heighliner.service")
@@ -395,13 +405,9 @@ pkgs.testers.runNixOSTest {
         beta.wait_until_succeeds(f"curl -fsS -u heighliner:{password(beta)} {couchdb}/_up")
         admin(alpha, "/notes/later", "-X", "PUT", "-d", '{"value":2}')
         replicated("later")
-        # CouchDB checkpoints every 30 seconds.
-        def checkpointed(_):
-            after = info()
-            assert after["doc_write_failures"] == 0, after
-            return after["checkpointed_source_seq"] != first["checkpointed_source_seq"]
-
-        retry(checkpointed, timeout=datetime.timedelta(seconds=120))
+        retry(caught_up, timeout=datetime.timedelta(seconds=120))
+        latest = checkpoint()["history"][0]
+        assert latest["start_last_seq"] == first, latest
         assert admin(beta, "/beta-notes")["doc_count"] == 3
 
         # The forwarder answers only the replication account; the source

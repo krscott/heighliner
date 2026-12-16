@@ -70,6 +70,11 @@ enum Command {
         /// pointer made with /dev/uinput, which needs write access to it.
         #[arg(long)]
         remote_input: bool,
+        /// Carry CouchDB's pulls of this Node's Databases between Nodes.
+        /// Needs the local CouchDB's systemd credential, couchdb-password,
+        /// and 127.0.0.1:15985 free.
+        #[arg(long)]
+        databases: bool,
         /// Combined PEM key and certificate chain for the HTTPS UI.
         #[arg(long)]
         https_pem: Option<PathBuf>,
@@ -276,6 +281,7 @@ fn main() -> ExitCode {
             syncthing_socket,
             syncthing_api_key_file,
             remote_input,
+            databases,
             https_pem,
             https_port,
             backup_port,
@@ -298,6 +304,7 @@ fn main() -> ExitCode {
                 https: https_pem.map(|path| (https_port, path)),
                 backup_port,
                 backup_password_file,
+                databases,
             })
             .map_err(|error| error.to_string())
         }),

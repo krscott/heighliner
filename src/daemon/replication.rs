@@ -1,0 +1,250 @@
+//! Carries CouchDB's continuous pulls between Nodes (ADR-0012), without
+//! exposing CouchDB itself.
+//!
+//! CouchDB connects only to this machine, so a pull's source is this
+//! daemon's loopback forwarder. Loopback doesn't identify the caller, so
+//! the forwarder accepts only the replication account's credential. It
+//! relays to the source Node's daemon over the tailnet, which identifies
+//! the caller with WhoIs, as for any request, and relays to its own
+//! CouchDB as the replication account. Each side relays only while both
+//! Nodes actively declare the Database, and only the requests a pull makes
+//! of its source, with no credentials or cookies from the request.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Extension, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::Response;
+use axum::routing::any;
+use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpStream;
+
+use crate::config::ConfigDb;
+use crate::couchdb::Replicator;
+use crate::database::{DatabaseId, DatabaseName};
+use crate::http::{percent_decode, percent_encode};
+use crate::model::NodeId;
+use crate::tailscale::{Identity, LocalApi};
+
+/// Where a Node serves its Databases to the other Nodes' forwarders.
+const PATH: &str = "/node/v1/databases";
+
+/// How long connecting to either end may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a response's head may take. A continuous feed's body then
+/// streams for as long as CouchDB keeps it open.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub(crate) struct Transport<T> {
+    pub tailscale: T,
+    pub db: Arc<Mutex<ConfigDb>>,
+    pub me: NodeId,
+    /// The port every Node's daemon serves the Node protocol on.
+    pub port: u16,
+    pub replicator: Replicator,
+}
+
+impl<T: LocalApi> Transport<T> {
+    /// This Node's name for Database `id`, if both it and `peer` declare the
+    /// Database without pausing it. Anything else fails closed.
+    fn local_name(&self, peer: &NodeId, id: DatabaseId) -> Option<DatabaseName> {
+        if *peer == self.me {
+            return None;
+        }
+        let config = self.db.lock().unwrap().config();
+        let active = |node| {
+            config
+                .databases
+                .get(node)?
+                .iter()
+                .find_map(|(name, declared)| {
+                    (declared.id == id && !declared.paused).then(|| name.clone())
+                })
+        };
+        active(peer)?;
+        active(&self.me)
+    }
+}
+
+/// The source Node's side, behind WhoIs and the Host check.
+pub(crate) fn peer_router<T: LocalApi>(transport: Arc<Transport<T>>) -> Router {
+    Router::new()
+        .route(&format!("{PATH}/{{*rest}}"), any(from_peer::<T>))
+        .with_state(transport)
+}
+
+async fn from_peer<T: LocalApi>(
+    State(transport): State<Arc<Transport<T>>>,
+    Extension(caller): Extension<Identity>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    let segments = request.uri().path().strip_prefix(PATH).and_then(segments);
+    let segments = segments.ok_or(StatusCode::NOT_FOUND)?;
+    let (id, rest) = database(request.method(), &segments).ok_or(StatusCode::FORBIDDEN)?;
+    let name = transport
+        .local_name(&caller.node, id)
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let couchdb = SocketAddr::from(transport.replicator.couchdb());
+    let stream = connect(couchdb).await.ok_or(StatusCode::BAD_GATEWAY)?;
+    let authorization = Some(transport.replicator.authorization());
+    forward(
+        stream,
+        couchdb,
+        format!("/{name}{rest}"),
+        authorization,
+        request,
+    )
+    .await
+}
+
+/// The target Node's side, for its CouchDB alone.
+pub(crate) fn local_router<T: LocalApi>(transport: Arc<Transport<T>>) -> Router {
+    Router::new()
+        .fallback(from_couchdb::<T>)
+        .with_state(transport)
+}
+
+async fn from_couchdb<T: LocalApi>(
+    State(transport): State<Arc<Transport<T>>>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    // CouchDB's replicator first asks the root for a session, then sends
+    // the credential with each request if that isn't found. Refusing the
+    // credential there would stop the job.
+    let segments = segments(request.uri().path()).ok_or(StatusCode::NOT_FOUND)?;
+    let [node, segments @ ..] = segments.as_slice() else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if segments.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if !transport
+        .replicator
+        .accepts(request.headers().get(AUTHORIZATION))
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let (id, rest) = database(request.method(), segments).ok_or(StatusCode::FORBIDDEN)?;
+    let node = NodeId::new(node.as_str()).map_err(|_| StatusCode::FORBIDDEN)?;
+    transport
+        .local_name(&node, id)
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let tailnet = transport.tailscale.status().await;
+    let tailnet = tailnet.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let device = tailnet.owned_devices().find(|device| device.id == node);
+    for ip in device
+        .map(|device| device.ips.as_slice())
+        .unwrap_or_default()
+    {
+        let addr = SocketAddr::new(*ip, transport.port);
+        if let Some(stream) = connect(addr).await {
+            return forward(stream, addr, format!("{PATH}/{id}{rest}"), None, request).await;
+        }
+    }
+    Err(StatusCode::BAD_GATEWAY)
+}
+
+/// Splits a path into its decoded segments, dropping one trailing slash, as
+/// in a pull's URL for the Database itself. None if any other is empty.
+fn segments(path: &str) -> Option<Vec<String>> {
+    let path = path.strip_prefix('/')?;
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path.is_empty() {
+        return Some(Vec::new());
+    }
+    path.split('/')
+        .map(|segment| percent_decode(segment).filter(|s| !s.is_empty()))
+        .collect()
+}
+
+/// The Database, and the path within it re-encoded, if `segments` name a
+/// request that pulling from it needs: reading it, its changes and its
+/// documents, and reading and writing the checkpoints CouchDB keeps in
+/// `_local` documents. Classified after decoding, as CouchDB routes.
+fn database(method: &Method, segments: &[String]) -> Option<(DatabaseId, String)> {
+    let (id, rest) = segments.split_first()?;
+    let id = id.parse().ok()?;
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let document = |id: &str| !matches!(id, "." | "..");
+    let allowed = match (method, rest.as_slice()) {
+        (&Method::GET, [] | ["_changes"]) => true,
+        (&Method::POST, ["_bulk_get" | "_ensure_full_commit"]) => true,
+        (&Method::GET | &Method::PUT, ["_local", id]) => document(id),
+        (&Method::GET, ["_design", id]) => document(id),
+        (&Method::GET, [id]) => !id.starts_with('_') && document(id),
+        _ => false,
+    };
+    allowed.then(|| {
+        let path = rest.iter().map(|s| format!("/{}", percent_encode(s)));
+        (id, path.collect())
+    })
+}
+
+async fn connect(addr: SocketAddr) -> Option<TcpStream> {
+    let connecting = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr));
+    connecting.await.ok()?.ok()
+}
+
+/// Relays `request` to `path` over `stream`, keeping only the headers a
+/// pull needs, and streams the response back.
+async fn forward(
+    stream: TcpStream,
+    host: SocketAddr,
+    path: String,
+    authorization: Option<HeaderValue>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    let (parts, body) = request.into_parts();
+    let path = match parts.uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
+    };
+    let mut upstream = hyper::Request::new(body);
+    *upstream.method_mut() = parts.method;
+    *upstream.uri_mut() = path.parse().map_err(|_| StatusCode::FORBIDDEN)?;
+    let headers = upstream.headers_mut();
+    copy(&parts.headers, headers);
+    let host = HeaderValue::from_str(&host.to_string()).expect("an address is a valid header");
+    headers.insert(HOST, host);
+    if let Some(authorization) = authorization {
+        headers.insert(AUTHORIZATION, authorization);
+    }
+    let exchange = async {
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake::<_, Body>(TokioIo::new(stream)).await?;
+        tokio::spawn(connection);
+        sender.send_request(upstream).await
+    };
+    let response = match tokio::time::timeout(RESPONSE_TIMEOUT, exchange).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "a replication request failed");
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        Err(_) => return Err(StatusCode::GATEWAY_TIMEOUT),
+    };
+    let (parts, body) = response.into_parts();
+    let mut response = Response::new(Body::new(body));
+    *response.status_mut() = parts.status;
+    copy(&parts.headers, response.headers_mut());
+    Ok(response)
+}
+
+/// Copies only the headers that describe a body, so no credential, cookie
+/// or connection option crosses either way.
+fn copy(from: &HeaderMap, to: &mut HeaderMap) {
+    for name in [ACCEPT, CONTENT_TYPE] {
+        if let Some(value) = from.get(&name) {
+            to.insert(name, value.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

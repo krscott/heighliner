@@ -259,7 +259,7 @@ each Replica's `.stversions`, and the other side of each Data Conflict in its
 
 ## Config file
 
-Each Node's Replicas, [Backups](#backups), TVs and web links are declared in its
+Each Node's Replicas, Databases, [Backups](#backups), TVs and web links are declared in its
 config file, TOML at `services.heighliner.configFile`, by default
 `~/.config/heighliner/config.toml` (`$XDG_CONFIG_HOME/heighliner/config.toml`
 when the daemon runs with that set to an absolute path). It's the source of
@@ -279,6 +279,21 @@ adopt = true             # optional; may start where files already are
 ```
 
 TVs are declared only by hand, each by its name, as `[tvs.den]` above.
+
+You can also declare a Database by hand. Heighliner currently validates and
+reloads these declarations only. It does not create or replicate databases.
+
+```toml
+[databases.brain]
+id = "dd7d9254-577f-44a8-a71c-2b25ec016a71"
+paused = false  # optional, defaults to false
+```
+
+The key is the stable local CouchDB name. Start with a lowercase ASCII letter
+and use only lowercase ASCII letters, digits, `_` and `-`. Choose a non-nil
+UUID once per Database and use it on every participating Node, under just
+one name per Node. In the [planned design](docs/adr/0012-independent-couchdb-instances.md),
+`paused` suspends replication while allowing local writes.
 
 An Item's name, excludes and retention come from its Replicas, and its
 direction from their roles: one-way with one `source` and the rest `mirror`,

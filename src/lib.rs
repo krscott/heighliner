@@ -11,6 +11,7 @@ pub mod cli;
 pub mod config;
 pub mod config_file;
 pub mod daemon;
+pub mod database;
 pub mod discovery;
 pub mod hlc;
 mod http;

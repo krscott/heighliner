@@ -15,7 +15,15 @@
 //! adopt = true             # optional; may start where files already are
 //! ```
 //!
-//! and its Backups, each keyed by its name:
+//! its Database Declarations, keyed by local CouchDB name (ADR-0012):
+//!
+//! ```toml
+//! [databases.brain]
+//! id = "dd7d9254-577f-44a8-a71c-2b25ec016a71"
+//! paused = false           # optional
+//! ```
+//!
+//! its Backups, each keyed by its name:
 //!
 //! ```toml
 //! [backups.photos]
@@ -55,6 +63,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::backup::{Backup, BackupName, Count, Destination, Keep};
 use crate::config::Change;
+use crate::database::{DatabaseDeclaration, DatabaseId, DatabaseName};
 use crate::model::{AbsPath, ExcludePattern, ItemId, Replica, Role};
 use crate::tv::{Tv, TvName};
 
@@ -95,6 +104,7 @@ const MAX_LINKS: usize = 40;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Declared {
     pub replicas: BTreeMap<ItemId, Replica>,
+    pub databases: BTreeMap<DatabaseName, DatabaseDeclaration>,
     pub backups: BTreeMap<BackupName, Backup>,
     pub tvs: BTreeMap<TvName, Tv>,
     /// Web links in sidebar order, each a label and its original URL.
@@ -171,6 +181,14 @@ struct Declaration {
     adopt: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Database {
+    id: String,
+    #[serde(default)]
+    paused: bool,
+}
+
 /// A Backup as the file declares it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -198,6 +216,8 @@ struct TvDeclaration {
 struct Contents {
     #[serde(default)]
     replicas: BTreeMap<String, Declaration>,
+    #[serde(default)]
+    databases: BTreeMap<String, Database>,
     #[serde(default)]
     backups: BTreeMap<String, BackupDeclaration>,
     #[serde(default)]
@@ -266,6 +286,27 @@ impl ConfigFile {
             replica.retention_days = declaration.retention_days;
             replica.adopt = declaration.adopt;
             declared.replicas.insert(item, replica);
+        }
+        let mut names_by_id = BTreeMap::new();
+        for (key, database) in contents.databases {
+            let name =
+                DatabaseName::new(key).map_err(|error| invalid(format!("databases: {error}")))?;
+            let id: DatabaseId = database
+                .id
+                .parse()
+                .map_err(|error| invalid(format!("databases.{name}.id: {error}")))?;
+            if let Some(other) = names_by_id.insert(id, name.clone()) {
+                return Err(invalid(format!(
+                    "databases.{name}.id: {id} is already declared as databases.{other}. Use only one local name per database"
+                )));
+            }
+            declared.databases.insert(
+                name,
+                DatabaseDeclaration {
+                    id,
+                    paused: database.paused,
+                },
+            );
         }
         for (key, declaration) in contents.backups {
             let name = BackupName::new(key.clone())
@@ -350,7 +391,7 @@ impl ConfigFile {
         crate::api::replica_path(&expanded)
     }
 
-    /// Writes `declared` as a new file.
+    /// Writes the Replicas and Backups recovered from records as a new file.
     pub fn create(&self, declared: &Declared) -> Result<(), Error> {
         let edits: Vec<(ItemId, Change)> = declared
             .replicas

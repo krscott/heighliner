@@ -1,5 +1,6 @@
 //! A Node's participation in document replication (ADR-0012).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -77,4 +78,25 @@ pub struct DatabaseDeclaration {
     pub id: DatabaseId,
     /// Pauses replication only. The local Database remains writable.
     pub paused: bool,
+}
+
+/// Validate a Node's declarations together, whether from TOML or its record.
+pub(crate) fn declarations(
+    entries: impl IntoIterator<Item = (String, String, bool)>,
+) -> Result<BTreeMap<DatabaseName, DatabaseDeclaration>, String> {
+    let mut databases = BTreeMap::new();
+    let mut names_by_id = BTreeMap::new();
+    for (key, id, paused) in entries {
+        let name = DatabaseName::new(key).map_err(|error| format!("databases: {error}"))?;
+        let id: DatabaseId = id
+            .parse()
+            .map_err(|error| format!("databases.{name}.id: {error}"))?;
+        if let Some(other) = names_by_id.insert(id, name.clone()) {
+            return Err(format!(
+                "databases.{name}.id: {id} is already declared as databases.{other}. Use only one local name per database"
+            ));
+        }
+        databases.insert(name, DatabaseDeclaration { id, paused });
+    }
+    Ok(databases)
 }

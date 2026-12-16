@@ -1,5 +1,4 @@
-//! The Fleet's configuration: Replicas, with the settings each gives its
-//! Item, and what each Node publishes about itself, stored as records.
+//! The Fleet's configuration, derived from each Node's records.
 //!
 //! [`Config`] is derived from a [`Store`], so every merge result has a valid
 //! configuration. Items are the Replicas that share an Item ID. Merges and
@@ -21,14 +20,17 @@ use serde_json::Value;
 
 use crate::backup::{Backup, BackupName};
 use crate::config_file::Declared;
+use crate::database::{self, DatabaseDeclaration, DatabaseId, DatabaseName};
 use crate::hlc::{Clock, Hlc, Timestamp};
 use crate::model::{
     AbsPath, DeviceId, Direction, ExcludePattern, ItemId, NodeId, NodeInfo, Replica, Role,
+    UnknownFields,
 };
 use crate::record::{Content, Record, RecordKey, Store};
 
 pub const REPLICA_KIND: &str = "replica";
 pub const BACKUP_KIND: &str = "backup";
+const DATABASES_KIND: &str = "databases";
 pub const NODE_KIND: &str = "node";
 /// The record schema version this version of heighliner reads and writes.
 ///
@@ -47,6 +49,43 @@ fn node_key(node: &NodeId) -> RecordKey {
     RecordKey {
         kind: NODE_KIND.to_owned(),
         id: node.to_string(),
+    }
+}
+
+fn databases_key(node: &NodeId) -> RecordKey {
+    RecordKey {
+        kind: DATABASES_KIND.to_owned(),
+        id: node.to_string(),
+    }
+}
+
+/// One version for the whole Node so a rename or name swap can never
+/// leave two local names for one UUID, even after merging stale records.
+#[derive(Default, Serialize, Deserialize)]
+struct Databases {
+    declarations: BTreeMap<String, Declaration>,
+    #[serde(flatten)]
+    unknown: UnknownFields,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Declaration {
+    id: String,
+    paused: bool,
+    #[serde(flatten)]
+    unknown: UnknownFields,
+}
+
+impl Databases {
+    fn read(self) -> Result<BTreeMap<DatabaseName, DatabaseDeclaration>, String> {
+        if self.declarations.is_empty() {
+            return Err("expected at least one database declaration".into());
+        }
+        database::declarations(
+            self.declarations
+                .into_iter()
+                .map(|(name, db)| (name, db.id, db.paused)),
+        )
     }
 }
 
@@ -213,14 +252,19 @@ impl Config {
     /// Departure is local to one successful view of the tailnet.
     pub fn on_tailnet(mut self, tailnet: &crate::tailscale::Tailnet) -> Self {
         self.departed = self
-            .items
-            .values()
-            .flat_map(|entry| entry.replicas.keys())
-            .chain(self.backups.keys())
+            .declaring_nodes()
             .filter(|node| tailnet.has_departed(node))
             .cloned()
             .collect();
         self
+    }
+
+    pub(crate) fn declaring_nodes(&self) -> impl Iterator<Item = &NodeId> {
+        self.items
+            .values()
+            .flat_map(|entry| entry.replicas.keys())
+            .chain(self.backups.keys())
+            .chain(self.databases.keys())
     }
 
     /// The Nodes whose Replicas of `entry` send to its Replica on `node`:
@@ -341,6 +385,11 @@ pub enum Problem {
     Unreadable { key: RecordKey, error: String },
     /// Items that share a name.
     DuplicateName { name: String, items: Vec<ItemId> },
+    /// Different Databases using the same local name across Nodes.
+    DatabaseNameConflict {
+        name: DatabaseName,
+        nodes: BTreeMap<NodeId, DatabaseId>,
+    },
     /// Replicas of an Item that give it different settings. Each Node uses
     /// its own.
     Disagreement { item: ItemId, setting: Setting },
@@ -380,6 +429,13 @@ impl fmt::Display for Problem {
             Self::DuplicateName { name, items } => {
                 write!(f, "{} items are named {name:?}", items.len())
             }
+            Self::DatabaseNameConflict { name, nodes } => {
+                write!(f, "database name {name} refers to different UUIDs")?;
+                for (node, id) in nodes {
+                    write!(f, ", {id} on {node}")?;
+                }
+                Ok(())
+            }
             Self::Disagreement { item, setting } => write!(
                 f,
                 "the replicas of item {item} give it different {setting}; each Node uses its own"
@@ -403,6 +459,8 @@ pub struct Config {
     pub items: BTreeMap<ItemId, ItemEntry>,
     /// What each Node has published about itself.
     pub nodes: BTreeMap<NodeId, NodeInfo>,
+    /// Local names belong to the declaring Node. Only matching UUIDs identify the same Database.
+    pub databases: BTreeMap<NodeId, BTreeMap<DatabaseName, DatabaseDeclaration>>,
     /// Each Node's Backups.
     pub backups: BTreeMap<NodeId, BTreeMap<BackupName, Backup>>,
     /// Departed Nodes, which have left the Fleet; none syncs with them.
@@ -462,6 +520,18 @@ impl Config {
                         None => {}
                     }
                 }
+                DATABASES_KIND => {
+                    let Some(record) = parse_fields::<Databases>(record.latest().1) else {
+                        continue;
+                    };
+                    match (NodeId::new(&key.id), record.and_then(Databases::read)) {
+                        (Ok(node), Ok(databases)) => {
+                            config.databases.insert(node, databases);
+                        }
+                        (Err(e), _) => config.problems.push(unreadable(e.to_string())),
+                        (_, Err(e)) => config.problems.push(unreadable(e)),
+                    }
+                }
                 // A deleted one says nothing, even with an ID this version
                 // can't read.
                 BACKUP_KIND if !matches!(record.latest().1, Content::Live { .. }) => {}
@@ -504,6 +574,25 @@ impl Config {
                 self.problems.push(Problem::DuplicateName {
                     name: name.to_owned(),
                     items,
+                });
+            }
+        }
+        let mut databases: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
+        for (node, declarations) in &self.databases {
+            for (name, db) in declarations {
+                databases
+                    .entry(name)
+                    .or_default()
+                    .insert(node.clone(), db.id);
+            }
+        }
+        for (name, nodes) in databases {
+            if let Some(first) = nodes.values().next()
+                && nodes.values().any(|id| id != first)
+            {
+                self.problems.push(Problem::DatabaseNameConflict {
+                    name: name.clone(),
+                    nodes,
                 });
             }
         }
@@ -660,7 +749,7 @@ impl ConfigDb {
             .any(|(key, _)| match key.kind.as_str() {
                 REPLICA_KIND => key.id.ends_with(&suffix),
                 BACKUP_KIND => key.id.starts_with(&format!("{node}/")),
-                NODE_KIND => key.id == node.as_str(),
+                NODE_KIND | DATABASES_KIND => key.id == node.as_str(),
                 _ => false,
             })
     }
@@ -700,7 +789,7 @@ impl ConfigDb {
         self.store.prune(now, window);
     }
 
-    /// Makes this Node's Replica and Backup records match `declared`, what
+    /// Makes this Node's declaration records match `declared`, what
     /// its config file declares, which is the source of truth for them,
     /// whatever Problems that brings. Returns whether anything changed.
     pub fn declare(&mut self, now: Timestamp, declared: &Declared) -> bool {
@@ -733,7 +822,61 @@ impl ConfigDb {
                 changed = true;
             }
         }
-        changed | self.declare_backups(now, &config, &declared.backups)
+        changed
+            | self.declare_backups(now, &config, &declared.backups)
+            | self.declare_databases(now, &config, &declared.databases)
+    }
+
+    fn declare_databases(
+        &mut self,
+        now: Timestamp,
+        config: &Config,
+        declared: &BTreeMap<DatabaseName, DatabaseDeclaration>,
+    ) -> bool {
+        let key = databases_key(self.node());
+        let current = config.databases.get(self.node());
+        if current == Some(declared) {
+            return false;
+        }
+        // Never replace an unreadable version, including when recovering
+        // a missing file from only the declarations we could read.
+        if current.is_none() && (declared.is_empty() || is_live(self.store.get(&key))) {
+            return false;
+        }
+        if declared.is_empty() {
+            self.delete(now, key);
+            return true;
+        }
+        let mut record = self
+            .store
+            .get(&key)
+            .and_then(|record| parse_fields::<Databases>(record.latest().1))
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        // Extensions belong to the UUID, even when its local name changes.
+        let mut extensions = BTreeMap::new();
+        if let Some(current) = current {
+            for (name, db) in current {
+                if let Some(previous) = record.declarations.remove(name.as_str()) {
+                    extensions.insert(db.id, previous.unknown);
+                }
+            }
+        }
+        record.declarations = declared
+            .iter()
+            .map(|(name, db)| {
+                (
+                    name.to_string(),
+                    Declaration {
+                        id: db.id.to_string(),
+                        paused: db.paused,
+                        unknown: extensions.remove(&db.id).unwrap_or_default(),
+                    },
+                )
+            })
+            .collect();
+        self.write(now, key, &record);
+        true
     }
 
     fn declare_backups(
@@ -772,8 +915,7 @@ impl ConfigDb {
         changed
     }
 
-    /// This Node's readable Replicas and Backups, as its config file would
-    /// declare them.
+    /// This Node's readable declarations, as its config file would declare them.
     pub fn own(&self) -> Declared {
         let me = self.node();
         let mut config = self.config();
@@ -784,9 +926,20 @@ impl ConfigDb {
                 .filter_map(|(item, mut entry)| Some((item, entry.replicas.remove(me)?)))
                 .collect(),
             backups: config.backups.remove(me).unwrap_or_default(),
-            // Only the file declares Databases, TVs and links.
+            databases: config.databases.remove(me).unwrap_or_default(),
+            // Only the file declares TVs and links.
             ..Default::default()
         }
+    }
+
+    /// Writing a partial file would remove unreadable declarations on upgrade.
+    pub(crate) fn recover(&self) -> Result<Declared, EditError> {
+        let own = self.own();
+        let key = databases_key(self.node());
+        if own.databases.is_empty() && is_live(self.store.get(&key)) {
+            return Err(EditError::Unreadable(key));
+        }
+        Ok(own)
     }
 
     /// Whether `edits` could be made, without making them.
@@ -875,6 +1028,7 @@ impl ConfigDb {
                 if let Problem::Unreadable { key, .. } = problem {
                     let owner = match key.kind.as_str() {
                         REPLICA_KIND => parse_replica_id(&key.id).ok().map(|(_, id)| id),
+                        DATABASES_KIND => NodeId::new(&key.id).ok(),
                         BACKUP_KIND => parse_backup_id(&key.id).ok().map(|(id, _)| id),
                         _ => None,
                     };
@@ -888,6 +1042,9 @@ impl ConfigDb {
                     db.delete(now, replica_key(*item, node));
                 }
             }
+            if config.databases.contains_key(node) {
+                db.delete(now, databases_key(node));
+            }
             if let Some(backups) = config.backups.get(node) {
                 for name in backups.keys() {
                     db.delete(now, backup_key(node, name));
@@ -898,7 +1055,7 @@ impl ConfigDb {
     }
 
     /// Applies `write` unless it fails or would add a Problem. Duplicate
-    /// names are allowed, since names need not be unique.
+    /// name reports may change as Nodes leave the Fleet.
     fn edit(
         &mut self,
         write: impl FnOnce(&mut Self) -> Result<(), EditError>,
@@ -907,7 +1064,10 @@ impl ConfigDb {
         let mut after = self.clone();
         write(&mut after)?;
         let added = after.config().problems.into_iter().find(|problem| {
-            !matches!(problem, Problem::DuplicateName { .. }) && !before.contains(problem)
+            !matches!(
+                problem,
+                Problem::DuplicateName { .. } | Problem::DatabaseNameConflict { .. }
+            ) && !before.contains(problem)
         });
         if let Some(problem) = added {
             return Err(EditError::WouldCause(problem));

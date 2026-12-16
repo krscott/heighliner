@@ -322,7 +322,7 @@ impl<T: LocalApi + Clone> Api<T> {
     }
 
     /// A Peripheral might still be connected to a previously reached Node
-    /// even when that Node holds no Replicas or Backups.
+    /// even when that Node has no declarations.
     pub(super) async fn peripheral_status(&self) -> Status {
         self.node_status(true).await
     }
@@ -447,10 +447,7 @@ impl<T: LocalApi + Clone> Api<T> {
         drop(replicas);
         items.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
         let named: BTreeSet<&NodeId> = config
-            .items
-            .values()
-            .flat_map(|entry| entry.replicas.keys())
-            .chain(config.backups.keys())
+            .declaring_nodes()
             .chain(
                 remote
                     .incompatible
@@ -533,6 +530,7 @@ impl<T: LocalApi + Clone> Api<T> {
                             BACKUP_KIND => Subject::Backup,
                             _ => Subject::Fleet,
                         },
+                        Problem::DatabaseNameConflict { .. } => Subject::Fleet,
                         Problem::DuplicateName { .. }
                         | Problem::Disagreement { .. }
                         | Problem::MixedRoles { .. }
@@ -1094,7 +1092,7 @@ impl<T: LocalApi + Clone> Api<T> {
     pub(super) async fn forget(&self, request: &api::Forget) -> Result<(), Refusal> {
         if !request.confirm {
             return Err(invalid(
-                "confirm removal of this Node's replicas and backups",
+                "confirm removal of this Node's replicas, database declarations and backups",
             ));
         }
         let node = &request.node;
@@ -1109,7 +1107,7 @@ impl<T: LocalApi + Clone> Api<T> {
             if !db.config().on_tailnet(&net).departed.contains(node) {
                 return Err(Refusal(
                     StatusCode::CONFLICT,
-                    format!("{node} must be a departed Node with replicas or backups to forget"),
+                    format!("{node} must be a departed Node with declarations to forget"),
                 ));
             }
             db.forget(Timestamp::now(), node)?;

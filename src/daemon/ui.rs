@@ -767,13 +767,13 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                             details.confirm {
                                 summary.danger { "Forget Node" }
                                 p.note {
-                                    "Remove all this Node's Replicas and Backups from the Fleet. Files and snapshots stay. If the Node returns, its configuration applies again."
+                                    "Remove all this Node's Replicas, Database Declarations and Backups from the Fleet. Local data and snapshots stay. If the Node returns, its configuration applies again."
                                 }
                                 form method="post" action=(local(actions::FORGET)) {
                                     input type="hidden" name="node" value=(node.node);
                                     label.check {
                                         input type="checkbox" name="confirm" required;
-                                        " Remove all Replicas and Backups on this Node"
+                                        " Remove all declarations on this Node"
                                     }
                                     button { "Forget Node" }
                                 }

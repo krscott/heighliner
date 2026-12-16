@@ -373,18 +373,15 @@ pkgs.testers.runNixOSTest {
                 f"curl -fsS -u heighliner:{password(beta)} {couchdb}/beta-notes/{doc}", timeout=120
             )
 
-        def info():
-            jobs = admin(beta, "/_scheduler/jobs")["jobs"]
-            assert len(jobs) == 1, jobs
-            return jobs[0]["info"]
-
         replicated("plain")
         replicated("_design/app")
         assert admin(beta, "/beta-notes/_design/app")["views"] == design["views"]
         # CouchDB checkpoints every 30 seconds, on both ends: the source's
         # through the transport. On this idle source, a checkpoint covers
         # every change once it names the feed's last sequence. Sequences
-        # are opaque, so only equality counts.
+        # are opaque, so only equality counts. The scheduler reports a
+        # checkpoint once both ends have it, and a single checkpoint on the
+        # source means the job kept its replication ID.
         def checkpoint():
             rows = admin(alpha, "/notes/_local_docs?include_docs=true")["rows"]
             assert len(rows) <= 1, rows
@@ -392,9 +389,12 @@ pkgs.testers.runNixOSTest {
 
         def caught_up(_):
             seq = admin(alpha, "/notes/_changes?since=now")["last_seq"]
-            job = info()
-            assert job["doc_write_failures"] == 0, job
-            return job["checkpointed_source_seq"] == seq == checkpoint().get("source_last_seq")
+            jobs = admin(beta, "/_scheduler/jobs")["jobs"]
+            assert len(jobs) == 1, jobs
+            # A job reports nothing until its first batch.
+            job = jobs[0]["info"] or {}
+            assert job.get("doc_write_failures", 0) == 0, job
+            return job.get("checkpointed_source_seq") == seq == checkpoint().get("source_last_seq")
 
         retry(caught_up, timeout=datetime.timedelta(seconds=120))
         first = checkpoint()["source_last_seq"]

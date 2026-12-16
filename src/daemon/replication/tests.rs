@@ -180,7 +180,8 @@ impl Fleet {
 
     /// The path and query of the source CouchDB's next request, once it comes.
     async fn next_path(&mut self) -> String {
-        self.source_couchdb.recv().await.unwrap().1
+        let next = tokio::time::timeout(Duration::from_secs(5), self.source_couchdb.recv());
+        next.await.expect("a request reaches the source").unwrap().1
     }
 
     /// The source CouchDB's next request, if one came.
@@ -273,7 +274,7 @@ async fn open_requests_end_once_access_does() {
             declare(fleet.source_dir.path(), "renamed", false);
             settle(&fleet.source);
         }),
-        ("the target's device changes owner", |fleet| {
+        ("the source sees the target change owner", |fleet| {
             let other = device("127.0.0.1", UserId::new(2), "127.0.0.1");
             fleet.source_tailnet.add_device(other);
         }),
@@ -281,7 +282,7 @@ async fn open_requests_end_once_access_does() {
             declare(fleet.target_dir.path(), "local-notes", true);
             settle(&fleet.target);
         }),
-        ("the target changes owner", |fleet| {
+        ("the target sees itself change owner", |fleet| {
             let other = device("127.0.0.1", UserId::new(2), "127.0.0.1");
             fleet.target_tailnet.set_me(other);
         }),

@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::config::Config;
 use crate::couchdb::{Client, Collision, Error, Pull, Saved, State};
@@ -31,6 +32,14 @@ const JOB_PREFIX: &str = "heighliner-pull:";
 /// twice as long after each, up to hours, even once the source is back.
 const RESTART_AFTER_CRASHES: u64 = 5;
 
+/// How long CouchDB gets to stop the jobs a round removed before the round
+/// goes on. It stops one shortly after its document is deleted.
+const STOP_GRACE: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(5)
+};
+
 /// The ID of the job that pulls Database `id` from `source`.
 pub(crate) fn job_id(source: &NodeId, id: DatabaseId) -> String {
     format!("{JOB_PREFIX}{id}:{source}")
@@ -44,9 +53,8 @@ fn parse_job_id(job: &str) -> Option<(NodeId, DatabaseId)> {
 }
 
 /// Brings the local CouchDB in line with `config`, and records in `claimed`
-/// the names that may be served. A round that stops a pull ends there,
-/// since CouchDB stops it a little later, and a failed request before then
-/// also ends it, with no name created. After that, each name and job
+/// the names that may be served. A failed request while stopping pulls
+/// ends the round with no name created. After that, each name and job
 /// succeeds or fails on its own. The next round retries what failed.
 pub(crate) async fn reconcile(
     couchdb: &Client,
@@ -86,23 +94,25 @@ pub(crate) async fn reconcile(
 
     // A name may have been deleted and declared for another Database, so
     // before any is created, stop the pulls that aren't wanted or write
-    // elsewhere. A pull to a new name starts afresh anyway.
+    // elsewhere. A pull to a new name starts afresh anyway. So does one
+    // that keeps failing, saved again below.
     let mut stopped = false;
     for pull @ (source, id) in &owned {
         let job = job_id(source, *id);
         let Some(saved) = couchdb.job(&job).await? else {
             continue;
         };
+        // Only a shortcut, so a failed read means no.
         let restart = || async {
-            let status = couchdb.scheduler_status(&job).await?;
-            Ok::<_, Error>(status.is_some_and(|status| {
+            let status = couchdb.scheduler_status(&job).await.ok().flatten();
+            status.is_some_and(|status| {
                 status.state == Some(State::Crashing) && status.error_count >= RESTART_AFTER_CRASHES
-            }))
+            })
         };
         let reason = match wanted.get(pull) {
             None => "it isn't wanted",
             Some(name) if !couchdb.targets(&saved, name) => "it writes elsewhere",
-            Some(_) if restart().await? => {
+            Some(_) if restart().await => {
                 "it keeps failing, and CouchDB waits ever longer to retry it"
             }
             Some(_) => continue,
@@ -112,7 +122,7 @@ pub(crate) async fn reconcile(
         stopped = true;
     }
     if stopped {
-        return Ok(());
+        tokio::time::sleep(STOP_GRACE).await;
     }
 
     let mut verified = Claimed::new();

@@ -321,25 +321,24 @@ async fn pausing_renaming_and_removing_move_or_stop_pulls_but_keep_documents() {
     let pull = job("b", U);
     assert_eq!(placement.jobs()[&pull], placement.pulls("notes", "b", U));
 
-    // The pull moves to the new name, stopped a round before that is
-    // created. The old Database stays as it was.
+    // The pull moves to the new name, stopped before that is created. The
+    // old Database stays as it was.
     let renamed = [("renamed", U, false)];
     placement.take_writes();
+    placement
+        .reconcile(&fleet(&renamed, &active))
+        .await
+        .unwrap();
     let path = crate::http::percent_encode(&pull);
-    for writes in [
-        vec![format!("DELETE /_replicator/{path}?rev=1-x")],
-        vec![
+    assert_eq!(
+        placement.take_writes(),
+        [
+            format!("DELETE /_replicator/{path}?rev=1-x"),
             "PUT /renamed".into(),
             "PUT /renamed/_security".into(),
             format!("PUT /_replicator/{path}"),
-        ],
-    ] {
-        placement
-            .reconcile(&fleet(&renamed, &active))
-            .await
-            .unwrap();
-        assert_eq!(placement.take_writes(), writes);
-    }
+        ]
+    );
     assert_eq!(placement.jobs()[&pull], placement.pulls("renamed", "b", U));
     assert_eq!(
         placement.claimed(),
@@ -455,9 +454,8 @@ async fn a_reused_name_is_created_only_after_stale_pulls_into_it_stop() {
         "DELETE /_replicator/{}?rev=1-x",
         crate::http::percent_encode(&job("b", U))
     );
-    // CouchDB stops the job after the deletion, so nothing else happens yet.
-    assert_eq!(placement.take_writes(), [stopped]);
-    placement.reconcile(&moved).await.unwrap();
+    let writes = placement.take_writes();
+    assert_eq!(writes[0], stopped, "{writes:?}");
     assert_eq!(
         placement.jobs(),
         BTreeMap::from([
@@ -531,10 +529,36 @@ async fn a_pull_that_keeps_crashing_is_started_afresh() {
         .scheduler
         .insert(pull.clone(), crashing(5));
     placement.reconcile(&both).await.unwrap();
-    assert!(placement.jobs().is_empty());
-    placement.couch.lock().unwrap().scheduler.clear();
-    placement.reconcile(&both).await.unwrap();
+    let path = crate::http::percent_encode(&pull);
+    assert_eq!(
+        placement.take_writes(),
+        [
+            format!("DELETE /_replicator/{path}?rev=1-x"),
+            format!("PUT /_replicator/{path}"),
+        ]
+    );
     assert_eq!(placement.jobs()[&pull], placement.pulls("notes", "b", U));
+    // So is one from a Node whose declarations can't be read.
+    placement
+        .couch
+        .lock()
+        .unwrap()
+        .scheduler
+        .insert(pull.clone(), crashing(5));
+    let mut unknown = config(&[("a", &active)]);
+    unreadable(&mut unknown, "b");
+    placement.reconcile(&unknown).await.unwrap();
+    assert_eq!(placement.jobs()[&pull], placement.pulls("notes", "b", U));
+    // A scheduler that can't be read restarts nothing.
+    placement
+        .couch
+        .lock()
+        .unwrap()
+        .scheduler
+        .insert(pull.clone(), json!("garbage"));
+    placement.take_writes();
+    placement.reconcile(&both).await.unwrap();
+    assert_eq!(placement.take_writes(), Vec::<String>::new());
 }
 
 #[tokio::test]

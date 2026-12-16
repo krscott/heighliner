@@ -1062,15 +1062,15 @@ fn unreadable_database_records_are_kept_but_not_used() {
         let mut a = db("a");
         a.merge(&future, t(2));
         assert!(a.config().databases.is_empty());
-        assert!(matches!(
-            a.config().problems.as_slice(),
-            [Problem::Unreadable { .. }]
-        ));
         let mut b = db("b");
         b.merge(a.store(), t(3));
         assert!(!b.declare(t(3), &Declared::default()));
         assert_eq!(b.store(), &future);
-        assert_eq!(a.recover(), Err(EditError::Unreadable(key.clone())));
+        let config = a.config();
+        let [Problem::Unreadable { error, .. }] = config.problems.as_slice() else {
+            panic!("expected an unreadable database record, got {config:?}");
+        };
+        assert_eq!(a.recover().unwrap_err(), *error);
         assert_eq!(
             a.forget(t(4), &node("a")),
             Err(EditError::Unreadable(key.clone()))
@@ -1085,6 +1085,28 @@ fn unreadable_database_records_are_kept_but_not_used() {
         assert!(a.declare(t(5), &local));
         assert_eq!(a.own(), local);
         assert!(a.config().problems.is_empty());
+    }
+}
+
+#[test]
+fn missing_files_are_not_restored_with_only_some_database_settings() {
+    for fields in [
+        json!({"future":true,"declarations":{"notes":{"id":NOTES,"paused":false}}}),
+        json!({"declarations":{"notes":{"id":NOTES,"paused":false,"extra":1}}}),
+    ] {
+        let mut a = db("a");
+        let store = foreign_store(vec![(databases_key(a.node()), live(SCHEMA, fields))]);
+        a.merge(&store, t(2));
+        assert_eq!(a.own(), database("notes", NOTES, false));
+        assert!(
+            a.recover()
+                .unwrap_err()
+                .contains("unknown database settings")
+        );
+        assert_eq!(a.store(), &store);
+        let mut b = db("b");
+        b.merge(&store, t(2));
+        assert_eq!(b.recover().unwrap(), Declared::default());
     }
 }
 

@@ -930,14 +930,24 @@ impl ConfigDb {
         }
     }
 
-    /// Writing a partial file would remove unreadable declarations on upgrade.
-    pub(crate) fn recover(&self) -> Result<Declared, EditError> {
-        let own = self.own();
-        let key = databases_key(self.node());
-        if own.databases.is_empty() && is_live(self.store.get(&key)) {
-            return Err(EditError::Unreadable(key));
+    /// A partial file could reset settings on upgrade. Check the wire fields
+    /// before projecting the record onto the settings this version knows.
+    pub(crate) fn recover(&self) -> Result<Declared, String> {
+        if let Some(record) = self.store.get(&databases_key(self.node()))
+            && let Some(databases) = parse_fields::<Databases>(record.latest().1)
+        {
+            let databases = databases?;
+            if !databases.unknown.is_empty()
+                || databases
+                    .declarations
+                    .values()
+                    .any(|db| !db.unknown.is_empty())
+            {
+                return Err("unknown database settings require a newer heighliner".into());
+            }
+            databases.read()?;
         }
-        Ok(own)
+        Ok(self.own())
     }
 
     /// Whether `edits` could be made, without making them.

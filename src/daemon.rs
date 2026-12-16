@@ -383,7 +383,7 @@ impl Declarations {
                     Ok(own) => own,
                     Err(error) => {
                         return self.fail(format!(
-                            "can't restore {}: {error}",
+                            "can't recover database declarations for {}: {error}. Restore the config file manually or use a version that can read these settings",
                             self.file.path().display()
                         ));
                     }

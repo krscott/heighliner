@@ -323,9 +323,9 @@ writes a new file beside its target and renames it over the target, so the
 user heighliner runs as must be able to write both the file and its directory.
 If the file doesn't exist when the daemon starts, the daemon writes it after its
 first pull of the other Nodes' records, from its saved state and what the Nodes
-it reached know of its Replicas, Database Declarations and Backups. If its
-Database Declarations are unreadable, recovery waits for a version that can
-read them. Until then, its Replicas can't be edited. A change to the file
+it reached know of its Replicas, Database Declarations and Backups. If it can't
+restore all Database settings, it leaves the file missing and reports why.
+Until the file is restored, its Replicas can't be edited. A change to the file
 takes effect once two reads, two seconds apart, find it the same, so a file
 caught halfway through being saved isn't used, and an edit from the CLI or web
 UI is refused while a change is still being read.

@@ -1409,7 +1409,8 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
     let mut tasks = JoinSet::new();
     let changed = Arc::new(Notify::new());
     let queue = Arc::new(conflicts::Queue::default());
-    // Records change in pull rounds, which also retry what failed.
+    // Records change in pull rounds and reloads; rounds also retry what
+    // failed.
     let placing = Arc::new(Notify::new());
     {
         let (queue, replicas) = (queue.clone(), daemon.replicas.clone());
@@ -1468,11 +1469,13 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 delay = (delay * 2).min(Duration::from_secs(60));
             }
             loop {
+                // First after a pull round, which restores a lost state
+                // directory's records before they could look removed.
+                placing.notified().await;
                 let config = db.lock().unwrap().config();
                 if let Err(error) = placement::reconcile(&couchdb, &me, &config, &claimed).await {
                     tracing::warn!(%error, "can't place Databases in the local CouchDB; retrying after the next pull round");
                 }
-                placing.notified().await;
             }
         });
     }
@@ -1483,7 +1486,10 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
             // An edit is applied by a round, now rather than at its time.
             _ = edited.notified() => pulls.reset_immediately(),
             _ = reloads.tick() => match daemon.reload() {
-                Ok(true) => pulls.reset_immediately(),
+                Ok(true) => {
+                    pulls.reset_immediately();
+                    placing.notify_one();
+                }
                 Ok(false) => {}
                 Err(error) => tracing::warn!(%error, "saving the records after the config file changed failed"),
             },

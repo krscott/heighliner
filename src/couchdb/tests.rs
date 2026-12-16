@@ -111,31 +111,22 @@ fn loads_only_the_module_credential_and_redacts_it() {
 #[tokio::test]
 async fn database_creation_tolerates_a_race_but_not_other_failures() {
     let (client, mut requests) = server(vec![
-        (404, Value::Null),
         (201, json!({"ok":true})),
-        (200, Value::Null),
         (412, json!({"error":"file_exists"})),
-        (401, Value::Null),
         (409, Value::Null),
     ])
     .await;
     let db = DatabaseName::new("notes-1").unwrap();
-    assert!(!client.database_exists(&db).await.unwrap());
-    client.ensure_database(&db).await.unwrap();
-    assert!(client.database_exists(&db).await.unwrap());
-    client.ensure_database(&db).await.unwrap();
-    assert!(matches!(
-        client.database_exists(&db).await,
-        Err(Error::Status(StatusCode::UNAUTHORIZED))
-    ));
+    assert!(client.ensure_database(&db).await.unwrap());
+    assert!(!client.ensure_database(&db).await.unwrap());
     assert!(matches!(
         client.ensure_database(&db).await,
         Err(Error::Status(StatusCode::CONFLICT))
     ));
-    for method in [Method::HEAD, Method::PUT].into_iter().cycle().take(6) {
+    for _ in 0..3 {
         assert_eq!(
             requests.recv().await.unwrap(),
-            (method, "/notes-1".into(), Value::Null)
+            (Method::PUT, "/notes-1".into(), Value::Null)
         );
     }
 }
@@ -256,9 +247,13 @@ async fn the_replication_account_is_set_up_without_dropping_security_rules() {
             json!({"_id":"org.couchdb.user:heighliner-replicator","_rev":"1-a"}),
         ),
         created.clone(),
-        // A new Database is marked and granted in one write.
+        // A new Database is marked and granted in one write, whatever
+        // reached it meanwhile.
         (404, Value::Null),
         created,
+        (200, security.clone()),
+        (200, json!({"ok":true})),
+        // So is an empty one this call didn't create.
         (200, security.clone()),
         (200, empty),
         (200, json!({"ok":true})),
@@ -281,7 +276,7 @@ async fn the_replication_account_is_set_up_without_dropping_security_rules() {
     client.ensure_replicator().await.unwrap();
     let db = DatabaseName::new("notes").unwrap();
     let id: DatabaseId = ID.parse().unwrap();
-    for _ in 0..3 {
+    for _ in 0..4 {
         assert_eq!(client.claim(&db, id).await.unwrap(), Ok(()));
     }
     assert_eq!(
@@ -330,6 +325,8 @@ async fn the_replication_account_is_set_up_without_dropping_security_rules() {
     for expected in [
         get.clone(),
         create.clone(),
+        get.clone(),
+        (Method::PUT, path.into(), claimed.clone()),
         get.clone(),
         info.clone(),
         (Method::PUT, path.into(), claimed),

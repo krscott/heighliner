@@ -80,16 +80,19 @@ const MARK: &str = "heighliner";
 pub enum Collision {
     /// It holds another Database, which heighliner placed there.
     Holds(DatabaseId),
-    /// It holds documents that heighliner didn't place there.
+    /// It holds documents, or a mark, that heighliner didn't place there.
     Unmarked,
 }
 
-/// A snapshot of one replication document. Writes use its original ID and
-/// revision together. On HTTP 409, read it again before deciding what to do.
+/// A snapshot of one replication document: its ID, revision and target.
+/// Removing it uses its original ID and revision together. On HTTP 409,
+/// read it again before deciding what to do.
 #[derive(Deserialize)]
 pub struct Job {
     _id: String,
     _rev: String,
+    #[serde(default)]
+    target: Value,
 }
 
 /// State of one document in CouchDB's replication scheduler.
@@ -259,18 +262,12 @@ impl Client {
         serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)
     }
 
-    pub async fn database_exists(&self, name: &DatabaseName) -> Result<bool, Error> {
-        match self.request(Method::HEAD, &format!("/{name}"), None).await {
-            Ok(_) => Ok(true),
-            Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// PUT is atomic even if another caller creates the Database first.
-    pub async fn ensure_database(&self, name: &DatabaseName) -> Result<(), Error> {
+    /// Returns whether this call created it. PUT is atomic even if another
+    /// caller creates the Database first.
+    async fn ensure_database(&self, name: &DatabaseName) -> Result<bool, Error> {
         match self.request(Method::PUT, &format!("/{name}"), None).await {
-            Ok(_) | Err(Error::Status(StatusCode::PRECONDITION_FAILED)) => Ok(()),
+            Ok(_) => Ok(true),
+            Err(Error::Status(StatusCode::PRECONDITION_FAILED)) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -289,7 +286,6 @@ impl Client {
         Ok(docs.rows.into_iter().map(|row| row.id).collect())
     }
 
-    /// Reads only the ID and revision, leaving the job's credentials alone.
     pub async fn job(&self, id: &str) -> Result<Option<Job>, Error> {
         match self.get::<Job>(&job_path(id)?).await {
             Ok(job) if job._id == id && !job._rev.is_empty() => Ok(Some(job)),
@@ -299,13 +295,22 @@ impl Client {
         }
     }
 
+    fn target_url(&self, name: &DatabaseName) -> String {
+        format!("http://{}/{name}", self.address)
+    }
+
+    /// Whether `job` writes into the local Database `name`.
+    pub fn targets(&self, job: &Job, name: &DatabaseName) -> bool {
+        job.target.get("url").and_then(Value::as_str) == Some(&self.target_url(name))
+    }
+
     fn pull_document(&self, pull: &Pull) -> Value {
         let source = format!(
             "http://{FORWARDER}/{}/{}",
             http::percent_encode(pull.source.as_str()),
             pull.id
         );
-        let target = format!("http://{}/{}", self.address, pull.target);
+        let target = self.target_url(&pull.target);
         json!({
             "source": self.replicator.endpoint(source),
             "target": self.replicator.endpoint(target),
@@ -321,9 +326,12 @@ impl Client {
         let mut doc = self.pull_document(pull);
         match self.get::<Value>(&path).await {
             Ok(saved) => {
-                // CouchDB adds fields of its own, such as the owner.
+                // CouchDB adds fields of its own, such as the owner. It
+                // never retries a job it marked failed, such as a duplicate
+                // of another document's replication, so that is saved again.
                 let same = |field| saved.get(field) == doc.get(field);
-                if ["source", "target", "continuous"].into_iter().all(same) {
+                let failed = saved.get("_replication_state") == Some(&json!("failed"));
+                if !failed && ["source", "target", "continuous"].into_iter().all(same) {
                     return Ok(false);
                 }
                 let rev = saved.get("_rev").and_then(Value::as_str);
@@ -377,12 +385,11 @@ impl Client {
             doc_del_count: u64,
         }
         let path = format!("/{name}/_security");
-        let mut security: Value = match self.get(&path).await {
+        let (created, mut security): (_, Value) = match self.get(&path).await {
             Err(Error::Status(StatusCode::NOT_FOUND)) => {
-                self.ensure_database(name).await?;
-                self.get(&path).await?
+                (self.ensure_database(name).await?, self.get(&path).await?)
             }
-            security => security?,
+            security => (false, security?),
         };
         let security_object = security.as_object_mut().ok_or(Error::InvalidResponse)?;
         let mut changed = false;
@@ -394,9 +401,13 @@ impl Client {
                 None => return Ok(Err(Collision::Unmarked)),
             }
         } else {
-            let info: Info = self.get(&format!("/{name}")).await?;
-            if info.doc_count + info.doc_del_count > 0 {
-                return Ok(Err(Collision::Unmarked));
+            // Whatever reached one this call created was written under its
+            // declared name.
+            if !created {
+                let info: Info = self.get(&format!("/{name}")).await?;
+                if info.doc_count > 0 || info.doc_del_count > 0 {
+                    return Ok(Err(Collision::Unmarked));
+                }
             }
             security_object.insert(MARK.into(), json!({"database": id.to_string()}));
             changed = true;

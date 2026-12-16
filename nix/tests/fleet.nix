@@ -341,7 +341,8 @@ pkgs.testers.runNixOSTest {
             user = shlex.quote(f"heighliner:{password(machine)}")
             command = f"curl -fsS --max-time 10 -u {user} -H 'Content-Type: application/json'"
             arguments = " ".join(shlex.quote(a) for a in args)
-            code, out = machine.execute(f"{command} {arguments} {couchdb}{path}")
+            url = shlex.quote(f"{couchdb}{path}")
+            code, out = machine.execute(f"{command} {arguments} {url}")
             return json.loads(out) if code == 0 else None
 
         def admin(machine, path, *args):
@@ -521,6 +522,9 @@ pkgs.testers.runNixOSTest {
         declare(beta, {"beta-other": (reused, False)})
         admin(alpha, "/other/in-other", "-X", "PUT", "-d", '{"value":7}')
         replicated(beta, ["in-other"], db="beta-other")
+        # alpha's pull, refused until now, recovers too.
+        admin(beta, "/beta-other/from-beta-other", "-X", "PUT", "-d", '{"value":8}')
+        replicated(alpha, ["from-beta-other"], db="other", timeout=300)
         assert set(jobs(beta)) == {job_id(beta, reused)}, jobs(beta)
         assert admin(beta, "/beta-notes")["doc_count"] == 7
         assert admin(beta, "/_replicator/unrelated")["source"] == unrelated["source"]

@@ -7,11 +7,12 @@
 //! is marked as holding the Database's UUID, and the transport serves only
 //! names verified that way. A name that holds another Database, or
 //! documents heighliner didn't place there, fails closed until the
-//! declaration changes. Neither that nor pausing or removing a declaration
-//! deletes a Database or a document.
+//! declaration or that name's contents change. Neither that nor pausing or
+//! removing a declaration deletes a Database or a document.
 //!
-//! A job's ID names its source Node and UUID, so it keeps its checkpoints
-//! across restarts, renames and pauses. Jobs with other IDs are left alone.
+//! A job's ID names its source Node and UUID, so there is at most one per
+//! pull, and saving it again only when it differs leaves CouchDB's job
+//! running. Jobs with other IDs are left alone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -39,9 +40,10 @@ fn parse_job_id(job: &str) -> Option<(NodeId, DatabaseId)> {
 }
 
 /// Brings the local CouchDB in line with `config`, and records in `claimed`
-/// the names that may be served. A failed request to CouchDB before the
-/// jobs are compared stops the round with nothing removed. Each job is then
-/// saved or removed on its own, and the next round retries any that fail.
+/// the names that may be served. Until every pull writes only where it
+/// should, a failed request stops the round with no name created. After
+/// that, each name and job succeeds or fails on its own, and the next round
+/// retries what failed.
 pub(crate) async fn reconcile(
     couchdb: &Client,
     me: &NodeId,
@@ -56,82 +58,93 @@ pub(crate) async fn reconcile(
     }
     let none = BTreeMap::new();
     let mine = config.databases.get(me).unwrap_or(&none);
-    let mut verified = Claimed::new();
-    for (name, declared) in mine {
-        let id = declared.id;
-        match couchdb.claim(name, id).await? {
-            Ok(()) => {
-                verified.insert(name.clone(), id);
-            }
-            Err(Collision::Holds(held)) => tracing::error!(
-                "the local CouchDB database {name} holds Database {held}, so it can't hold {id}; declare {id} under another name, or delete {name} if its documents aren't needed"
-            ),
-            Err(Collision::Unmarked) => tracing::error!(
-                "the local CouchDB database {name} has documents heighliner didn't place there, so it can't hold Database {id}; declare {id} under another name, or move those documents elsewhere and delete {name}"
-            ),
-        }
-    }
-    *claimed.lock().unwrap() = verified.clone();
-
     let owned: BTreeSet<_> = couchdb
         .document_ids()
         .await?
         .iter()
         .filter_map(|job| parse_job_id(job))
         .collect();
-    let active = |node: &NodeId, id| {
-        config.databases.get(node).is_some_and(|declared| {
-            declared
-                .values()
-                .any(|declared| declared.id == id && !declared.paused)
-        })
-    };
     let mut wanted = BTreeMap::new();
-    for (name, declared) in mine {
+    for (name, declared) in mine.iter().filter(|(_, declared)| !declared.paused) {
         let id = declared.id;
-        if declared.paused || verified.get(name) != Some(&id) {
-            continue;
-        }
-        let sources = config
-            .databases
-            .keys()
-            .filter(|node| *node != me && active(node, id));
+        let sources = config.databases.keys();
+        let sources =
+            sources.filter(|node| *node != me && config.active_database(node, id).is_some());
         // Unknown isn't removed: keep pulling as before.
         let unreadable = owned
             .iter()
-            .filter(|(node, job)| *job == id && config.has_unreadable_databases(node))
+            .filter(|(node, db)| *db == id && config.has_unreadable_databases(node))
             .map(|(node, _)| node);
         for source in sources.chain(unreadable) {
-            wanted.insert((source.clone(), id), name.clone());
+            wanted.insert((source.clone(), id), name);
         }
     }
 
-    // Stop pulls into a name before another starts.
-    for (source, id) in owned.iter().filter(|pull| !wanted.contains_key(pull)) {
-        let job = job_id(source, *id);
-        let removed = match couchdb.job(&job).await {
-            Ok(Some(saved)) => couchdb.remove(&saved).await,
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
+    // A name may have been deleted and declared for another Database, so
+    // before any is created, stop the pulls that aren't wanted or write
+    // elsewhere. A pull to a new name starts afresh anyway.
+    for pull @ (source, id) in &owned {
+        let Some(saved) = couchdb.job(&job_id(source, *id)).await? else {
+            continue;
         };
-        match removed {
-            Ok(()) => tracing::info!(%job, "stopped pulling Database {id} from {source}"),
+        if wanted
+            .get(pull)
+            .is_none_or(|name| !couchdb.targets(&saved, name))
+        {
+            couchdb.remove(&saved).await?;
+            tracing::info!("stopped pulling Database {id} from {source}");
+        }
+    }
+
+    let mut verified = Claimed::new();
+    let mut unknown = BTreeSet::new();
+    for (name, declared) in mine {
+        let id = declared.id;
+        match couchdb.claim(name, id).await {
+            Ok(Ok(())) => {
+                verified.insert(name.clone(), id);
+            }
+            Ok(Err(Collision::Holds(held))) => tracing::error!(
+                "the local CouchDB database {name} holds Database {held}, so it can't hold {id}; declare {id} under another name, or delete {name} if its documents aren't needed"
+            ),
+            Ok(Err(Collision::Unmarked)) => tracing::error!(
+                "the local CouchDB database {name} has contents heighliner didn't place there, so it can't hold Database {id}; declare {id} under another name, and copy any documents it needs from {name} with a local replication"
+            ),
             Err(error) => {
-                tracing::warn!(%job, %error, "can't stop pulling Database {id} from {source}; retrying after the next pull round")
+                tracing::warn!(%error, "can't place Database {id} as {name} in the local CouchDB; retrying after the next pull round");
+                unknown.insert(name);
             }
         }
     }
+    *claimed.lock().unwrap() = verified.clone();
+
     for ((source, id), target) in wanted {
         let job = job_id(&source, id);
-        let pull = Pull { source, id, target };
-        match couchdb.ensure_pull(&job, &pull).await {
-            Ok(true) => {
-                tracing::info!(%job, "pulling Database {id} from {} into {}", pull.source, pull.target)
+        let result = if unknown.contains(target) {
+            continue;
+        } else if verified.contains_key(target) {
+            let pull = Pull {
+                source: source.clone(),
+                id,
+                target: target.clone(),
+            };
+            match couchdb.ensure_pull(&job, &pull).await {
+                Ok(true) => {
+                    tracing::info!("pulling Database {id} from {source} into {target}");
+                    Ok(())
+                }
+                Ok(false) => Ok(()),
+                Err(error) => Err(error),
             }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(%job, %error, "can't pull Database {id} from {}; retrying after the next pull round", pull.source)
+        } else {
+            match couchdb.job(&job).await {
+                Ok(Some(saved)) => couchdb.remove(&saved).await,
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
             }
+        };
+        if let Err(error) = result {
+            tracing::warn!(%job, %error, "can't update the pull of Database {id} from {source}; retrying after the next pull round");
         }
     }
     Ok(())

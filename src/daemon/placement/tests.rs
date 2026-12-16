@@ -27,12 +27,15 @@ struct Couch {
     /// Every write, as method and path.
     writes: Vec<String>,
     down: bool,
+    /// A Database whose requests fail.
+    broken: Option<String>,
 }
 
 type Shared = Arc<Mutex<Couch>>;
 
 fn answer(couch: &mut Couch, method: &Method, path: &str, body: Value) -> (StatusCode, Value) {
-    if couch.down {
+    let broken = couch.broken.as_ref().map(|db| format!("/{db}"));
+    if couch.down || broken.is_some_and(|db| path == db || path.starts_with(&format!("{db}/"))) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Value::Null);
     }
     if *method != Method::GET {
@@ -57,9 +60,8 @@ fn answer(couch: &mut Couch, method: &Method, path: &str, body: Value) -> (Statu
                 let mut doc = doc.clone();
                 doc["_id"] = json!(id);
                 doc["_rev"] = json!(format!("{rev}-x"));
-                // As CouchDB adds, along with a failed job's state.
+                // As CouchDB adds.
                 doc["owner"] = json!("heighliner");
-                doc["_replication_state"] = json!("failed");
                 (StatusCode::OK, doc)
             }
             None => not_found,
@@ -286,6 +288,18 @@ async fn databases_are_placed_without_peers_and_pulled_from_each_active_particip
         placement.reconcile(&fleet).await.unwrap();
         assert_eq!(placement.take_writes(), Vec::<String>::new());
     }
+    // CouchDB never retries a failed job, such as a duplicate of another
+    // document's replication, so it's saved again.
+    let failed = job("b", U);
+    if let Some((_, doc)) = placement.couch.lock().unwrap().jobs.get_mut(&failed) {
+        doc["_replication_state"] = json!("failed");
+    }
+    placement.reconcile(&fleet).await.unwrap();
+    let path = crate::http::percent_encode(&failed);
+    assert_eq!(
+        placement.take_writes(),
+        [format!("PUT /_replicator/{path}")]
+    );
 }
 
 #[tokio::test]
@@ -299,15 +313,25 @@ async fn pausing_renaming_and_removing_move_or_stop_pulls_but_keep_documents() {
     let pull = job("b", U);
     assert_eq!(placement.jobs()[&pull], placement.pulls("notes", "b", U));
 
-    // The same job, so the same checkpoints, now into the new name. The old
-    // Database stays as it was.
+    // The pull moves to the new name, stopped before that is created. The
+    // old Database stays as it was.
     let renamed = [("renamed", U, false)];
+    placement.take_writes();
     placement
         .reconcile(&fleet(&renamed, &active))
         .await
         .unwrap();
     assert_eq!(placement.jobs()[&pull], placement.pulls("renamed", "b", U));
-    assert_eq!(placement.couch.lock().unwrap().jobs[&pull].0, 2);
+    let path = crate::http::percent_encode(&pull);
+    assert_eq!(
+        placement.take_writes(),
+        [
+            format!("DELETE /_replicator/{path}?rev=1-x"),
+            "PUT /renamed".into(),
+            "PUT /renamed/_security".into(),
+            format!("PUT /_replicator/{path}"),
+        ]
+    );
     assert_eq!(
         placement.claimed(),
         Claimed::from([(name("renamed"), uuid(U))])
@@ -398,6 +422,61 @@ async fn names_holding_other_documents_fail_closed() {
     assert_eq!(placement.security("notes"), marked);
     assert_eq!(placement.security("app"), unmarked);
     assert_eq!(placement.security("fresh")["heighliner"]["database"], V);
+}
+
+#[tokio::test]
+async fn a_name_reused_after_deletion_is_created_only_once_no_pull_writes_into_it() {
+    let placement = Placement::new().await;
+    let theirs = [("x", U, false), ("y", V, false)];
+    placement
+        .reconcile(&config(&[("a", &[("notes", U, false)]), ("b", &theirs)]))
+        .await
+        .unwrap();
+    // The user deletes notes, then gives its name to V and moves U.
+    placement.couch.lock().unwrap().databases.remove("notes");
+    placement.take_writes();
+    let moved = [("archive", U, false), ("notes", V, false)];
+    placement
+        .reconcile(&config(&[("a", &moved), ("b", &theirs)]))
+        .await
+        .unwrap();
+    let writes = placement.take_writes();
+    let stopped = format!(
+        "DELETE /_replicator/{}?rev=1-x",
+        crate::http::percent_encode(&job("b", U))
+    );
+    assert_eq!(writes[0], stopped, "{writes:?}");
+    assert_eq!(
+        placement.jobs(),
+        BTreeMap::from([
+            (job("b", U), placement.pulls("archive", "b", U)),
+            (job("b", V), placement.pulls("notes", "b", V)),
+        ])
+    );
+    assert_eq!(placement.security("notes")["heighliner"]["database"], V);
+}
+
+#[tokio::test]
+async fn one_failing_database_leaves_the_others_placed() {
+    let placement = Placement::new().await;
+    let declared = [("notes", U, false), ("other", V, false)];
+    let both = config(&[("a", &declared), ("b", &declared)]);
+    placement.reconcile(&both).await.unwrap();
+    placement.couch.lock().unwrap().broken = Some("notes".into());
+    // Pausing other stops its pull; notes' pull stays as it was.
+    let paused = [("notes", U, false), ("other", V, true)];
+    placement
+        .reconcile(&config(&[("a", &declared), ("b", &paused)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        placement.jobs(),
+        BTreeMap::from([(job("b", U), placement.pulls("notes", "b", U))])
+    );
+    assert_eq!(
+        placement.claimed(),
+        Claimed::from([(name("other"), uuid(V))])
+    );
 }
 
 #[tokio::test]

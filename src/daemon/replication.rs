@@ -84,18 +84,9 @@ impl<T: LocalApi> Transport<T> {
             return None;
         }
         let config = self.db.lock().unwrap().config();
-        let active = |node| {
-            config
-                .databases
-                .get(node)?
-                .iter()
-                .find_map(|(name, declared)| {
-                    (declared.id == id && !declared.paused).then(|| name.clone())
-                })
-        };
-        active(peer)?;
-        let name = active(&self.me)?;
-        (self.claimed.lock().unwrap().get(&name) == Some(&id)).then_some(name)
+        config.active_database(peer, id)?;
+        let name = config.active_database(&self.me, id)?;
+        (self.claimed.lock().unwrap().get(name) == Some(&id)).then(|| name.clone())
     }
 }
 

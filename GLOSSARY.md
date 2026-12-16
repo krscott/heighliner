@@ -156,11 +156,11 @@ _Avoid_: Display, screen, device, Peripheral (a Peripheral is Bluetooth)
 - An **Item** exists while it has a **Replica**; removing its last **Replica** untracks it.
 - Each **Replica** gives its **Item** a name, excludes and retention, which every **Replica** of the **Item** should give alike; where they differ, each **Node** uses its own.
 - An **Item**'s **Direction** follows from its **Replicas**' **Roles**; a source alongside another **Replica** that sends fits neither **Direction**.
-- Each **Node** declares its own **Replicas** and **Backups**. Only that **Node** edits them while it belongs to the **Fleet**.
-- A **Departed Node**'s **Replicas** and **Backups** stay until a **Node** explicitly removes them.
+- Each **Node** owns its **Replicas**, **Database Declarations** and **Backups**. Only that **Node** edits them while it belongs to the **Fleet**.
+- A **Departed Node**'s **Replicas**, **Database Declarations** and **Backups** stay until a **Node** explicitly removes them.
 - Removing a **Replica** or untracking an **Item** never deletes files.
 - **Items** move by ongoing replication between **Replicas**; there is no one-shot copy or move.
-- Each **Node** owns its **Database Declarations**. Removing one leaves the local documents in place.
+- Removing a **Database Declaration** leaves the local documents in place.
 - A **Data Conflict** is resolved by keeping one side and making the other a **Displaced Version**, which can be reversed within the **Retention Window**.
 - A **Peripheral** can be handed off only to a **Node** it is paired with; a **Handoff** leaves it connected to that **Node** alone.
 - A **Peripheral** may have a different name on each **Node** until one name is chosen for all of them.

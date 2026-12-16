@@ -315,11 +315,11 @@ impl StateFile {
 }
 
 /// This Node's config file and what it last declared, which the records
-/// of this Node's Replicas and Backups follow.
+/// of this Node's Replicas, Databases and Backups follow.
 ///
 /// A daemon that starts without the file writes it after its first pull
 /// round, from the records it saved and what the Nodes it reaches know of
-/// its Replicas and Backups, so that a Node whose state directory was lost
+/// its declarations, so that a Node whose state directory was lost
 /// gets them back; until then, edits of its Replicas are refused.
 pub(crate) struct Declarations {
     file: ConfigFile,
@@ -373,20 +373,29 @@ impl Declarations {
             Ok(Some(text)) => text,
             Ok(None) if self.declared.is_some() => {
                 return self.fail(format!(
-                    "{} is missing; this Node's replicas stay as it last declared them until it is back, or until heighliner restarts and writes it from them",
+                    "{} is missing; this Node keeps its last declarations until the file returns or heighliner restarts and restores it from records",
                     self.file.path().display()
                 ));
             }
             Ok(None) if self.awaiting_pull => return self.error.take().is_some(),
             Ok(None) => {
-                let own = db.own();
+                let own = match db.recover() {
+                    Ok(own) => own,
+                    Err(error) => {
+                        return self.fail(format!(
+                            "can't recover database declarations for {}: {error}. Restore the config file manually or use a version that can read these settings",
+                            self.file.path().display()
+                        ));
+                    }
+                };
                 return match self.file.create(&own) {
                     Ok(()) => {
                         tracing::info!(
                             path = %self.file.path().display(),
                             replicas = own.replicas.len(),
+                            databases = own.databases.len(),
                             backups = own.backups.len(),
-                            "wrote this Node's replicas and backups to its new config file"
+                            "wrote this Node's declarations to its new config file"
                         );
                         self.reload(db, true)
                     }

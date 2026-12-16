@@ -374,7 +374,7 @@ pub struct Conflict {
     pub expires_at: Timestamp,
 }
 
-/// Removes a departed Node's Replicas and Backups.
+/// Removes a departed Node's declarations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Forget {
     pub node: NodeId,

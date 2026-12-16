@@ -294,8 +294,9 @@ adopt = true             # optional; may start where files already are
 
 TVs are declared only by hand, each by its name, as `[tvs.den]` above.
 
-You can also declare a Database by hand. Heighliner currently validates and
-reloads these declarations only. It does not create or replicate databases.
+You can also declare a Database by hand. Nodes exchange these declarations
+and remember them while disconnected. Heighliner reports a Problem if the
+same name refers to different UUIDs. It does not create or replicate databases.
 
 ```toml
 [databases.brain]
@@ -314,7 +315,7 @@ An Item's name, excludes and retention come from its Replicas, and its
 direction from their roles: one-way with one `source` and the rest `mirror`,
 two-way with `peer`s and any `mirror`s. When the Nodes' files disagree,
 `status` and the web UI say so. A file the daemon can't read, or a missing one,
-keeps the Node's Replicas as they were and shows up in `status`; until it's
+keeps the Node's declarations as they were and shows up in `status`; until it's
 fixed, edits to it are refused.
 
 The file may be a symlink, say into a checkout of your configuration. An edit
@@ -322,8 +323,9 @@ writes a new file beside its target and renames it over the target, so the
 user heighliner runs as must be able to write both the file and its directory.
 If the file doesn't exist when the daemon starts, the daemon writes it after its
 first pull of the other Nodes' records, from its saved state and what the Nodes
-it reached know of its Replicas, so a Node whose state directory was lost gets
-its Replicas back; until then, its Replicas can't be edited. A change to the file
+it reached know of its Replicas, Database Declarations and Backups. If it can't
+restore all Database settings, it leaves the file missing and reports why.
+Until the file is restored, its Replicas can't be edited. A change to the file
 takes effect once two reads, two seconds apart, find it the same, so a file
 caught halfway through being saved isn't used, and an edit from the CLI or web
 UI is refused while a change is still being read.
@@ -529,9 +531,10 @@ instead. A Node's edits reach the others when they reconnect.
 ## Retiring a Node
 
 To stop using Heighliner while keeping the device on Tailscale, remove its
-Replicas and Backups from its config file. Check that another Node has seen
-the changes before disabling the service. Disabling it alone is reversible.
-An unreachable Node with no Replicas or Backups disappears from the Fleet
+Replicas, Database Declarations and Backups from its config file. Check that
+another Node has seen the changes before disabling the service. Disabling
+it alone is reversible.
+An unreachable Node with no remaining declarations disappears from the Fleet
 page until it answers again.
 
 If a device no longer appears among your Tailscale devices, Heighliner marks
@@ -543,8 +546,8 @@ page or run `heighliner forget <node-id> --yes` with the ID from
 
 If forgetting would leave a mirror without a sender, first give the Item
 another sender or remove the remaining mirrors. Forgetting keeps files and
-snapshots. If the same Node returns, its config file declares its Replicas
-and Backups again.
+snapshots and leaves local documents in place. If the same Node returns,
+its config file applies again.
 
 ## Development
 

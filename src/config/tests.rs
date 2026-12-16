@@ -958,3 +958,206 @@ fn an_unusable_backup_record_is_a_problem() {
     assert!(config.has_unreadable_backups());
     assert_eq!(config.problems.len(), 1, "{:?}", config.problems);
 }
+
+fn database(name: &str, id: &str, paused: bool) -> Declared {
+    Declared {
+        databases: database::declarations([(name.into(), id.into(), paused)]).unwrap(),
+        ..Default::default()
+    }
+}
+
+const NOTES: &str = "dd7d9254-577f-44a8-a71c-2b25ec016a71";
+const TASKS: &str = "8dcdf001-89c4-4cc9-8631-3dabbe7c44da";
+
+#[test]
+fn database_names_are_local_and_collisions_do_not_combine_databases() {
+    let (mut a, mut b, mut c) = (db("a"), db("b"), db("c"));
+    let notes = database("notes", NOTES, false);
+    a.declare(t(1), &notes);
+    b.declare(t(1), &database("work", NOTES, true));
+    sync(&mut a, &mut b, t(2));
+    assert!(a.config().problems.is_empty());
+    assert_eq!(a.own(), notes);
+    assert_eq!(b.own(), database("work", NOTES, true));
+
+    c.declare(t(3), &database("notes", TASKS, true));
+    b.declare(t(3), &notes);
+    sync(&mut a, &mut b, t(4));
+    sync(&mut a, &mut c, t(4));
+    let config = a.config();
+    assert_eq!(config.databases[&node("a")], notes.databases);
+    assert_eq!(config.databases[&node("c")], c.own().databases);
+    assert_eq!(
+        config.problems,
+        [Problem::DatabaseNameConflict {
+            name: DatabaseName::new("notes").unwrap(),
+            nodes: BTreeMap::from([
+                (node("a"), NOTES.parse().unwrap()),
+                (node("b"), NOTES.parse().unwrap()),
+                (node("c"), TASKS.parse().unwrap()),
+            ])
+        }]
+    );
+    // The conflict shrinks but doesn't disappear until c leaves too.
+    a.forget(t(5), &node("b")).unwrap();
+    assert_eq!(a.config().problems.len(), 1);
+    a.forget(t(6), &node("c")).unwrap();
+    assert!(a.config().problems.is_empty());
+}
+
+#[test]
+fn older_nodes_can_forward_database_records_alongside_replicas() {
+    let mut a = db("a");
+    let mut declared = database("notes", NOTES, false);
+    declared.replicas.insert(ITEM, peer("/a"));
+    assert!(a.declare(t(1), &declared));
+    assert!(!a.declare(t(2), &declared));
+    // A peer that only recognizes Replicas can relay opaque versions via
+    // the v1 records endpoint, even across a restart.
+    let records = serde_json::from_value(serde_json::to_value(a.store()).unwrap()).unwrap();
+    let (received, skipped) = Store::decode_lenient(records);
+    assert_eq!(skipped, 0);
+    let mut relay = Store::default();
+    relay.merge(&received, |_| true);
+    let saved = serde_json::to_string(&relay).unwrap();
+    let mut b = db("b");
+    b.merge(&serde_json::from_str(&saved).unwrap(), t(2));
+    assert_eq!(b.config().databases[&node("a")], declared.databases);
+    assert!(b.config().items.contains_key(&ITEM));
+
+    // Changes made while b is offline supersede its stale copy on return.
+    a.declare(t(3), &database("renamed", NOTES, true));
+    sync(&mut a, &mut b, t(4));
+    assert_eq!(
+        b.config().databases[&node("a")],
+        database("renamed", NOTES, true).databases
+    );
+    a.declare(t(5), &Declared::default());
+    sync(&mut a, &mut b, t(6));
+    b.merge(&relay, t(7));
+    assert!(b.config().databases.is_empty());
+    assert_eq!(a.store(), b.store());
+}
+
+#[test]
+fn unreadable_database_records_are_kept_but_not_used() {
+    let valid = json!({"id":NOTES,"paused":false});
+    let key = databases_key(&node("a"));
+    for content in [
+        live(SCHEMA + 1, json!({"declarations":{"notes":valid}})),
+        live(SCHEMA, json!({"declarations":{"bad/name":valid}})),
+        live(SCHEMA, json!({"declarations":{"notes":valid,"also":valid}})),
+        live(
+            SCHEMA,
+            json!({"declarations":{"notes":{"id":"bad","paused":true}}}),
+        ),
+        live(
+            SCHEMA,
+            json!({"declarations":{"notes":{"id":NOTES,"paused":"no"}}}),
+        ),
+        live(SCHEMA, json!({"declarations":{"notes":[NOTES,true]}})),
+        live(SCHEMA, json!({"declarations":{}})),
+    ] {
+        let future = foreign_store(vec![(key.clone(), content)]);
+        let mut a = db("a");
+        a.merge(&future, t(2));
+        assert!(a.config().databases.is_empty());
+        let mut b = db("b");
+        b.merge(a.store(), t(3));
+        assert!(!b.declare(t(3), &Declared::default()));
+        assert_eq!(b.store(), &future);
+        let config = a.config();
+        let [Problem::Unreadable { error, .. }] = config.problems.as_slice() else {
+            panic!("expected an unreadable database record, got {config:?}");
+        };
+        assert_eq!(a.recover().unwrap_err(), *error);
+        assert_eq!(
+            a.forget(t(4), &node("a")),
+            Err(EditError::Unreadable(key.clone()))
+        );
+        assert_eq!(a.store(), &future);
+
+        // An existing file is authoritative even after a downgrade.
+        let mut removed = a.clone();
+        assert!(removed.declare(t(5), &Declared::default()));
+        assert!(!is_live(removed.store().get(&key)));
+        let local = database("work", TASKS, true);
+        assert!(a.declare(t(5), &local));
+        assert_eq!(a.own(), local);
+        assert!(a.config().problems.is_empty());
+    }
+}
+
+#[test]
+fn missing_files_are_not_restored_with_only_some_database_settings() {
+    for fields in [
+        json!({"future":true,"declarations":{"notes":{"id":NOTES,"paused":false}}}),
+        json!({"declarations":{"notes":{"id":NOTES,"paused":false,"extra":1}}}),
+    ] {
+        let mut a = db("a");
+        let store = foreign_store(vec![(databases_key(a.node()), live(SCHEMA, fields))]);
+        a.merge(&store, t(2));
+        assert_eq!(a.own(), database("notes", NOTES, false));
+        assert!(
+            a.recover()
+                .unwrap_err()
+                .contains("unknown database settings")
+        );
+        assert_eq!(a.store(), &store);
+        let mut b = db("b");
+        b.merge(&store, t(2));
+        assert_eq!(b.recover().unwrap(), Declared::default());
+    }
+}
+
+#[test]
+fn unknown_database_fields_follow_the_uuid_across_a_rename() {
+    let key = databases_key(&node("a"));
+    let future = foreign_store(vec![(
+        key.clone(),
+        live(
+            SCHEMA,
+            json!({
+                "future":true,
+                "declarations":{"notes":{"id":NOTES,"paused":false,"extra":1}}
+            }),
+        ),
+    )]);
+    let mut a = db("a");
+    a.merge(&future, t(2));
+    assert!(!a.declare(t(3), &database("notes", NOTES, false)));
+    let mut declared = database("new", NOTES, true);
+    declared
+        .databases
+        .extend(database("notes", TASKS, false).databases);
+    assert!(a.declare(t(4), &declared));
+    assert_eq!(
+        a.store().get(&key).unwrap().latest().1,
+        &live(
+            SCHEMA,
+            json!({
+                "future":true,
+                "declarations":{
+                    "new":{"id":NOTES,"paused":true,"extra":1},
+                    "notes":{"id":TASKS,"paused":false}
+                }
+            })
+        )
+    );
+}
+
+#[test]
+fn the_owner_removes_stale_databases_even_after_a_tombstone_expires() {
+    let (mut a, mut b) = (db("a"), db("b"));
+    a.declare(t(1), &database("notes", NOTES, false));
+    sync(&mut a, &mut b, t(1));
+    let empty = Declared::default();
+    a.declare(t(2), &empty);
+    let later = t(2).saturating_add(DAY * 2);
+    a.prune(later, DAY);
+    assert!(a.store().get(&databases_key(&node("a"))).is_none());
+    a.merge(b.store(), later);
+    assert!(a.declare(later, &empty));
+    b.merge(a.store(), later);
+    assert!(b.config().databases.is_empty());
+}

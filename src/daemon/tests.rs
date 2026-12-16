@@ -1062,31 +1062,22 @@ fn database_changes_settle_locally_and_a_mistake_keeps_the_last_declaration() {
     let text = "[databases.brain]\nid = 'dd7d9254-577f-44a8-a71c-2b25ec016a71'\n";
     fs::write(&path, text).unwrap();
     let mut declarations = Declarations::open(file, &mut db);
-    let paused = |declarations: &Declarations| {
-        declarations
-            .declared
-            .as_ref()
-            .unwrap()
-            .databases
-            .values()
-            .next()
-            .map(|db| db.paused)
-    };
-    assert_eq!(paused(&declarations), Some(false));
+    let paused = |db: &ConfigDb| db.own().databases.values().next().map(|db| db.paused);
+    assert_eq!(paused(&db), Some(false));
     fs::write(&path, format!("{text}paused = true\n")).unwrap();
     declarations.reload(&mut db, false);
-    assert_eq!(paused(&declarations), Some(false));
+    assert_eq!(paused(&db), Some(false));
     declarations.reload(&mut db, false);
-    assert_eq!(paused(&declarations), Some(true));
+    assert_eq!(paused(&db), Some(true));
 
     fs::write(&path, "[databases.brain]\nid = 'bad'").unwrap();
     declarations.reload(&mut db, true);
     assert!(declarations.error().unwrap().contains("databases.brain.id"));
-    assert_eq!(paused(&declarations), Some(true));
+    assert_eq!(paused(&db), Some(true));
     fs::write(&path, "").unwrap();
     declarations.reload(&mut db, true);
     assert_eq!(declarations.error(), None);
-    assert_eq!(paused(&declarations), None);
+    assert_eq!(paused(&db), None);
 }
 
 #[tokio::test]
@@ -1771,4 +1762,61 @@ async fn backup_config_changes_signal_backups_on_reload_and_pull() {
     merge(&b.declarations, &b.db, b.backups.as_ref(), &store);
     assert!(!b.db.lock().unwrap().config().has_unreadable_backups());
     assert!(woke.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn database_declarations_survive_disconnection_and_restore_a_missing_config() {
+    let port = free_port().await;
+    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a_net = tailnet("127.0.0.1", &["127.0.0.2"]);
+    let b_net = tailnet("127.0.0.2", &["127.0.0.1"]);
+    let text = "[databases.notes]\nid = 'dd7d9254-577f-44a8-a71c-2b25ec016a71'\npaused = true\n";
+    fs::write(config_file(a_dir.path()), text).unwrap();
+    let a = Daemon::open(a_net.clone(), a_dir.path(), port)
+        .await
+        .unwrap();
+    let a_node = a.db().lock().unwrap().node().clone();
+    let own = a.db().lock().unwrap().own();
+    let mut servers = a.listen().await.unwrap();
+    let b = Daemon::open(b_net.clone(), b_dir.path(), port)
+        .await
+        .unwrap();
+    let _b_servers = b.listen().await.unwrap();
+    b.pull_round().await.unwrap();
+    servers.shutdown().await;
+    drop(a);
+    assert!(b.pull_round().await.unwrap().pulled.is_empty());
+    assert_eq!(
+        b.db().lock().unwrap().config().databases[&a_node],
+        own.databases
+    );
+
+    // The same Node starts without either its config file or saved state.
+    let fresh = tempfile::tempdir().unwrap();
+    let path = config_file(fresh.path());
+    let restored = Daemon::open_with(a_net, fresh.path(), path.clone(), port)
+        .await
+        .unwrap();
+    restored.pull_round().await.unwrap();
+    let file = ConfigFile::new(path, None);
+    assert_eq!(file.parse(&file.read().unwrap().unwrap()).unwrap(), own);
+
+    let request = crate::api::Forget {
+        node: a_node.clone(),
+        confirm: true,
+    };
+    assert!(b.api().forget(&request).await.is_err());
+    b_net.remove_device(&a_node);
+    assert!(
+        b.api()
+            .status()
+            .await
+            .nodes
+            .iter()
+            .any(|n| n.node == a_node && n.departed)
+    );
+    b.api().forget(&request).await.unwrap();
+    assert!(b.db().lock().unwrap().config().databases.is_empty());
+    restored.pull_round().await.unwrap();
+    assert_eq!(restored.db().lock().unwrap().own(), own);
 }

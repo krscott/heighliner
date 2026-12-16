@@ -63,7 +63,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::backup::{Backup, BackupName, Count, Destination, Keep};
 use crate::config::Change;
-use crate::database::{DatabaseDeclaration, DatabaseId, DatabaseName};
+use crate::database::{self, DatabaseDeclaration, DatabaseName};
 use crate::model::{AbsPath, ExcludePattern, ItemId, Replica, Role};
 use crate::tv::{Tv, TvName};
 
@@ -93,8 +93,8 @@ pub fn make_default_dir(dir: &Path) -> io::Result<()> {
 /// What a file the daemon writes anew starts with.
 const HEADER: &str = "\
 # This Node's heighliner config: the replicas it holds, each keyed by its
-# item's ID, and its backups, each keyed by its name. heighliner edits it
-# too, keeping comments and order.
+# item's ID, and its databases and backups, keyed by name. heighliner
+# edits it too, keeping comments and order.
 ";
 
 /// How many symlinks resolving the file's path follows.
@@ -300,27 +300,13 @@ impl ConfigFile {
             replica.adopt = declaration.adopt;
             declared.replicas.insert(item, replica);
         }
-        let mut names_by_id = BTreeMap::new();
-        for (key, database) in contents.databases {
-            let name =
-                DatabaseName::new(key).map_err(|error| invalid(format!("databases: {error}")))?;
-            let id: DatabaseId = database
-                .id
-                .parse()
-                .map_err(|error| invalid(format!("databases.{name}.id: {error}")))?;
-            if let Some(other) = names_by_id.insert(id, name.clone()) {
-                return Err(invalid(format!(
-                    "databases.{name}.id: {id} is already declared as databases.{other}. Use only one local name per database"
-                )));
-            }
-            declared.databases.insert(
-                name,
-                DatabaseDeclaration {
-                    id,
-                    paused: database.paused,
-                },
-            );
-        }
+        declared.databases = database::declarations(
+            contents
+                .databases
+                .into_iter()
+                .map(|(name, db)| (name, db.id, db.paused)),
+        )
+        .map_err(invalid)?;
         for (key, declaration) in contents.backups {
             let name = BackupName::new(key.clone())
                 .map_err(|error| invalid(format!("backups.{key}: {error}")))?;
@@ -404,32 +390,32 @@ impl ConfigFile {
         crate::api::replica_path(&expanded)
     }
 
-    /// Writes the Replicas and Backups recovered from records as a new file.
+    /// Writes the declarations recovered from records as a new file.
     pub fn create(&self, declared: &Declared) -> Result<(), Error> {
         let edits: Vec<(ItemId, Change)> = declared
             .replicas
             .iter()
             .map(|(item, replica)| (*item, Change::Add(replica.clone())))
             .collect();
-        let (text, _) = self.edited(HEADER, &edits, &declared.backups)?;
+        let (text, _) = self.edited(HEADER, &edits, declared)?;
         self.write(&text)
     }
 
     /// Writes the file as `text`, its contents as read, with `edits` made
     /// to it, all or none, and returns what it then declares.
     pub fn edit(&self, text: &str, edits: &[(ItemId, Change)]) -> Result<Declared, Error> {
-        let (text, declared) = self.edited(text, edits, &BTreeMap::new())?;
+        let (text, declared) = self.edited(text, edits, &Declared::default())?;
         self.write(&text)?;
         Ok(declared)
     }
 
-    /// `text` with `edits` made to it and `backups` added, and what it then
+    /// `text` with Replica `edits` and any recovered Databases and Backups, and what it then
     /// declares.
     fn edited(
         &self,
         text: &str,
         edits: &[(ItemId, Change)],
-        backups: &BTreeMap<BackupName, Backup>,
+        recovered: &Declared,
     ) -> Result<(String, Declared), Error> {
         let mut declared = self.parse(text)?;
         let mut doc: DocumentMut =
@@ -448,7 +434,7 @@ impl ConfigFile {
                     let mut table = declaration(replica);
                     // In a file with no Replicas yet, comments are at its
                     // end, and stay above the first one, a blank line apart.
-                    if replicas(&mut doc).is_empty() {
+                    if section(&mut doc, "replicas").is_empty() {
                         let trailing = doc.trailing().as_str().unwrap_or_default().to_owned();
                         if !trailing.trim().is_empty() {
                             table
@@ -457,7 +443,7 @@ impl ConfigFile {
                             doc.set_trailing("");
                         }
                     }
-                    replicas(&mut doc).insert(&key, Item::Table(table));
+                    section(&mut doc, "replicas").insert(&key, Item::Table(table));
                     declared.replicas.insert(*item, replica.clone());
                 }
                 Change::Pause(paused) => {
@@ -466,7 +452,7 @@ impl ConfigFile {
                         .get_mut(item)
                         .ok_or(Error::Undeclared(*item))?;
                     replica.paused = *paused;
-                    let entry = replicas(&mut doc)
+                    let entry = section(&mut doc, "replicas")
                         .get_mut(&key)
                         .and_then(Item::as_table_like_mut)
                         .ok_or(Error::Undeclared(*item))?;
@@ -488,23 +474,25 @@ impl ConfigFile {
                         .replicas
                         .remove(item)
                         .ok_or(Error::Undeclared(*item))?;
-                    let removed = replicas(&mut doc).remove(&key);
+                    let removed = section(&mut doc, "replicas").remove(&key);
                     if let Some(Item::Table(removed)) = removed {
                         keep_file_comments(&mut doc, &removed);
                     }
                 }
             }
         }
-        for (name, backup) in backups {
+        for (name, database) in &recovered.databases {
+            declared.databases.insert(name.clone(), database.clone());
+            let mut table = Table::new();
+            table["id"] = value(database.id.to_string());
+            if database.paused {
+                table["paused"] = value(true);
+            }
+            section(&mut doc, "databases").insert(name.as_str(), Item::Table(table));
+        }
+        for (name, backup) in &recovered.backups {
             declared.backups.insert(name.clone(), backup.clone());
-            let table = doc.entry("backups").or_insert_with(|| {
-                let mut table = Table::new();
-                table.set_implicit(true);
-                Item::Table(table)
-            });
-            table
-                .as_table_like_mut()
-                .expect("the file was read, so backups is a table")
+            section(&mut doc, "backups")
                 .insert(name.as_str(), Item::Table(backup_declaration(backup)));
         }
         let text = doc.to_string();
@@ -540,17 +528,17 @@ impl ConfigFile {
     }
 }
 
-/// The `replicas` table, made if missing.
-fn replicas(doc: &mut DocumentMut) -> &mut dyn toml_edit::TableLike {
-    let replicas = doc.entry("replicas").or_insert_with(|| {
+/// A section of the file, made if missing.
+fn section<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut dyn toml_edit::TableLike {
+    let section = doc.entry(name).or_insert_with(|| {
         let mut table = Table::new();
         // Shown only through its entries' headers.
         table.set_implicit(true);
         Item::Table(table)
     });
-    replicas
+    section
         .as_table_like_mut()
-        .expect("the file was read, so replicas is a table")
+        .expect("the file was read, so the section is a table")
 }
 
 /// Keeps the comments above `removed`, a Replica's table just removed,
@@ -570,7 +558,7 @@ fn keep_file_comments(doc: &mut DocumentMut, removed: &Table) {
         return;
     }
     let after = removed.position().unwrap_or(isize::MIN);
-    let next = replicas(doc)
+    let next = section(doc, "replicas")
         .iter_mut()
         .filter_map(|(_, item)| item.as_table_mut())
         .filter(|table| table.position().is_none_or(|position| position > after))

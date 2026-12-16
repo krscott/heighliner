@@ -167,15 +167,15 @@ in
       default = null;
       example = "/home/alice/fleet/laptop.toml";
       description = ''
-        This Node's config file: the TOML file declaring the replicas it holds
-        and its backups, which is the source of truth for them. If null, it's
-        ~/.config/heighliner/config.toml in the user's home; the daemon makes
-        that directory at start if it's missing, so the home must then be
-        writable. If the file doesn't exist when the daemon starts, the
-        daemon writes it after its first pull of the other Nodes' records,
-        from them and its saved state. The daemon rereads it when it
-        changes, and edits it when the web UI or CLI changes them, keeping
-        its comments.
+        This Node's TOML config file. If null, it defaults to
+        ~/.config/heighliner/config.toml in the user's home. The daemon
+        creates the directory at startup if needed, so the home must then
+        be writable. If the file is missing, the daemon recovers Replicas,
+        Database Declarations and Backups from saved state and the first
+        pull of other Nodes' records. If it can't restore all Database
+        settings, it leaves the file missing and reports why. The daemon
+        rereads the file when it changes and keeps comments when the web UI
+        or CLI edits Replicas.
 
         It may be a symlink, for example into a checkout of your
         configuration; edits replace what it points to by writing a new file

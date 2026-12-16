@@ -42,7 +42,7 @@ enum Command {
         /// Where the daemon keeps its state.
         #[arg(long, default_value = "/var/lib/heighliner")]
         state_dir: PathBuf,
-        /// The TOML file declaring this Node's Replicas and Backups, which
+        /// The TOML file declaring what this Node owns, which
         /// the daemon writes edits to and follows when it changes. If not
         /// given, $XDG_CONFIG_HOME/heighliner/config.toml, or
         /// ~/.config/heighliner/config.toml if XDG_CONFIG_HOME isn't an
@@ -167,7 +167,7 @@ enum Command {
     },
     /// Open this Node's web UI, or another's with --on, in a browser.
     Ui,
-    /// Forget a departed Node's Replicas and Backups. Files and snapshots stay.
+    /// Forget a departed Node's declarations. Local data and snapshots stay.
     Forget {
         /// Node ID shown by status.
         #[arg(value_parser = |s: &str| heighliner::model::NodeId::new(s))]
@@ -513,7 +513,7 @@ async fn run_command(
         },
         Command::Forget { node, yes: false } => {
             return Err(format!(
-                "forgetting {node} removes all its replicas and backups; run it again with --yes to confirm"
+                "forgetting {node} removes all its replicas, database declarations and backups; run it again with --yes to confirm"
             ));
         }
         Command::Forget { node, yes: true } => client.forget(node.clone()).await.map(|()| {

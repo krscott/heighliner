@@ -4,11 +4,11 @@
 //! CouchDB connects only to this machine, so a pull's source is this
 //! daemon's loopback forwarder. Loopback doesn't identify the caller, so
 //! the forwarder accepts only the replication account's credential. It
-//! relays to the source Node's daemon over the tailnet, which identifies
-//! the calling device with WhoIs, as for any request, so it trusts every
-//! local user of a participating Node, as the rest of heighliner does. It
-//! relays to its own
-//! CouchDB as the replication account. Each side relays only while both
+//! relays to the source Node's daemon over the tailnet. That daemon
+//! identifies the calling device with WhoIs, as for any request, so it
+//! trusts every local user of a participating Node, as the rest of
+//! heighliner does, and relays to its own CouchDB as the replication
+//! account. Each side relays only while both
 //! Nodes actively declare the Database, and only the requests a pull makes
 //! of its source, with no credentials or cookies from the request. Both
 //! sides check again while a response streams, such as a continuous feed,
@@ -48,11 +48,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// streams for as long as CouchDB keeps it open.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How often access is checked again while a response streams.
+/// How often access is checked again while a response streams, as for the
+/// web UI's connections.
 const RECHECK_EVERY: Duration = if cfg!(test) {
     Duration::from_millis(100)
 } else {
-    Duration::from_secs(10)
+    super::ui::input::RECHECK_EVERY
 };
 
 pub(crate) struct Transport<T> {
@@ -116,9 +117,11 @@ async fn from_peer<T: LocalApi>(
     let stream = connect(couchdb).await.ok_or(StatusCode::BAD_GATEWAY)?;
     let authorization = Some(transport.replicator.authorization());
     let path = format!("/{name}{rest}");
+    // The same local Database, since its name may move to another UUID.
     let revoked = revoked(move || {
-        let (transport, recheck, node) = (transport.clone(), recheck.clone(), caller.node.clone());
-        async move { transport.participating(&node, id).is_some() && recheck.authorize().await.is_ok() }
+        let same = transport.participating(&caller.node, id).as_ref() == Some(&name);
+        let recheck = recheck.clone();
+        async move { same && recheck.authorize().await.is_ok() }
     });
     forward(stream, couchdb, path, authorization, request, revoked).await
 }
@@ -170,8 +173,15 @@ async fn from_couchdb<T: LocalApi>(
             let path = format!("{PATH}/{id}{rest}");
             let transport = transport.clone();
             let revoked = revoked(move || {
-                let allowed = transport.participating(&node, id).is_some();
-                async move { allowed }
+                let participating = transport.participating(&node, id).is_some();
+                let transport = transport.clone();
+                async move {
+                    let me = transport.tailscale.this_device().await;
+                    participating
+                        && me.is_ok_and(|me| {
+                            me.id == transport.me && transport.owner.owns(me.user, me.tagged)
+                        })
+                }
             });
             return forward(stream, addr, path, None, request, revoked).await;
         }
@@ -231,7 +241,8 @@ async fn connect(addr: SocketAddr) -> Option<TcpStream> {
 }
 
 /// Relays `request` to `path` over `stream`, keeping only the headers a
-/// pull needs, and streams the response back until `revoked` completes.
+/// pull needs, and streams the response back. Stops whenever `revoked`
+/// completes, even before the response starts.
 async fn forward(
     stream: TcpStream,
     host: SocketAddr,
@@ -240,6 +251,7 @@ async fn forward(
     request: Request,
     revoked: impl Future<Output = ()> + Send + 'static,
 ) -> Result<Response, StatusCode> {
+    let mut revoked = Box::pin(revoked);
     let (parts, body) = request.into_parts();
     let path = match parts.uri.query() {
         Some(query) => format!("{path}?{query}"),
@@ -261,7 +273,11 @@ async fn forward(
         tokio::spawn(connection);
         sender.send_request(upstream).await
     };
-    let response = match tokio::time::timeout(RESPONSE_TIMEOUT, exchange).await {
+    let exchange = tokio::time::timeout(RESPONSE_TIMEOUT, exchange);
+    let response = match tokio::select! {
+        response = exchange => response,
+        () = &mut revoked => return Err(StatusCode::FORBIDDEN),
+    } {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
             tracing::debug!(%error, "a replication request failed");

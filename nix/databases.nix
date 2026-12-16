@@ -107,15 +107,7 @@ in
       '';
     };
 
-    # The daemon sends credentials to CouchDB's port, so let CouchDB take
-    # it first at boot.
-    systemd.services.heighliner = lib.mkMerge [
-      withPassword
-      {
-        wants = [ "heighliner-couchdb.service" ];
-        after = [ "heighliner-couchdb.service" ];
-      }
-    ];
+    systemd.services.heighliner = withPassword;
 
     # The NixOS CouchDB module owns the machine's general-purpose instance.
     systemd.services.heighliner-couchdb = lib.mkMerge [

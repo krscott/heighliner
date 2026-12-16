@@ -307,7 +307,7 @@ TVs are declared only by hand, each by its name, as `[tvs.den]` above.
 
 You can also declare a Database by hand. Nodes exchange these declarations
 and remember them while disconnected. Heighliner reports a Problem if the
-same name refers to different UUIDs. It does not yet create databases or replication jobs.
+same name refers to different UUIDs. See [Local CouchDB](#local-couchdb) for replication.
 
 ```toml
 [databases.brain]

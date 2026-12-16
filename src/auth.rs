@@ -148,7 +148,8 @@ impl<T: LocalApi> Authorizer<T> {
 /// connection is closed. Each request on an accepted connection is
 /// authorized again, since either device can change while it is open. A
 /// connection upgraded to a WebSocket is no longer this server's, so its
-/// handler authorizes its caller again itself, with the [`Recheck`]. A
+/// handler authorizes its caller again itself, with the [`Recheck`], as
+/// does one whose response streams for long. A
 /// caller that doesn't send a request's headers within [`HEADER_TIMEOUT`]
 /// is disconnected.
 pub async fn serve<T: LocalApi>(

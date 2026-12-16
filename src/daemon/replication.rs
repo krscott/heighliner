@@ -273,7 +273,9 @@ async fn forward(
     let exchange = tokio::time::timeout(RESPONSE_TIMEOUT, exchange);
     let response = match tokio::select! {
         response = exchange => response,
-        () = &mut revoked => return Err(StatusCode::FORBIDDEN),
+        // Possibly a failed lookup, so the caller may try again, and then
+        // learns whether access really ended.
+        () = &mut revoked => return Err(StatusCode::SERVICE_UNAVAILABLE),
     } {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {

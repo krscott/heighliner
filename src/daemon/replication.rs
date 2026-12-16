@@ -32,6 +32,7 @@ use tokio::net::TcpStream;
 use crate::auth::Recheck;
 use crate::config::ConfigDb;
 use crate::couchdb::Replicator;
+use crate::daemon::placement::Claimed;
 use crate::database::{DatabaseId, DatabaseName};
 use crate::http::{percent_decode, percent_encode};
 use crate::model::NodeId;
@@ -62,15 +63,18 @@ pub(crate) struct Transport<T> {
     /// The port every Node's daemon serves the Node protocol on.
     pub port: u16,
     pub replicator: Replicator,
+    /// The local names verified to hold the Databases declared under them.
+    pub claimed: Arc<Mutex<Claimed>>,
 }
 
 impl<T: LocalApi> Transport<T> {
     /// This Node's name for Database `id`, if both it and `peer` declare the
-    /// Database without pausing it. Anything else fails closed.
+    /// Database without pausing it, and the name is verified to hold it.
+    /// Anything else fails closed.
     fn local_name(&self, peer: &NodeId, id: DatabaseId) -> Result<DatabaseName, StatusCode> {
         let name = self.participating(peer, id);
         if name.is_none() {
-            tracing::info!(%peer, database = %id, "refused a pull: both Nodes must declare the Database without pausing it");
+            tracing::info!(%peer, database = %id, "refused a pull: both Nodes must declare the Database without pausing it, and this Node must have placed it under its name");
         }
         name.ok_or(StatusCode::FORBIDDEN)
     }
@@ -90,7 +94,8 @@ impl<T: LocalApi> Transport<T> {
                 })
         };
         active(peer)?;
-        active(&self.me)
+        let name = active(&self.me)?;
+        (self.claimed.lock().unwrap().get(&name) == Some(&id)).then_some(name)
     }
 }
 

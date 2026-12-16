@@ -287,6 +287,8 @@ pub struct Daemon<T> {
     tvs: Arc<Tvs>,
     /// The local CouchDB, if this Node replicates Databases.
     couchdb: Option<couchdb::Client>,
+    /// The local names that placement has verified, which alone are served.
+    claimed: Arc<Mutex<placement::Claimed>>,
 }
 
 /// The state file, which the daemon and its API's edits save to.
@@ -628,6 +630,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             backups: None,
             tvs: Arc::new(Tvs::open(state_dir)),
             couchdb: None,
+            claimed: Arc::default(),
         })
     }
 
@@ -677,6 +680,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             owner: self.tailnet.owner(),
             port: self.port,
             replicator: self.couchdb.as_ref()?.replicator(),
+            claimed: self.claimed.clone(),
         }))
     }
 
@@ -1405,6 +1409,8 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
     let mut tasks = JoinSet::new();
     let changed = Arc::new(Notify::new());
     let queue = Arc::new(conflicts::Queue::default());
+    // Records change in pull rounds, which also retry what failed.
+    let placing = Arc::new(Notify::new());
     {
         let (queue, replicas) = (queue.clone(), daemon.replicas.clone());
         let me = daemon.db.lock().unwrap().node().clone();
@@ -1452,12 +1458,21 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 tracing::error!(%error, "stopped forwarding the local CouchDB's pulls");
             }
         });
+        let (db, claimed, placing) = (daemon.db.clone(), daemon.claimed.clone(), placing.clone());
+        let me = daemon.tailnet.me().id.clone();
         tasks.spawn(async move {
             let mut delay = Duration::from_secs(1);
             while let Err(error) = couchdb.ensure_replicator().await {
                 tracing::warn!(%error, "can't set up the replication account; retrying in {}s", delay.as_secs());
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(60));
+            }
+            loop {
+                let config = db.lock().unwrap().config();
+                if let Err(error) = placement::reconcile(&couchdb, &me, &config, &claimed).await {
+                    tracing::warn!(%error, "can't place Databases in the local CouchDB; retrying after the next pull round");
+                }
+                placing.notified().await;
             }
         });
     }
@@ -1528,6 +1543,7 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                     }
                 }
                 }
+                placing.notify_one();
                 if last_sweep.is_none_or(|at| at.elapsed() >= conflicts::SWEEP_EVERY) {
                     queue.sweep();
                     last_sweep = Some(Instant::now());
@@ -1567,6 +1583,7 @@ mod audio;
 pub use audio::serve_audio;
 mod conflicts;
 mod peripherals;
+mod placement;
 mod replication;
 mod tvs;
 mod ui;

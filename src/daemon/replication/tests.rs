@@ -79,6 +79,15 @@ fn declare(dir: &std::path::Path, name: &str, paused: bool) {
     fs::write(dir.join(crate::config_file::DEFAULT_NAME), text).unwrap();
 }
 
+fn claim(daemon: &Daemon<Fake>, name: &str) {
+    let name = DatabaseName::new(name).unwrap();
+    daemon
+        .claimed
+        .lock()
+        .unwrap()
+        .insert(name, ID.parse().unwrap());
+}
+
 fn settle(daemon: &Daemon<Fake>) {
     daemon.reload().unwrap();
     daemon.reload().unwrap();
@@ -125,6 +134,9 @@ async fn fleet() -> Fleet {
     ];
     source.pull_round().await.unwrap();
     target.pull_round().await.unwrap();
+    // As placement would, once it has checked each local Database.
+    claim(&source, "notes");
+    claim(&target, "local-notes");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let forwarder = listener.local_addr().unwrap();
     let router = local_router(target.replication().unwrap());
@@ -447,6 +459,24 @@ async fn either_node_pausing_or_leaving_the_database_stops_pulls() {
     settle(&fleet.source);
     assert_eq!(fleet.pull(Method::GET, "/").await, StatusCode::FORBIDDEN);
     assert!(fleet.seen().is_none());
+}
+
+#[tokio::test]
+async fn names_not_verified_to_hold_the_database_are_refused() {
+    let mut fleet = fleet().await;
+    for daemon in [&fleet.target, &fleet.source] {
+        let claimed = daemon.claimed.lock().unwrap().clone();
+        daemon.claimed.lock().unwrap().clear();
+        assert_eq!(fleet.pull(Method::GET, "/").await, StatusCode::FORBIDDEN);
+        // Placement found this name holding another Database.
+        let other = "0b9c4f43-2a0e-4c4f-9a39-5d2b4bd3c2a1".parse().unwrap();
+        let (name, _) = claimed.first_key_value().unwrap();
+        daemon.claimed.lock().unwrap().insert(name.clone(), other);
+        assert_eq!(fleet.pull(Method::GET, "/").await, StatusCode::FORBIDDEN);
+        *daemon.claimed.lock().unwrap() = claimed;
+    }
+    assert!(fleet.seen().is_none());
+    assert_eq!(fleet.pull(Method::GET, "/").await, StatusCode::OK);
 }
 
 #[tokio::test]

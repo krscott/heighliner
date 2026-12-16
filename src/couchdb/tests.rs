@@ -149,6 +149,7 @@ async fn saving_a_pull_does_not_imply_the_scheduler_can_authenticate() {
         ),
         (404, Value::Null),
         (404, Value::Null),
+        (404, Value::Null),
         (201, json!({"ok":true})),
         (200, json!({"state":null,"error_count":0})),
         (
@@ -161,7 +162,7 @@ async fn saving_a_pull_does_not_imply_the_scheduler_can_authenticate() {
     assert_eq!(client.document_ids().await.unwrap(), ["_design/other", id]);
     assert!(client.job(id).await.unwrap().is_none());
     assert!(client.scheduler_status(id).await.unwrap().is_none());
-    client.create(id, &pull("notes")).await.unwrap();
+    assert!(client.ensure_pull(id, &pull("notes")).await.unwrap());
     let status = client.scheduler_status(id).await.unwrap().unwrap();
     assert_eq!(status.state, None);
     assert_eq!(status.error_count, 0);
@@ -170,7 +171,7 @@ async fn saving_a_pull_does_not_imply_the_scheduler_can_authenticate() {
     assert_eq!(status.error_count, 1);
     let path = "/_replicator/pull%2Fa%3F";
     let scheduler = format!("/_scheduler/docs{path}");
-    for expected in ["/_replicator/_all_docs", path, &scheduler] {
+    for expected in ["/_replicator/_all_docs", path, &scheduler, path] {
         assert_eq!(
             requests.recv().await.unwrap(),
             (Method::GET, expected.into(), Value::Null)
@@ -189,54 +190,49 @@ async fn saving_a_pull_does_not_imply_the_scheduler_can_authenticate() {
 }
 
 #[tokio::test]
-async fn writes_use_the_observed_revision_and_surface_conflicts() {
+async fn pulls_are_saved_with_the_observed_revision() {
+    let old = json!({"_id":"pull","_rev":"1-abc","source":"http://elsewhere/db","target":"old"});
     let (client, mut requests) = server(vec![
-        (
-            200,
-            json!({"_id":"pull","_rev":"1-abc","source":"http://elsewhere/db","target":"old"}),
-        ),
-        (409, Value::Null),
+        (200, old.clone()),
         (201, json!({"ok":true})),
+        (200, old.clone()),
         (409, Value::Null),
+        (200, json!({"_id":"pull","source":"http://elsewhere/db"})),
+        (200, old),
         (409, Value::Null),
     ])
     .await;
-    let job = client.job("pull").await.unwrap().unwrap();
     let pull = pull("new");
+    assert!(client.ensure_pull("pull", &pull).await.unwrap());
     assert!(matches!(
-        client.create("pull", &pull).await,
+        client.ensure_pull("pull", &pull).await,
         Err(Error::Status(StatusCode::CONFLICT))
     ));
-    client.update(&job, &pull).await.unwrap();
     assert!(matches!(
-        client.update(&job, &pull).await,
-        Err(Error::Status(StatusCode::CONFLICT))
+        client.ensure_pull("pull", &pull).await,
+        Err(Error::InvalidResponse)
     ));
+    let job = client.job("pull").await.unwrap().unwrap();
     assert!(matches!(
         client.remove(&job).await,
         Err(Error::Status(StatusCode::CONFLICT))
     ));
     let path = "/_replicator/pull";
+    let get = (Method::GET, path.to_owned(), Value::Null);
     let mut doc = pull_document(&client, "new");
-    assert_eq!(
-        requests.recv().await.unwrap(),
-        (Method::GET, path.into(), Value::Null)
-    );
-    assert_eq!(
-        requests.recv().await.unwrap(),
-        (Method::PUT, path.into(), doc.clone())
-    );
     doc["_rev"] = json!("1-abc");
-    for _ in 0..2 {
-        assert_eq!(
-            requests.recv().await.unwrap(),
-            (Method::PUT, path.into(), doc.clone())
-        );
+    let put = (Method::PUT, path.to_owned(), doc);
+    for expected in [
+        get.clone(),
+        put.clone(),
+        get.clone(),
+        put,
+        get.clone(),
+        get,
+        (Method::DELETE, format!("{path}?rev=1-abc"), Value::Null),
+    ] {
+        assert_eq!(requests.recv().await.unwrap(), expected);
     }
-    assert_eq!(
-        requests.recv().await.unwrap(),
-        (Method::DELETE, format!("{path}?rev=1-abc"), Value::Null)
-    );
 }
 
 #[tokio::test]
@@ -246,36 +242,65 @@ async fn the_replication_account_is_set_up_without_dropping_security_rules() {
         "admins": {"names": ["alice"], "roles": ["ops"]},
         "extension": 1,
     });
+    let mut claimed = security.clone();
+    claimed["admins"]["names"] = json!(["alice", REPLICATOR]);
+    claimed["heighliner"] = json!({"database": ID});
+    let other = "0b9c4f43-2a0e-4c4f-9a39-5d2b4bd3c2a1";
+    let empty = json!({"doc_count":0,"doc_del_count":0});
+    let created = (201, json!({"ok":true}));
     let (client, mut requests) = server(vec![
         (404, Value::Null),
-        (201, json!({"ok":true})),
+        created.clone(),
         (
             200,
             json!({"_id":"org.couchdb.user:heighliner-replicator","_rev":"1-a"}),
         ),
-        (201, json!({"ok":true})),
+        created.clone(),
+        // A new Database is marked and granted in one write.
+        (404, Value::Null),
+        created,
         (200, security.clone()),
+        (200, empty),
         (200, json!({"ok":true})),
-        (200, json!({"admins":{"names":[REPLICATOR]}})),
-        (200, json!({})),
+        // Then nothing changes.
+        (200, claimed.clone()),
+        // A marked one only needs the grant.
+        (200, json!({"heighliner":{"database":ID}})),
         (200, json!({"ok":true})),
+        (200, json!({"heighliner":{"database":other}})),
+        (200, json!({"heighliner":"unknown"})),
+        // Deleted documents count as content too.
+        (200, security.clone()),
+        (200, json!({"doc_count":0,"doc_del_count":1})),
         (200, json!([])),
         (404, Value::Null),
+        (401, Value::Null),
     ])
     .await;
     client.ensure_replicator().await.unwrap();
     client.ensure_replicator().await.unwrap();
     let db = DatabaseName::new("notes").unwrap();
+    let id: DatabaseId = ID.parse().unwrap();
     for _ in 0..3 {
-        client.grant_replicator(&db).await.unwrap();
+        assert_eq!(client.claim(&db, id).await.unwrap(), Ok(()));
+    }
+    assert_eq!(
+        client.claim(&db, id).await.unwrap(),
+        Err(Collision::Holds(other.parse().unwrap()))
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            client.claim(&db, id).await.unwrap(),
+            Err(Collision::Unmarked)
+        );
     }
     assert!(matches!(
-        client.grant_replicator(&db).await,
+        client.claim(&db, id).await,
         Err(Error::InvalidResponse)
     ));
     assert!(matches!(
-        client.grant_replicator(&db).await,
-        Err(Error::Status(StatusCode::NOT_FOUND))
+        client.claim(&db, id).await,
+        Err(Error::Status(StatusCode::UNAUTHORIZED))
     ));
     let user = "/_users/org.couchdb.user:heighliner-replicator";
     let mut doc = json!({
@@ -297,19 +322,27 @@ async fn the_replication_account_is_set_up_without_dropping_security_rules() {
             (Method::PUT, user.into(), doc.clone())
         );
     }
+    let create = (Method::PUT, "/notes".to_owned(), Value::Null);
+    let info = (Method::GET, "/notes".to_owned(), Value::Null);
     let path = "/notes/_security";
     let get = (Method::GET, path.to_owned(), Value::Null);
-    let mut granted = security;
-    granted["admins"]["names"] = json!(["alice", REPLICATOR]);
-    let added = json!({"admins":{"names":[REPLICATOR]}});
+    let granted = json!({"heighliner":{"database":ID},"admins":{"names":[REPLICATOR]}});
     for expected in [
+        get.clone(),
+        create.clone(),
+        get.clone(),
+        info.clone(),
+        (Method::PUT, path.into(), claimed),
+        get.clone(),
         get.clone(),
         (Method::PUT, path.into(), granted),
         get.clone(),
         get.clone(),
-        (Method::PUT, path.into(), added),
+        get.clone(),
+        info,
         get.clone(),
         get,
+        create,
     ] {
         assert_eq!(requests.recv().await.unwrap(), expected);
     }

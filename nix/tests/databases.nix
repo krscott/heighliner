@@ -76,9 +76,10 @@ pkgs.testers.runNixOSTest {
             assert status == "401", status
 
     with subtest("The daemon can write offline without a tailnet or peers"):
-        machine.wait_until_succeeds(f"{admin}/_up")
+        machine.wait_until_succeeds(f"{admin}/_users")
         identity = json.loads(machine.succeed(f"{admin}/"))["uuid"]
-        assert "_users" in json.loads(machine.succeed(f"{admin}/_all_dbs"))
+        membership = json.loads(machine.succeed(f"{admin}/_membership"))
+        assert membership["all_nodes"] == ["nonode@nohost"], membership
         machine.succeed(f"{admin}/offline -X PUT")
         machine.succeed(f"""{admin}/offline/doc -X PUT -H 'Content-Type: application/json' -d '{{"value":42}}'""")
 
@@ -95,6 +96,8 @@ pkgs.testers.runNixOSTest {
         machine.fail(f"nsenter -t {pid} -m runuser -u bob -- test -r {credential}")
         machine.fail("runuser -u bob -- test -r /run/heighliner-couchdb/local.ini")
         machine.succeed(f"{read} | cmp - {source}")
+        machine.succeed(f"{read} | curl -fsS -d name=heighliner --data-urlencode password@- {url}/_session")
+        machine.fail("journalctl -b -u heighliner-couchdb | grep -Fq '[chttpd_auth] secret set to'")
         for command in ["journalctl -b --no-pager", "ps axeww"]:
             code, _ = machine.execute(f"{command} | grep -Fqf {source}")
             assert code == 1, f"checking {command} for the password returned {code}"

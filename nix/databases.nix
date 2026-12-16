@@ -7,17 +7,25 @@
 
 let
   cfg = config.services.heighliner;
+  other = config.services.couchdb;
   couchdb = pkgs.couchdb3;
   port = 15984;
   state = "/var/lib/heighliner-couchdb";
   runtime = "/run/heighliner-couchdb";
   credential = "heighliner-couchdb-password";
   password = "/var/lib/${credential}/password";
+  reserved = [
+    state
+    runtime
+    (dirOf password)
+  ];
+  isReserved = path: lib.any (dir: lib.path.hasPrefix (/. + dir) (/. + toString path)) reserved;
 
   # Without a node name Erlang runs standalone, with no distribution
-  # socket or shared Erlang port mapper.
+  # socket or shared Erlang port mapper. Existing shard maps refer to
+  # this node as nonode@nohost, so its name must stay stable.
   args = pkgs.runCommand "heighliner-couchdb.args" { } ''
-    substitute ${couchdb}/etc/vm.args "$out" --replace-fail '-name couchdb@127.0.0.1' ""
+    sed -E '/^[[:space:]]*-s?name[[:space:]]/d' ${couchdb}/etc/vm.args >"$out"
   '';
 
   settings = pkgs.writeText "heighliner-couchdb.ini" ''
@@ -51,14 +59,22 @@ in
   '';
 
   config = lib.mkIf (cfg.enable && cfg.databases.enable) {
-    assertions = [
+    assertions = lib.optionals other.enable [
       {
-        assertion =
-          let
-            other = config.services.couchdb;
-          in
-          !other.enable || toString (other.extraConfig.chttpd.port or other.port) != toString port;
+        assertion = toString (other.extraConfig.chttpd.port or other.port) != toString port;
         message = "services.heighliner.databases reserves port ${toString port}. Change services.couchdb.port or its extraConfig.chttpd.port override.";
+      }
+      {
+        # Both services manage ownership of their directories at start.
+        assertion =
+          !lib.any isReserved [
+            other.databaseDir
+            other.viewIndexDir
+            other.configFile
+            other.uriFile
+            other.logFile
+          ];
+        message = "Keep services.couchdb files outside Heighliner's reserved directories (${lib.concatStringsSep ", " reserved}).";
       }
     ];
 
@@ -75,13 +91,9 @@ in
       script = ''
         set -euo pipefail
         cd "$STATE_DIRECTORY"
-        if [ ! -e password ]; then
-          ${lib.getExe pkgs.openssl} rand -hex 32 >password.new
+        if [[ ! -e password || ! $(<password) =~ ^[0-9a-f]{64}$ ]]; then
+          ${lib.getExe pkgs.openssl} rand -hex 32 | tr -d '\n' >password.new
           mv password.new password
-        fi
-        if [[ ! $(<password) =~ ^[0-9a-f]{64}$ ]]; then
-          echo "Invalid CouchDB password file: ${password}" >&2
-          exit 1
         fi
       '';
     };
@@ -117,15 +129,20 @@ in
         preStart = ''
           set -euo pipefail
           cd "$STATE_DIRECTORY"
-          if [ ! -e identity.ini ]; then
+          if [ ! -s identity.ini ]; then
             printf '[couchdb]\nuuid = ' >identity.ini.new
             ${lib.getExe pkgs.openssl} rand -hex 16 >>identity.ini.new
+            sync -d identity.ini.new
             mv identity.ini.new identity.ini
           fi
           # CouchDB hashes the password in its last, writable INI file.
           {
+            # Generating the cookie secret on first login would log it.
+            printf '[chttpd_auth]\nsecret = '
+            ${lib.getExe pkgs.openssl} rand -hex 32
             printf '[admins]\nheighliner = '
             cat "$CREDENTIALS_DIRECTORY/couchdb-password"
+            printf '\n'
           } >"$RUNTIME_DIRECTORY/local.ini"
         '';
       }

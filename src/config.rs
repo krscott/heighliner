@@ -1062,8 +1062,9 @@ impl ConfigDb {
         })
     }
 
-    /// Applies `write` unless it fails or would add a Problem. Duplicate
-    /// name reports may change as Nodes leave the Fleet.
+    /// Applies `write` unless it fails or would add a Problem. Items may
+    /// share a name, and forgetting a Node can change the list of Nodes
+    /// in an existing Database name conflict.
     fn edit(
         &mut self,
         write: impl FnOnce(&mut Self) -> Result<(), EditError>,

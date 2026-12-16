@@ -35,7 +35,8 @@ where
     Ok((status, body))
 }
 
-/// Percent-encodes everything but unreserved characters, as a query value.
+/// Percent-encodes everything but unreserved characters, as a query value
+/// or path segment.
 pub(crate) fn percent_encode(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -46,6 +47,22 @@ pub(crate) fn percent_encode(value: &str) -> String {
         }
     }
     encoded
+}
+
+/// Decodes a percent-encoded path segment. None if it isn't valid UTF-8 or
+/// has a malformed escape.
+pub(crate) fn percent_decode(value: &str) -> Option<String> {
+    let mut bytes = value.bytes();
+    let mut decoded = Vec::with_capacity(value.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let mut digit = || char::from(bytes.next()?).to_digit(16);
+            decoded.push((digit()? * 16 + digit()?) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// Sends a GET for `path`.

@@ -3,7 +3,9 @@
 # declares its replicas and takes edits from the other, each Node's daemon
 # and web UI see the Fleet, a Backup declared on one keeps snapshots on the
 # other, which only adds to them and alone deletes them as the Backup's
-# retention says, and Remote Input sent from one reaches the other's kernel.
+# retention says, Remote Input sent from one reaches the other's kernel, and
+# a Database pull job given by hand carries documents between the Nodes'
+# private CouchDBs, through the daemons alone.
 {
   pkgs,
   module,
@@ -31,6 +33,7 @@ let
       user = "alice";
       pullEvery = 2;
       backups.passwordFile = "/etc/heighliner-restic";
+      databases.enable = true;
     }
     // pkgs.lib.optionalAttrs (package != null) { inherit package; };
     users.users.alice.isNormalUser = true;
@@ -311,6 +314,123 @@ pkgs.testers.runNixOSTest {
             status = as_alice(machine, "heighliner status")
             assert "docs on alpha (daily; keeps the last 1" in status, status
             assert "Problems" not in status, status
+
+    with subtest("A Database pull job carries documents through the daemons"):
+        import datetime
+        import hashlib
+        import hmac
+
+        database = "dd7d9254-577f-44a8-a71c-2b25ec016a71"
+        couchdb = "http://127.0.0.1:15984"
+        forwarder = "http://127.0.0.1:15985"
+
+        def password(machine):
+            pid = machine.succeed("systemctl show -p MainPID --value heighliner").strip()
+            credential = "/run/credentials/heighliner.service/couchdb-password"
+            return machine.succeed(f"nsenter -t {pid} -m cat {credential}")
+
+        def admin(machine, path, *args):
+            user = shlex.quote(f"heighliner:{password(machine)}")
+            command = f"curl -fsS --max-time 10 -u {user} -H 'Content-Type: application/json'"
+            arguments = " ".join(shlex.quote(a) for a in args)
+            return json.loads(machine.succeed(f"{command} {arguments} {couchdb}{path}"))
+
+        def replicator(machine):
+            key = password(machine).encode()
+            return hmac.new(key, b"heighliner-replicator", hashlib.sha256).hexdigest()
+
+        def endpoint(machine, url):
+            credential = {"username": "heighliner-replicator", "password": replicator(machine)}
+            return {"url": url, "auth": {"basic": credential}}
+
+        # Different local names: each Node resolves the UUID itself.
+        as_alice(alpha, f"printf '[databases.notes]\\nid = \"{database}\"\\n' >>~/.config/heighliner/config.toml")
+        as_alice(beta, f"printf '[databases.beta-notes]\\nid = \"{database}\"\\n' >>~/fleet/beta.toml")
+        for machine, name in [(alpha, "notes"), (beta, "beta-notes")]:
+            machine.wait_until_succeeds("journalctl -u heighliner.service | grep -q 'forwarding the local CouchDB'")
+            machine.wait_until_succeeds(
+                f"curl -fsS -u heighliner:{password(machine)} {couchdb}/_users/org.couchdb.user:heighliner-replicator",
+                timeout=60,
+            )
+            admin(machine, f"/{name}", "-X", "PUT")
+            # As placement will: the account administers each local copy.
+            security = {"admins": {"names": ["heighliner-replicator"]}, "members": {"roles": ["_admin"]}}
+            admin(machine, f"/{name}/_security", "-X", "PUT", "-d", json.dumps(security))
+        admin(alpha, "/notes/plain", "-X", "PUT", "-d", '{"value":1}')
+        design = {"views": {"all": {"map": "function (doc) { emit(doc._id); }"}}}
+        admin(alpha, "/notes/_design/app", "-X", "PUT", "-d", json.dumps(design))
+
+        alpha_id = json.loads(alpha.succeed("tailscale status --json"))["Self"]["ID"]
+        job = {
+            "source": endpoint(beta, f"{forwarder}/{alpha_id}/{database}"),
+            "target": endpoint(beta, f"{couchdb}/beta-notes"),
+            "continuous": True,
+        }
+        admin(beta, "/_replicator/pull-notes", "-X", "PUT", "-d", json.dumps(job))
+
+        def replicated(doc):
+            beta.wait_until_succeeds(
+                f"curl -fsS -u heighliner:{password(beta)} {couchdb}/beta-notes/{doc}", timeout=120
+            )
+
+        replicated("plain")
+        replicated("_design/app")
+        assert admin(beta, "/beta-notes/_design/app")["views"] == design["views"]
+        # CouchDB checkpoints every 30 seconds, on both ends: the source's
+        # through the transport. On this idle source, a checkpoint covers
+        # every change once it names the feed's last sequence. Sequences
+        # are opaque, so only equality counts. The scheduler reports a
+        # checkpoint once both ends have it, and a single checkpoint on the
+        # source means the job kept its replication ID.
+        def checkpoint():
+            rows = admin(alpha, "/notes/_local_docs?include_docs=true")["rows"]
+            assert len(rows) <= 1, rows
+            return rows[0]["doc"] if rows else {}
+
+        def caught_up(_):
+            seq = admin(alpha, "/notes/_changes?since=now")["last_seq"]
+            jobs = admin(beta, "/_scheduler/jobs")["jobs"]
+            assert len(jobs) == 1, jobs
+            # A job reports nothing until its first batch.
+            job = jobs[0]["info"] or {}
+            assert job.get("doc_write_failures", 0) == 0, job
+            return job.get("checkpointed_source_seq") == seq == checkpoint().get("source_last_seq")
+
+        retry(caught_up, timeout=datetime.timedelta(seconds=120))
+        first = checkpoint()["source_last_seq"]
+
+        # The job resumes after either end restarts, from its checkpoint.
+        beta.succeed("systemctl restart heighliner-couchdb.service heighliner.service")
+        alpha.succeed("systemctl restart heighliner.service")
+        beta.wait_until_succeeds(f"curl -fsS -u heighliner:{password(beta)} {couchdb}/_up")
+        admin(alpha, "/notes/later", "-X", "PUT", "-d", '{"value":2}')
+        replicated("later")
+        retry(caught_up, timeout=datetime.timedelta(seconds=120))
+        latest = checkpoint()["history"][0]
+        assert latest["start_last_seq"] == first, latest
+        assert admin(beta, "/beta-notes")["doc_count"] == 3
+
+        # The forwarder answers only the replication account; the source
+        # answers only what a pull needs, and nothing else of CouchDB.
+        prefix = f"{forwarder}/{alpha_id}/{database}"
+        for user in ["", f"-u heighliner:{password(beta)}"]:
+            code = beta.succeed(f"curl -s -o /dev/null -w '%{{http_code}}' {user} {prefix}/")
+            assert code == "401", code
+        source = f"http://alpha.tailnet:7130/node/v1/databases/{database}"
+        for path in ["/_all_docs", "/_security", "/../_users/_all_docs"]:
+            code = beta.succeed(f"curl -s -o /dev/null -w '%{{http_code}}' --path-as-is {source}{path}")
+            assert code in ["403", "404"], (path, code)
+        code = beta.succeed(f"curl -s -o /dev/null -w '%{{http_code}}' -X DELETE {source}/plain")
+        assert code == "403", code
+        for machine in [alpha, beta]:
+            machine.fail("ss -ltn | grep -v 127.0.0.1 | grep -qE ':1598[45] '")
+
+        # Neither password leaves the credential and the job.
+        for machine in [alpha, beta]:
+            for secret in [password(machine), replicator(machine)]:
+                code, _ = machine.execute(f"journalctl -b --no-pager | grep -Fq {secret}")
+                assert code == 1, code
+        assert replicator(beta) not in json.dumps(admin(beta, "/_scheduler/docs"))
 
     with subtest("A Node that stops is shown unreachable, as last read"):
         beta.succeed("systemctl stop heighliner.service heighliner-syncthing.service")

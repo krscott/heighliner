@@ -50,7 +50,7 @@ can use them. The module opens heighliner's ports (7130, 7131 for
 ### Local CouchDB
 
 Set `services.heighliner.databases.enable = true;` on a Node to provision
-a standalone CouchDB at `127.0.0.1:15984`. Leave that port free. The
+a standalone CouchDB at `127.0.0.1:15984`. Leave that port and 15985 free. The
 `heighliner-couchdb` service keeps its data in `/var/lib/heighliner-couchdb`
 and can run alongside the default NixOS CouchDB service. It opens no
 firewall ports and works offline.
@@ -58,8 +58,19 @@ firewall ports and works offline.
 The module generates a local password for the `heighliner` administrator
 and supplies it to both services as the systemd credential `couchdb-password`.
 Treat the Heighliner service user as a database administrator. This option
-is off by default and only provisions CouchDB. It doesn't place databases
-or replicate them between Nodes.
+is off by default.
+
+CouchDB pulls a Database from another Node through the daemons, never
+directly. A pull job's source is the daemon's forwarder at
+`127.0.0.1:15985/<source node ID>/<database UUID>`, which accepts only the
+local `heighliner-replicator` account. The source Node's daemon checks the
+caller with Tailscale, as for any request, and serves only the requests a
+pull makes, and only while both Nodes declare that UUID without pausing it.
+The daemon derives that account's password from the administrator's and
+sets it at start. Jobs hold the password, so CouchDB's server administrators
+can read it. The account needs administrator rights on each local copy to
+replicate design documents.
+Heighliner doesn't yet create Databases, grant those rights or create jobs.
 
 ## Tailscale setup
 
@@ -296,7 +307,7 @@ TVs are declared only by hand, each by its name, as `[tvs.den]` above.
 
 You can also declare a Database by hand. Nodes exchange these declarations
 and remember them while disconnected. Heighliner reports a Problem if the
-same name refers to different UUIDs. It does not create or replicate databases.
+same name refers to different UUIDs. See [Local CouchDB](#local-couchdb) for replication.
 
 ```toml
 [databases.brain]

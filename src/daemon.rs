@@ -25,6 +25,7 @@ use crate::backup::Backups;
 use crate::bluetooth::{Bluetooth, Bluez};
 use crate::config::{BACKUP_KIND, Config, ConfigDb};
 use crate::config_file::{self, ConfigFile, Declared};
+use crate::couchdb;
 use crate::discovery;
 use crate::hlc::{Hlc, Timestamp};
 use crate::input::RemoteInput;
@@ -142,6 +143,8 @@ pub enum Error {
     Serve(tokio::task::JoinError),
     /// The handlers for stop signals couldn't be set up.
     Signals(io::Error),
+    /// The local CouchDB's credential can't be used.
+    Databases(couchdb::Error),
 }
 
 impl Error {
@@ -203,6 +206,7 @@ impl fmt::Display for Error {
             ),
             Self::Serve(error) => write!(f, "a server failed: {error}"),
             Self::Signals(error) => write!(f, "can't handle stop signals: {error}"),
+            Self::Databases(error) => write!(f, "can't replicate Databases: {error}"),
         }
     }
 }
@@ -216,6 +220,7 @@ impl std::error::Error for Error {
             }
             Self::StateDecode { source, .. } => Some(source),
             Self::Serve(error) => Some(error),
+            Self::Databases(error) => Some(error),
             Self::StateFormat { .. }
             | Self::StateNode { .. }
             | Self::StateOwner { .. }
@@ -280,6 +285,8 @@ pub struct Daemon<T> {
     /// This Node's part in Backups, if it takes part.
     backups: Option<Arc<Backups>>,
     tvs: Arc<Tvs>,
+    /// The local CouchDB, if this Node replicates Databases.
+    couchdb: Option<couchdb::Client>,
 }
 
 /// The state file, which the daemon and its API's edits save to.
@@ -620,6 +627,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             https: None,
             backups: None,
             tvs: Arc::new(Tvs::open(state_dir)),
+            couchdb: None,
         })
     }
 
@@ -653,6 +661,23 @@ impl<T: LocalApi + Clone> Daemon<T> {
     pub fn with_backups(mut self, backups: Backups) -> Self {
         self.backups = Some(Arc::new(backups));
         self
+    }
+
+    /// Makes the daemon carry pulls between `couchdb` and other Nodes'.
+    pub fn with_databases(mut self, couchdb: couchdb::Client) -> Self {
+        self.couchdb = Some(couchdb);
+        self
+    }
+
+    fn replication(&self) -> Option<Arc<replication::Transport<T>>> {
+        Some(Arc::new(replication::Transport {
+            tailscale: self.api.clone(),
+            db: self.db.clone(),
+            me: self.tailnet.me().id.clone(),
+            owner: self.tailnet.owner(),
+            port: self.port,
+            replicator: self.couchdb.as_ref()?.replicator(),
+        }))
     }
 
     /// Makes the daemon control this Node's TVs through `tvs`.
@@ -769,11 +794,14 @@ impl<T: LocalApi + Clone> Daemon<T> {
                     Err(error) => tracing::error!(%addr, %error, "can't serve the HTTPS UI"),
                 }
             }
-            let router = protocol::router(self.db.clone())
+            let mut router = protocol::router(self.db.clone())
                 .merge(api::router(api.clone()))
                 .merge(ui::https::http(web, me.clone(), addr, secure_port))
                 .merge(peripherals::router(api.clone()))
                 .merge(tvs::router(api));
+            if let Some(transport) = self.replication() {
+                router = router.merge(replication::peer_router(transport));
+            }
             let router = auth::only_for_hosts(router, hosts(self.tailnet.me(), self.port));
             servers.spawn(auth::serve(listener, router, authorizer.clone()));
             if let Some(backups) = &self.backups {
@@ -1291,6 +1319,9 @@ pub struct Options {
     /// A file holding the restic repositories' password, without which
     /// this Node takes no snapshots of its Backups.
     pub backup_password_file: Option<PathBuf>,
+    /// Whether to replicate Databases through the local CouchDB, whose
+    /// credential systemd supplies.
+    pub databases: bool,
 }
 
 /// How the daemon reaches the Syncthing instance it drives.
@@ -1327,6 +1358,10 @@ pub async fn run(options: Options) -> Result<(), Error> {
         source,
     })?;
     daemon = daemon.with_backups(backups);
+    if options.databases {
+        let couchdb = couchdb::Client::from_systemd().map_err(Error::Databases)?;
+        daemon = daemon.with_databases(couchdb);
+    }
     if !daemon.tailnet.me().caches_network_maps {
         tracing::warn!(
             "this device doesn't cache Tailscale's network map, so if it restarts while Tailscale's control server is out of reach, it can't reach the other Nodes until it is back; give it the cache-network-maps node attribute"
@@ -1398,6 +1433,33 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
         tasks.spawn(async move { receiver.receive(&api, &db).await });
         let (api, db) = (daemon.api.clone(), daemon.db.clone());
         tasks.spawn(async move { backups.retain(&api, &db).await });
+    }
+    if let (Some(couchdb), Some(transport)) = (daemon.couchdb.clone(), daemon.replication()) {
+        let forwarder = replication::local_router(transport);
+        tasks.spawn(async move {
+            let addr = couchdb::FORWARDER;
+            let mut delay = Duration::from_secs(1);
+            let listener = loop {
+                match TcpListener::bind(addr).await {
+                    Ok(listener) => break listener,
+                    Err(error) => tracing::error!(%addr, %error, "can't forward the local CouchDB's pulls; retrying in {}s", delay.as_secs()),
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(60));
+            };
+            tracing::info!(%addr, "forwarding the local CouchDB's pulls");
+            if let Err(error) = axum::serve(listener, forwarder).await {
+                tracing::error!(%error, "stopped forwarding the local CouchDB's pulls");
+            }
+        });
+        tasks.spawn(async move {
+            let mut delay = Duration::from_secs(1);
+            while let Err(error) = couchdb.ensure_replicator().await {
+                tracing::warn!(%error, "can't set up the replication account; retrying in {}s", delay.as_secs());
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(60));
+            }
+        });
     }
     let mut last_sweep: Option<Instant> = None;
     let edited = daemon.edited.clone();
@@ -1505,6 +1567,7 @@ mod audio;
 pub use audio::serve_audio;
 mod conflicts;
 mod peripherals;
+mod replication;
 mod tvs;
 mod ui;
 

@@ -1,8 +1,9 @@
 //! Administrative requests to the dedicated local CouchDB.
 //!
 //! The caller chooses which replication documents to manage. Saving a job
-//! doesn't mean either endpoint is accessible to the scheduler. In particular,
-//! the scheduler never inherits this client's administrator credentials.
+//! doesn't mean either endpoint is accessible to the scheduler. Jobs never
+//! carry this client's administrator credentials, only those of the
+//! replication account, which administers just the Databases granted to it.
 
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -12,22 +13,31 @@ use std::time::Duration;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
-use hyper::{Method, Request, StatusCode, Uri};
+use hyper::{Method, Request, StatusCode};
+use openssl::hash::MessageDigest;
+use openssl::pkey::PKey;
+use openssl::sign::Signer;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
-use crate::database::DatabaseName;
+use crate::database::{DatabaseId, DatabaseName};
 use crate::http;
+use crate::model::NodeId;
 
 const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 15984);
+
+/// Where the daemon relays CouchDB's pulls to other Nodes.
+pub const FORWARDER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 15985);
+
+/// The local CouchDB account that replication jobs and the transport use.
+pub const REPLICATOR: &str = "heighliner-replicator";
 
 #[derive(Debug)]
 pub enum Error {
     Credential,
     InvalidJobId,
-    InvalidSource,
     Connect(std::io::Error),
     Timeout,
     Transport,
@@ -42,9 +52,6 @@ impl fmt::Display for Error {
                 f.write_str("missing or invalid systemd credential couchdb-password")
             }
             Self::InvalidJobId => f.write_str("invalid CouchDB replication document ID"),
-            Self::InvalidSource => {
-                f.write_str("expected an HTTP(S) source without user information or a query")
-            }
             Self::Connect(e) => write!(f, "can't connect to CouchDB at {LOCAL}: {e}"),
             Self::Timeout => f.write_str("local CouchDB request timed out"),
             Self::Transport => f.write_str("local CouchDB HTTP exchange failed"),
@@ -56,15 +63,21 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// A continuous pull of Database `id` from Node `source` into the local
+/// Database `target`, through the daemons' transport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pull {
+    pub source: NodeId,
+    pub id: DatabaseId,
+    pub target: DatabaseName,
+}
+
 /// A snapshot of one replication document. Writes use its original ID and
 /// revision together. On HTTP 409, read it again before deciding what to do.
 #[derive(Deserialize)]
 pub struct Job {
     _id: String,
     _rev: String,
-    pub source: String,
-    pub target: String,
-    pub continuous: bool,
 }
 
 /// State of one document in CouchDB's replication scheduler.
@@ -91,6 +104,56 @@ pub struct SchedulerStatus {
 pub struct Client {
     address: SocketAddrV4,
     authorization: HeaderValue,
+    replicator: Replicator,
+}
+
+/// The replication account's credential, for the local CouchDB at `couchdb`.
+#[derive(Clone)]
+pub struct Replicator {
+    couchdb: SocketAddrV4,
+    password: String,
+    authorization: HeaderValue,
+}
+
+impl fmt::Debug for Replicator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Replicator")
+            .field("couchdb", &self.couchdb)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Replicator {
+    pub fn couchdb(&self) -> SocketAddrV4 {
+        self.couchdb
+    }
+
+    pub fn authorization(&self) -> HeaderValue {
+        self.authorization.clone()
+    }
+
+    /// Whether `authorization` is this account's, compared in constant time.
+    pub fn accepts(&self, authorization: Option<&HeaderValue>) -> bool {
+        authorization.is_some_and(|value| {
+            let (given, expected) = (value.as_bytes(), self.authorization.as_bytes());
+            given.len() == expected.len() && openssl::memcmp::eq(given, expected)
+        })
+    }
+
+    fn endpoint(&self, url: String) -> Value {
+        json!({
+            "url": url,
+            "auth": {"basic": {"username": REPLICATOR, "password": self.password}},
+        })
+    }
+}
+
+fn basic(user: &str, password: &str) -> Result<HeaderValue, Error> {
+    let basic = openssl::base64::encode_block(format!("{user}:{password}").as_bytes());
+    let mut value =
+        HeaderValue::from_str(&format!("Basic {basic}")).map_err(|_| Error::Credential)?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 impl Client {
@@ -103,17 +166,46 @@ impl Client {
     fn from_directory(dir: PathBuf) -> Result<Self, Error> {
         let password =
             std::fs::read_to_string(dir.join("couchdb-password")).map_err(|_| Error::Credential)?;
+        Self::from_password(&password)
+    }
+
+    fn from_password(password: &str) -> Result<Self, Error> {
         if password.len() != 64 || !password.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Credential);
         }
-        let basic = openssl::base64::encode_block(format!("heighliner:{password}").as_bytes());
-        let mut authorization =
-            HeaderValue::from_str(&format!("Basic {basic}")).map_err(|_| Error::Credential)?;
-        authorization.set_sensitive(true);
+        // Derived, so it needs no state of its own and changes with the
+        // administrator password, without revealing it.
+        let derive = || {
+            let key = PKey::hmac(password.as_bytes())?;
+            Signer::new(MessageDigest::sha256(), &key)?.sign_oneshot_to_vec(REPLICATOR.as_bytes())
+        };
+        let replicator: String = derive()
+            .map_err(|_| Error::Credential)?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         Ok(Self {
             address: LOCAL,
-            authorization,
+            authorization: basic("heighliner", password)?,
+            replicator: Replicator {
+                couchdb: LOCAL,
+                authorization: basic(REPLICATOR, &replicator)?,
+                password: replicator,
+            },
         })
+    }
+
+    /// A client of a test CouchDB at `address`.
+    #[cfg(test)]
+    pub(crate) fn at(address: SocketAddrV4, password: &str) -> Self {
+        let mut client = Self::from_password(password).unwrap();
+        client.address = address;
+        client.replicator.couchdb = address;
+        client
+    }
+
+    pub fn replicator(&self) -> Replicator {
+        self.replicator.clone()
     }
 
     // Never include response bodies or parser diagnostics in errors. Either
@@ -185,6 +277,7 @@ impl Client {
         Ok(docs.rows.into_iter().map(|row| row.id).collect())
     }
 
+    /// Reads only the ID and revision, leaving the job's credentials alone.
     pub async fn job(&self, id: &str) -> Result<Option<Job>, Error> {
         match self.get::<Job>(&job_path(id)?).await {
             Ok(job) if job._id == id && !job._rev.is_empty() => Ok(Some(job)),
@@ -194,42 +287,79 @@ impl Client {
         }
     }
 
-    pub async fn create(&self, id: &str, source: &Uri, target: &DatabaseName) -> Result<(), Error> {
-        self.write(id, None, source, target).await
-    }
-
-    pub async fn update(
-        &self,
-        job: &Job,
-        source: &Uri,
-        target: &DatabaseName,
-    ) -> Result<(), Error> {
-        self.write(&job._id, Some(&job._rev), source, target).await
-    }
-
-    async fn write(
-        &self,
-        id: &str,
-        rev: Option<&str>,
-        source: &Uri,
-        target: &DatabaseName,
-    ) -> Result<(), Error> {
-        // CouchDB appends paths such as _changes directly to the source URL.
-        if !matches!(source.scheme_str(), Some("http" | "https"))
-            || source.query().is_some()
-            || source.authority().is_none_or(|a| a.as_str().contains('@'))
-        {
-            return Err(Error::InvalidSource);
-        }
-        let mut doc = json!({
-            "source": source.to_string(),
-            "target": format!("http://{}/{target}", self.address),
+    fn pull_document(&self, pull: &Pull) -> Value {
+        let source = format!(
+            "http://{FORWARDER}/{}/{}",
+            http::percent_encode(pull.source.as_str()),
+            pull.id
+        );
+        let target = format!("http://{}/{}", self.address, pull.target);
+        json!({
+            "source": self.replicator.endpoint(source),
+            "target": self.replicator.endpoint(target),
             "continuous": true,
-        });
+        })
+    }
+
+    pub async fn create(&self, id: &str, pull: &Pull) -> Result<(), Error> {
+        self.write(id, None, pull).await
+    }
+
+    pub async fn update(&self, job: &Job, pull: &Pull) -> Result<(), Error> {
+        self.write(&job._id, Some(&job._rev), pull).await
+    }
+
+    async fn write(&self, id: &str, rev: Option<&str>, pull: &Pull) -> Result<(), Error> {
+        let mut doc = self.pull_document(pull);
         if let Some(rev) = rev {
             doc["_rev"] = json!(rev);
         }
         self.request(Method::PUT, &job_path(id)?, Some(doc)).await?;
+        Ok(())
+    }
+
+    /// Creates the replication account, or resets its password.
+    pub async fn ensure_replicator(&self) -> Result<(), Error> {
+        #[derive(Deserialize)]
+        struct User {
+            _rev: String,
+        }
+        let path = format!("/_users/org.couchdb.user:{REPLICATOR}");
+        let mut user = json!({
+            "name": REPLICATOR,
+            "password": self.replicator.password,
+            "roles": [],
+            "type": "user",
+        });
+        match self.get::<User>(&path).await {
+            Ok(existing) => user["_rev"] = json!(existing._rev),
+            Err(Error::Status(StatusCode::NOT_FOUND)) => {}
+            Err(e) => return Err(e),
+        }
+        self.request(Method::PUT, &path, Some(user)).await?;
+        Ok(())
+    }
+
+    /// Makes the replication account an administrator of `name`, which it
+    /// needs to write design documents, keeping the other security rules.
+    pub async fn grant_replicator(&self, name: &DatabaseName) -> Result<(), Error> {
+        let path = format!("/{name}/_security");
+        let mut security: Value = self.get(&path).await?;
+        let names = security
+            .as_object_mut()
+            .and_then(|security| {
+                security
+                    .entry("admins")
+                    .or_insert(json!({}))
+                    .as_object_mut()
+            })
+            .and_then(|admins| admins.entry("names").or_insert(json!([])).as_array_mut())
+            .ok_or(Error::InvalidResponse)?;
+        if names.contains(&json!(REPLICATOR)) {
+            return Ok(());
+        }
+        names.push(json!(REPLICATOR));
+        self.request(Method::PUT, &path, Some(security)).await?;
         Ok(())
     }
 

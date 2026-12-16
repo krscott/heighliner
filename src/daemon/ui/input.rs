@@ -22,7 +22,7 @@ use tokio::time::Instant;
 use super::actions::same_origin;
 use super::{Kind, any_page, node_name, other_nodes};
 use crate::api::Status;
-use crate::auth::Recheck;
+use crate::auth::{RECHECK_EVERY, Recheck};
 use crate::daemon::api::Api;
 use crate::input::{MAX_TEXT, RemoteInput, Session, VirtualInput};
 use crate::tailscale::LocalApi;
@@ -40,9 +40,6 @@ pub(super) const PING_EVERY: Duration = Duration::from_secs(2);
 /// How long a page may go without a message or an answer to a ping before
 /// its connection is closed, releasing what it held.
 pub(super) const SILENCE: Duration = Duration::from_secs(6);
-
-/// How often a page's caller is authorized again while it is connected.
-pub(super) const RECHECK_EVERY: Duration = Duration::from_secs(30);
 
 /// The largest message a page may send: text up to [`MAX_TEXT`]
 /// characters, each at most 12 bytes once escaped.

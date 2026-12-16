@@ -38,7 +38,8 @@ pkgs.testers.runNixOSTest {
             !config.services.heighliner.databases.enable
             && !(config.systemd.services ? heighliner-couchdb)
             && !(config.systemd.services ? heighliner-couchdb-password)
-            && !(config.systemd.services.heighliner.serviceConfig ? LoadCredential);
+            && !(config.systemd.services.heighliner.serviceConfig ? LoadCredential)
+            && !(pkgs.lib.hasInfix "--databases" config.systemd.services.heighliner.serviceConfig.ExecStart);
           message = "CouchDB and its credentials must be opt-in.";
         }
       ];

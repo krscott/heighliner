@@ -20,10 +20,10 @@ use tokio::time::Instant;
 
 use super::actions::same_origin;
 use super::bar::{MENU, icon, sheet_heading};
-use super::input::{PING_EVERY, RECHECK_EVERY, SILENCE};
+use super::input::{PING_EVERY, SILENCE};
 use super::{Kind, any_page, node_name, node_url, page, respond};
 use crate::api::{FleetTvs, Status};
-use crate::auth::Recheck;
+use crate::auth::{RECHECK_EVERY, Recheck};
 use crate::daemon::api::Api;
 use crate::model::NodeId;
 use crate::tailscale::LocalApi;

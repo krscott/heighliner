@@ -1066,13 +1066,25 @@ fn unreadable_database_records_are_kept_but_not_used() {
             a.config().problems.as_slice(),
             [Problem::Unreadable { .. }]
         ));
-        assert!(!a.declare(t(3), &Declared::default()));
+        let mut b = db("b");
+        b.merge(a.store(), t(3));
+        assert!(!b.declare(t(3), &Declared::default()));
+        assert_eq!(b.store(), &future);
         assert_eq!(a.recover(), Err(EditError::Unreadable(key.clone())));
         assert_eq!(
             a.forget(t(4), &node("a")),
             Err(EditError::Unreadable(key.clone()))
         );
         assert_eq!(a.store(), &future);
+
+        // An existing file is authoritative even after a downgrade.
+        let mut removed = a.clone();
+        assert!(removed.declare(t(5), &Declared::default()));
+        assert!(!is_live(removed.store().get(&key)));
+        let local = database("work", TASKS, true);
+        assert!(a.declare(t(5), &local));
+        assert_eq!(a.own(), local);
+        assert!(a.config().problems.is_empty());
     }
 }
 
@@ -1110,4 +1122,20 @@ fn unknown_database_fields_follow_the_uuid_across_a_rename() {
             })
         )
     );
+}
+
+#[test]
+fn the_owner_removes_stale_databases_even_after_a_tombstone_expires() {
+    let (mut a, mut b) = (db("a"), db("b"));
+    a.declare(t(1), &database("notes", NOTES, false));
+    sync(&mut a, &mut b, t(1));
+    let empty = Declared::default();
+    a.declare(t(2), &empty);
+    let later = t(2).saturating_add(DAY * 2);
+    a.prune(later, DAY);
+    assert!(a.store().get(&databases_key(&node("a"))).is_none());
+    a.merge(b.store(), later);
+    assert!(a.declare(later, &empty));
+    b.merge(a.store(), later);
+    assert!(b.config().databases.is_empty());
 }

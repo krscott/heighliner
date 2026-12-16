@@ -838,12 +838,10 @@ impl ConfigDb {
         if current == Some(declared) {
             return false;
         }
-        // Never replace an unreadable version, including when recovering
-        // a missing file from only the declarations we could read.
-        if current.is_none() && (declared.is_empty() || is_live(self.store.get(&key))) {
-            return false;
-        }
         if declared.is_empty() {
+            if !is_live(self.store.get(&key)) {
+                return false;
+            }
             self.delete(now, key);
             return true;
         }

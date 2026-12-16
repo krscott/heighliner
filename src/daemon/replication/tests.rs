@@ -312,6 +312,9 @@ async fn open_requests_end_once_access_does() {
         });
         assert!(fleet.next_path().await.ends_with("feed=continuous"));
         assert!(fleet.next_path().await.ends_with("feed=longpoll"));
+        // Both stay open across rechecks while access holds.
+        let holds = tokio::time::timeout(RECHECK_EVERY * 4, body.frame()).await;
+        assert!(holds.is_err() && !waiting.is_finished(), "before {event}");
         happen(&fleet);
         let end = tokio::time::timeout(Duration::from_secs(5), body.frame())
             .await

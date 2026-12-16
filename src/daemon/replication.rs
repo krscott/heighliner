@@ -175,7 +175,7 @@ async fn from_couchdb<T: LocalApi>(
                 let transport = transport.clone();
                 async move {
                     participating
-                        && (transport.tailscale.this_device().await).is_ok_and(|me| {
+                        && transport.tailscale.this_device().await.is_ok_and(|me| {
                             me.id == transport.me && transport.owner.owns(me.user, me.tagged)
                         })
                 }
@@ -273,8 +273,7 @@ async fn forward(
     let exchange = tokio::time::timeout(RESPONSE_TIMEOUT, exchange);
     let response = match tokio::select! {
         response = exchange => response,
-        // Possibly a failed lookup, so the caller may try again, and then
-        // learns whether access really ended.
+        // Possibly a failed lookup, so the caller may try again.
         () = &mut revoked => return Err(StatusCode::SERVICE_UNAVAILABLE),
     } {
         Ok(Ok(response)) => response,

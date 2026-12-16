@@ -269,7 +269,7 @@ impl ConfigFile {
             for (name, entry) in databases.iter() {
                 if !entry.is_table_like() {
                     return Err(invalid(format!(
-                        "databases.{name}: expected a table with an id"
+                        "databases.{name:?}: expected a table with an id"
                     )));
                 }
             }

@@ -235,6 +235,7 @@ fn mistakes_are_refused_saying_where() {
     for (text, expected) in [
         ("[databases.brain]".into(), "missing field `id`"),
         (format!("databases.brain = ['{ITEM}', false, true]"), "table"),
+        (r#"databases."a.b\nc" = []"#.into(), r#"databases."a.b\nc": expected a table"#),
         ("[databases.brain]\nid = 'abc'".into(), "databases.brain.id: invalid database ID"),
         ("[databases.brain]\nid = '00000000-0000-0000-0000-000000000000'".into(), "nil UUID"),
         (format!("[databases.brain]\nid = '{ITEM}'\npaused = 'yes'"), "boolean"),

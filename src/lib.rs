@@ -10,6 +10,7 @@ pub mod bluetooth;
 pub mod cli;
 pub mod config;
 pub mod config_file;
+pub mod couchdb;
 pub mod daemon;
 pub mod database;
 pub mod discovery;

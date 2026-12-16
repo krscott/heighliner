@@ -113,6 +113,7 @@ async fn saving_a_pull_does_not_imply_the_scheduler_can_authenticate() {
         (404, Value::Null),
         (404, Value::Null),
         (201, json!({"ok":true})),
+        (200, json!({"state":null,"error_count":0})),
         (
             200,
             json!({"state":"crashing","error_count":1,"info":{"error":"unauthorized"}}),
@@ -132,7 +133,10 @@ async fn saving_a_pull_does_not_imply_the_scheduler_can_authenticate() {
         .await
         .unwrap();
     let status = client.scheduler_status(id).await.unwrap().unwrap();
-    assert_eq!(status.state, State::Crashing);
+    assert_eq!(status.state, None);
+    assert_eq!(status.error_count, 0);
+    let status = client.scheduler_status(id).await.unwrap().unwrap();
+    assert_eq!(status.state, Some(State::Crashing));
     assert_eq!(status.error_count, 1);
     let path = "/_replicator/pull%2Fa%3F";
     let scheduler = format!("/_scheduler/docs{path}");
@@ -147,10 +151,12 @@ async fn saving_a_pull_does_not_imply_the_scheduler_can_authenticate() {
         requests.recv().await.unwrap(),
         (Method::PUT, path.into(), doc)
     );
-    assert_eq!(
-        requests.recv().await.unwrap(),
-        (Method::GET, scheduler, Value::Null)
-    );
+    for _ in 0..2 {
+        assert_eq!(
+            requests.recv().await.unwrap(),
+            (Method::GET, scheduler.clone(), Value::Null)
+        );
+    }
 }
 
 #[tokio::test]
@@ -237,6 +243,7 @@ async fn rejects_reserved_paths_and_credentials_before_connecting() {
     for source in [
         "/db",
         "http://user:secret@localhost/db",
+        "http://localhost/db?x=1",
         "ftp://localhost/db",
     ] {
         let result = client()

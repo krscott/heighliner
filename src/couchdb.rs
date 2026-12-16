@@ -43,7 +43,7 @@ impl fmt::Display for Error {
             }
             Self::InvalidJobId => f.write_str("invalid CouchDB replication document ID"),
             Self::InvalidSource => {
-                f.write_str("expected an HTTP(S) source without user information")
+                f.write_str("expected an HTTP(S) source without user information or a query")
             }
             Self::Connect(e) => write!(f, "can't connect to CouchDB at {LOCAL}: {e}"),
             Self::Timeout => f.write_str("local CouchDB request timed out"),
@@ -82,7 +82,8 @@ pub enum State {
 
 #[derive(Debug, Deserialize)]
 pub struct SchedulerStatus {
-    pub state: State,
+    /// None until the scheduler has processed the document.
+    pub state: Option<State>,
     pub error_count: u64,
 }
 
@@ -213,7 +214,9 @@ impl Client {
         source: &Uri,
         target: &DatabaseName,
     ) -> Result<(), Error> {
+        // CouchDB appends paths such as _changes directly to the source URL.
         if !matches!(source.scheme_str(), Some("http" | "https"))
+            || source.query().is_some()
             || source.authority().is_none_or(|a| a.as_str().contains('@'))
         {
             return Err(Error::InvalidSource);

@@ -784,7 +784,7 @@ impl ConfigDb {
                 .filter_map(|(item, mut entry)| Some((item, entry.replicas.remove(me)?)))
                 .collect(),
             backups: config.backups.remove(me).unwrap_or_default(),
-            // Only the file declares TVs and links.
+            // Only the file declares Databases, TVs and links.
             ..Default::default()
         }
     }

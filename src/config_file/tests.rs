@@ -46,6 +46,7 @@ adopt = true
     .unwrap();
     let config = file(&path);
     let declared = config.parse(&config.read().unwrap().unwrap()).unwrap();
+    assert!(declared.databases.is_empty());
 
     let mut docs = Replica::new(
         AbsPath::new("/home/alice/docs").unwrap(),
@@ -61,6 +62,77 @@ adopt = true
         declared.replicas,
         BTreeMap::from([(ITEM, docs), (OTHER, photos)])
     );
+}
+
+#[test]
+fn database_declarations_survive_replica_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = file(&path);
+    let text = r#"[databases.brain]
+id = "dd7d9254-577f-44a8-a71c-2b25ec016a71" # shared identity
+
+[databases.notes_2-old]
+id = "c174f5fb-bb79-4b9e-aece-f37ab5b866ba"
+paused = true
+"#;
+    fs::write(&path, text).unwrap();
+    let databases = config.parse(text).unwrap().databases;
+    assert_eq!(databases.len(), 2);
+    let brain = &databases[&DatabaseName::new("brain").unwrap()];
+    assert_eq!(brain.id.to_string(), "dd7d9254-577f-44a8-a71c-2b25ec016a71");
+    assert!(!brain.paused);
+    assert!(databases[&DatabaseName::new("notes_2-old").unwrap()].paused);
+
+    edit(&config, &[(ITEM, Change::Add(peer("/docs")))]).unwrap();
+    edit(&config, &[(ITEM, Change::Pause(true))]).unwrap();
+    let written = config.read().unwrap().unwrap();
+    assert!(written.contains(text), "{written}");
+    assert_eq!(config.parse(&written).unwrap().databases, databases);
+}
+
+#[test]
+fn database_names_are_safe_local_names() {
+    let config = file(Path::new("config.toml"));
+    assert!(DatabaseName::new("a".repeat(128)).is_ok());
+    assert!(DatabaseName::new("a".repeat(129)).is_err());
+    for name in [
+        "",
+        "_users",
+        "_replicator",
+        "_global_changes",
+        "1db",
+        "Brain",
+        "aB",
+        "a.b",
+        "a/b",
+        "a%2fb",
+        "a?b",
+        "a#b",
+        "a b",
+        "aé",
+        "../db",
+    ] {
+        let text = format!("[databases.'{name}']\nid = '{ITEM}'");
+        let error = config.parse(&text).unwrap_err().to_string();
+        assert!(
+            error.contains("invalid database name") && error.contains(name),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_database_id_can_have_only_one_local_name() {
+    let config = file(Path::new("config.toml"));
+    let id = "dd7d9254-577f-44a8-a71c-2b25ec016a71";
+    for alias in [id.to_owned(), id.to_uppercase(), id.replace('-', "")] {
+        let text = format!("[databases.brain]\nid = '{id}'\n[databases.notes]\nid = '{alias}'");
+        let error = config.parse(&text).unwrap_err().to_string();
+        for expected in ["databases.brain", "databases.notes", id] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
 }
 
 #[test]
@@ -161,6 +233,14 @@ fn a_missing_file_reads_as_none_and_declares_nothing() {
 fn mistakes_are_refused_saying_where() {
     let config = file(Path::new("/etc/heighliner.toml"));
     for (text, expected) in [
+        ("[databases.brain]".into(), "missing field `id`"),
+        (format!("databases.brain = ['{ITEM}', false, true]"), "table"),
+        (r#"databases."a.b\nc" = []"#.into(), r#"databases."a.b\nc": expected a table"#),
+        ("[databases.brain]\nid = 'abc'".into(), "databases.brain.id: invalid database ID"),
+        ("[databases.brain]\nid = '00000000-0000-0000-0000-000000000000'".into(), "nil UUID"),
+        (format!("[databases.brain]\nid = '{ITEM}'\npaused = 'yes'"), "boolean"),
+        (format!("[databases.brain]\nid = '{ITEM}'\nrole = 'peer'"), "role"),
+        (format!("[databases.brain]\nid = '{ITEM}'\n[databases.'brain']\nid = '{OTHER}'"), "duplicate key"),
         (
             format!(
                 "[replicas.{ITEM}]\nname = \"x\"\npath = \"/x\"\nrole = \"peer\"\npuased = true\n"

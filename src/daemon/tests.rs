@@ -1053,6 +1053,42 @@ async fn a_missing_config_file_starts_with_the_replicas_held() {
     );
 }
 
+#[test]
+fn database_changes_settle_locally_and_a_mistake_keeps_the_last_declaration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = config_file(dir.path());
+    let file = ConfigFile::new(path.clone(), None);
+    let mut db = ConfigDb::new(NodeId::new("a").unwrap(), Store::default());
+    let text = "[databases.brain]\nid = 'dd7d9254-577f-44a8-a71c-2b25ec016a71'\n";
+    fs::write(&path, text).unwrap();
+    let mut declarations = Declarations::open(file, &mut db);
+    let paused = |declarations: &Declarations| {
+        declarations
+            .declared
+            .as_ref()
+            .unwrap()
+            .databases
+            .values()
+            .next()
+            .map(|db| db.paused)
+    };
+    assert_eq!(paused(&declarations), Some(false));
+    fs::write(&path, format!("{text}paused = true\n")).unwrap();
+    declarations.reload(&mut db, false);
+    assert_eq!(paused(&declarations), Some(false));
+    declarations.reload(&mut db, false);
+    assert_eq!(paused(&declarations), Some(true));
+
+    fs::write(&path, "[databases.brain]\nid = 'bad'").unwrap();
+    declarations.reload(&mut db, true);
+    assert!(declarations.error().unwrap().contains("databases.brain.id"));
+    assert_eq!(paused(&declarations), Some(true));
+    fs::write(&path, "").unwrap();
+    declarations.reload(&mut db, true);
+    assert_eq!(declarations.error(), None);
+    assert_eq!(paused(&declarations), None);
+}
+
 #[tokio::test]
 async fn the_config_file_is_followed_as_it_changes() {
     let dir = tempfile::tempdir().unwrap();

@@ -43,6 +43,19 @@ or **two-way** (one or more peers and any number of mirrors). It follows from
 the Roles of the Item's Replicas.
 _Avoid_: Sync mode, sync type
 
+## Databases
+
+**Database**:
+A collection of documents with one permanent identity across the **Fleet**.
+Each participating **Node** has a writable local copy with a stable local name.
+_Type_: `DatabaseId`, `DatabaseName`
+_Avoid_: Item, Replica
+
+**Database Declaration**:
+A **Node**'s choice to hold a **Database** under a given name and whether to
+pause replication while keeping local writes available.
+_Type_: `DatabaseDeclaration`
+
 ## Replication state
 
 **Replica State**:
@@ -146,7 +159,8 @@ _Avoid_: Display, screen, device, Peripheral (a Peripheral is Bluetooth)
 - Each **Node** declares its own **Replicas** and **Backups**. Only that **Node** edits them while it belongs to the **Fleet**.
 - A **Departed Node**'s **Replicas** and **Backups** stay until a **Node** explicitly removes them.
 - Removing a **Replica** or untracking an **Item** never deletes files.
-- Every data movement is ongoing replication between **Replicas**; there is no one-shot copy or move.
+- **Items** move by ongoing replication between **Replicas**; there is no one-shot copy or move.
+- Each **Node** owns its **Database Declarations**. Removing one leaves the local documents in place.
 - A **Data Conflict** is resolved by keeping one side and making the other a **Displaced Version**, which can be reversed within the **Retention Window**.
 - A **Peripheral** can be handed off only to a **Node** it is paired with; a **Handoff** leaves it connected to that **Node** alone.
 - A **Peripheral** may have a different name on each **Node** until one name is chosen for all of them.

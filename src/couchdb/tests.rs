@@ -189,27 +189,6 @@ async fn saving_a_pull_does_not_imply_the_scheduler_can_authenticate() {
 }
 
 #[tokio::test]
-async fn reads_back_only_pulls_it_would_write_now() {
-    let client = client();
-    let mut doc = pull_document(&client, "notes");
-    doc["_id"] = json!("pull");
-    doc["_rev"] = json!("1-abc");
-    let read = |doc: &Value| client.read_pull(doc);
-    assert_eq!(read(&doc), Some(pull("notes")));
-    let mut stale = doc.clone();
-    stale["source"]["auth"]["basic"]["password"] = json!("old");
-    let mut foreign = doc.clone();
-    foreign["source"] = json!("http://127.0.0.1:15984/other");
-    let mut once = doc.clone();
-    once["continuous"] = json!(false);
-    let mut elsewhere = doc.clone();
-    elsewhere["target"]["url"] = json!("http://127.0.0.1:15984/notes/../_users");
-    for doc in [stale, foreign, once, elsewhere] {
-        assert_eq!(read(&doc), None, "{doc}");
-    }
-}
-
-#[tokio::test]
 async fn writes_use_the_observed_revision_and_surface_conflicts() {
     let (client, mut requests) = server(vec![
         (
@@ -223,7 +202,6 @@ async fn writes_use_the_observed_revision_and_surface_conflicts() {
     ])
     .await;
     let job = client.job("pull").await.unwrap().unwrap();
-    assert_eq!(job.pull, None);
     let pull = pull("new");
     assert!(matches!(
         client.create("pull", &pull).await,

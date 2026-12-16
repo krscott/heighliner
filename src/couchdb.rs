@@ -74,12 +74,10 @@ pub struct Pull {
 
 /// A snapshot of one replication document. Writes use its original ID and
 /// revision together. On HTTP 409, read it again before deciding what to do.
+#[derive(Deserialize)]
 pub struct Job {
-    id: String,
-    rev: String,
-    /// None unless the document is a [`Pull`] exactly as this client would
-    /// write it now, including the replication account's current password.
-    pub pull: Option<Pull>,
+    _id: String,
+    _rev: String,
 }
 
 /// State of one document in CouchDB's replication scheduler.
@@ -279,40 +277,14 @@ impl Client {
         Ok(docs.rows.into_iter().map(|row| row.id).collect())
     }
 
+    /// Reads only the ID and revision, leaving the job's credentials alone.
     pub async fn job(&self, id: &str) -> Result<Option<Job>, Error> {
-        let doc: Value = match self.get(&job_path(id)?).await {
-            Ok(doc) => doc,
-            Err(Error::Status(StatusCode::NOT_FOUND)) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        match (doc["_id"].as_str(), doc["_rev"].as_str()) {
-            (Some(doc_id), Some(rev)) if doc_id == id && !rev.is_empty() => Ok(Some(Job {
-                id: id.to_owned(),
-                rev: rev.to_owned(),
-                pull: self.read_pull(&doc),
-            })),
-            _ => Err(Error::InvalidResponse),
+        match self.get::<Job>(&job_path(id)?).await {
+            Ok(job) if job._id == id && !job._rev.is_empty() => Ok(Some(job)),
+            Ok(_) => Err(Error::InvalidResponse),
+            Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(None),
+            Err(e) => Err(e),
         }
-    }
-
-    fn read_pull(&self, doc: &Value) -> Option<Pull> {
-        let source = doc["source"]["url"]
-            .as_str()?
-            .strip_prefix(&format!("http://{FORWARDER}/"))?;
-        let (node, id) = source.split_once('/')?;
-        let target = doc["target"]["url"]
-            .as_str()?
-            .strip_prefix(&format!("http://{}/", self.address))?;
-        let pull = Pull {
-            source: NodeId::new(http::percent_decode(node)?).ok()?,
-            id: id.parse().ok()?,
-            target: DatabaseName::new(target).ok()?,
-        };
-        let expected = self.pull_document(&pull);
-        ["source", "target", "continuous"]
-            .iter()
-            .all(|field| doc[field] == expected[field])
-            .then_some(pull)
     }
 
     fn pull_document(&self, pull: &Pull) -> Value {
@@ -334,7 +306,7 @@ impl Client {
     }
 
     pub async fn update(&self, job: &Job, pull: &Pull) -> Result<(), Error> {
-        self.write(&job.id, Some(&job.rev), pull).await
+        self.write(&job._id, Some(&job._rev), pull).await
     }
 
     async fn write(&self, id: &str, rev: Option<&str>, pull: &Pull) -> Result<(), Error> {
@@ -395,8 +367,8 @@ impl Client {
     pub async fn remove(&self, job: &Job) -> Result<(), Error> {
         let path = format!(
             "{}?rev={}",
-            job_path(&job.id)?,
-            http::percent_encode(&job.rev)
+            job_path(&job._id)?,
+            http::percent_encode(&job._rev)
         );
         self.request(Method::DELETE, &path, None).await?;
         Ok(())

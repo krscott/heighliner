@@ -5,10 +5,14 @@
 //! daemon's loopback forwarder. Loopback doesn't identify the caller, so
 //! the forwarder accepts only the replication account's credential. It
 //! relays to the source Node's daemon over the tailnet, which identifies
-//! the caller with WhoIs, as for any request, and relays to its own
+//! the calling device with WhoIs, as for any request, so it trusts every
+//! local user of a participating Node, as the rest of heighliner does. It
+//! relays to its own
 //! CouchDB as the replication account. Each side relays only while both
 //! Nodes actively declare the Database, and only the requests a pull makes
-//! of its source, with no credentials or cookies from the request.
+//! of its source, with no credentials or cookies from the request. Both
+//! sides check again while a response streams, such as a continuous feed,
+//! and end it once access ends.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -20,16 +24,19 @@ use axum::extract::{Extension, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
+use futures_util::StreamExt;
+use http_body_util::{BodyStream, StreamBody};
 use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
+use crate::auth::Recheck;
 use crate::config::ConfigDb;
 use crate::couchdb::Replicator;
 use crate::database::{DatabaseId, DatabaseName};
 use crate::http::{percent_decode, percent_encode};
 use crate::model::NodeId;
-use crate::tailscale::{Identity, LocalApi};
+use crate::tailscale::{Identity, LocalApi, Owner};
 
 /// Where a Node serves its Databases to the other Nodes' forwarders.
 const PATH: &str = "/node/v1/databases";
@@ -41,10 +48,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// streams for as long as CouchDB keeps it open.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How often access is checked again while a response streams.
+const RECHECK_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(10)
+};
+
 pub(crate) struct Transport<T> {
     pub tailscale: T,
     pub db: Arc<Mutex<ConfigDb>>,
     pub me: NodeId,
+    pub owner: Owner,
     /// The port every Node's daemon serves the Node protocol on.
     pub port: u16,
     pub replicator: Replicator,
@@ -53,7 +68,15 @@ pub(crate) struct Transport<T> {
 impl<T: LocalApi> Transport<T> {
     /// This Node's name for Database `id`, if both it and `peer` declare the
     /// Database without pausing it. Anything else fails closed.
-    fn local_name(&self, peer: &NodeId, id: DatabaseId) -> Option<DatabaseName> {
+    fn local_name(&self, peer: &NodeId, id: DatabaseId) -> Result<DatabaseName, StatusCode> {
+        let name = self.participating(peer, id);
+        if name.is_none() {
+            tracing::info!(%peer, database = %id, "refused a pull: both Nodes must declare the Database without pausing it");
+        }
+        name.ok_or(StatusCode::FORBIDDEN)
+    }
+
+    fn participating(&self, peer: &NodeId, id: DatabaseId) -> Option<DatabaseName> {
         if *peer == self.me {
             return None;
         }
@@ -82,25 +105,22 @@ pub(crate) fn peer_router<T: LocalApi>(transport: Arc<Transport<T>>) -> Router {
 async fn from_peer<T: LocalApi>(
     State(transport): State<Arc<Transport<T>>>,
     Extension(caller): Extension<Identity>,
+    Extension(recheck): Extension<Recheck<T>>,
     request: Request,
 ) -> Result<Response, StatusCode> {
     let segments = request.uri().path().strip_prefix(PATH).and_then(segments);
     let segments = segments.ok_or(StatusCode::NOT_FOUND)?;
     let (id, rest) = database(request.method(), &segments).ok_or(StatusCode::FORBIDDEN)?;
-    let name = transport
-        .local_name(&caller.node, id)
-        .ok_or(StatusCode::FORBIDDEN)?;
+    let name = transport.local_name(&caller.node, id)?;
     let couchdb = SocketAddr::from(transport.replicator.couchdb());
     let stream = connect(couchdb).await.ok_or(StatusCode::BAD_GATEWAY)?;
     let authorization = Some(transport.replicator.authorization());
-    forward(
-        stream,
-        couchdb,
-        format!("/{name}{rest}"),
-        authorization,
-        request,
-    )
-    .await
+    let path = format!("/{name}{rest}");
+    let revoked = revoked(move || {
+        let (transport, recheck, node) = (transport.clone(), recheck.clone(), caller.node.clone());
+        async move { transport.participating(&node, id).is_some() && recheck.authorize().await.is_ok() }
+    });
+    forward(stream, couchdb, path, authorization, request, revoked).await
 }
 
 /// The target Node's side, for its CouchDB alone.
@@ -115,15 +135,14 @@ async fn from_couchdb<T: LocalApi>(
     request: Request,
 ) -> Result<Response, StatusCode> {
     // CouchDB's replicator first asks the root for a session, then sends
-    // the credential with each request if that isn't found. Refusing the
-    // credential there would stop the job.
+    // the credential with each request if that isn't found. A 401 for that
+    // probe would stop the job, so paths that name no Database get 404
+    // before the credential is checked.
     let segments = segments(request.uri().path()).ok_or(StatusCode::NOT_FOUND)?;
-    let [node, segments @ ..] = segments.as_slice() else {
-        return Err(StatusCode::NOT_FOUND);
+    let (node, segments) = match segments.as_slice() {
+        [node, segments @ ..] if !segments.is_empty() => (node, segments),
+        _ => return Err(StatusCode::NOT_FOUND),
     };
-    if segments.is_empty() {
-        return Err(StatusCode::NOT_FOUND);
-    }
     if !transport
         .replicator
         .accepts(request.headers().get(AUTHORIZATION))
@@ -132,22 +151,42 @@ async fn from_couchdb<T: LocalApi>(
     }
     let (id, rest) = database(request.method(), segments).ok_or(StatusCode::FORBIDDEN)?;
     let node = NodeId::new(node.as_str()).map_err(|_| StatusCode::FORBIDDEN)?;
-    transport
-        .local_name(&node, id)
-        .ok_or(StatusCode::FORBIDDEN)?;
+    transport.local_name(&node, id)?;
     let tailnet = transport.tailscale.status().await;
     let tailnet = tailnet.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    // Node IDs mean nothing on another login's tailnet.
+    if (&tailnet.me().id, tailnet.owner()) != (&transport.me, transport.owner) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let device = tailnet.owned_devices().find(|device| device.id == node);
-    for ip in device
+    let addrs: Vec<_> = device
         .map(|device| device.ips.as_slice())
         .unwrap_or_default()
-    {
-        let addr = SocketAddr::new(*ip, transport.port);
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, transport.port))
+        .collect();
+    for addr in addrs {
         if let Some(stream) = connect(addr).await {
-            return forward(stream, addr, format!("{PATH}/{id}{rest}"), None, request).await;
+            let path = format!("{PATH}/{id}{rest}");
+            let transport = transport.clone();
+            let revoked = revoked(move || {
+                let allowed = transport.participating(&node, id).is_some();
+                async move { allowed }
+            });
+            return forward(stream, addr, path, None, request, revoked).await;
         }
     }
     Err(StatusCode::BAD_GATEWAY)
+}
+
+/// Completes once `allowed` stops holding, checked every [`RECHECK_EVERY`].
+async fn revoked<F: Future<Output = bool>>(mut allowed: impl FnMut() -> F) {
+    loop {
+        tokio::time::sleep(RECHECK_EVERY).await;
+        if !allowed().await {
+            return;
+        }
+    }
 }
 
 /// Splits a path into its decoded segments, dropping one trailing slash, as
@@ -192,13 +231,14 @@ async fn connect(addr: SocketAddr) -> Option<TcpStream> {
 }
 
 /// Relays `request` to `path` over `stream`, keeping only the headers a
-/// pull needs, and streams the response back.
+/// pull needs, and streams the response back until `revoked` completes.
 async fn forward(
     stream: TcpStream,
     host: SocketAddr,
     path: String,
     authorization: Option<HeaderValue>,
     request: Request,
+    revoked: impl Future<Output = ()> + Send + 'static,
 ) -> Result<Response, StatusCode> {
     let (parts, body) = request.into_parts();
     let path = match parts.uri.query() {
@@ -230,6 +270,7 @@ async fn forward(
         Err(_) => return Err(StatusCode::GATEWAY_TIMEOUT),
     };
     let (parts, body) = response.into_parts();
+    let body = StreamBody::new(BodyStream::new(body).take_until(revoked));
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = parts.status;
     copy(&parts.headers, response.headers_mut());

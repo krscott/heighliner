@@ -35,7 +35,8 @@ where
     Ok((status, body))
 }
 
-/// Percent-encodes everything but unreserved characters, as a query value.
+/// Percent-encodes everything but unreserved characters, as a query value
+/// or path segment.
 pub(crate) fn percent_encode(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {

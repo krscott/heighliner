@@ -58,14 +58,20 @@ let
 in
 {
   options.services.heighliner.databases.enable = lib.mkEnableOption ''
-    a private single-node CouchDB for Heighliner on 127.0.0.1:${toString port}
+    a private single-node CouchDB for Heighliner on 127.0.0.1:${toString port},
+    and the daemon's replication forwarder on 127.0.0.1:${toString (port + 1)}
   '';
 
   config = lib.mkIf (cfg.enable && cfg.databases.enable) {
     assertions = lib.optionals other.enable [
       {
-        assertion = toString (other.extraConfig.chttpd.port or other.port) != toString port;
-        message = "services.heighliner.databases reserves port ${toString port}. Change services.couchdb.port or its extraConfig.chttpd.port override.";
+        # The daemon forwards replication on the next port.
+        assertion =
+          !lib.elem (toString (other.extraConfig.chttpd.port or other.port)) [
+            (toString port)
+            (toString (port + 1))
+          ];
+        message = "services.heighliner.databases reserves ports ${toString port} and ${toString (port + 1)}. Change services.couchdb.port or its extraConfig.chttpd.port override.";
       }
       {
         # Both services manage ownership of their directories at start.
@@ -101,7 +107,15 @@ in
       '';
     };
 
-    systemd.services.heighliner = withPassword;
+    # The daemon sends credentials to CouchDB's port, so let CouchDB take
+    # it first at boot.
+    systemd.services.heighliner = lib.mkMerge [
+      withPassword
+      {
+        wants = [ "heighliner-couchdb.service" ];
+        after = [ "heighliner-couchdb.service" ];
+      }
+    ];
 
     # The NixOS CouchDB module owns the machine's general-purpose instance.
     systemd.services.heighliner-couchdb = lib.mkMerge [

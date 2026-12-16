@@ -674,6 +674,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             tailscale: self.api.clone(),
             db: self.db.clone(),
             me: self.tailnet.me().id.clone(),
+            owner: self.tailnet.owner(),
             port: self.port,
             replicator: self.couchdb.as_ref()?.replicator(),
         }))
@@ -1434,13 +1435,19 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
         tasks.spawn(async move { backups.retain(&api, &db).await });
     }
     if let (Some(couchdb), Some(transport)) = (daemon.couchdb.clone(), daemon.replication()) {
-        let addr = couchdb::FORWARDER.into();
-        let listener = TcpListener::bind(addr)
-            .await
-            .map_err(|source| Error::Listen { addr, source })?;
-        tracing::info!(%addr, "forwarding the local CouchDB's pulls");
         let forwarder = replication::local_router(transport);
         tasks.spawn(async move {
+            let addr = couchdb::FORWARDER;
+            let mut delay = Duration::from_secs(1);
+            let listener = loop {
+                match TcpListener::bind(addr).await {
+                    Ok(listener) => break listener,
+                    Err(error) => tracing::error!(%addr, %error, "can't forward the local CouchDB's pulls; retrying in {}s", delay.as_secs()),
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(60));
+            };
+            tracing::info!(%addr, "forwarding the local CouchDB's pulls");
             if let Err(error) = axum::serve(listener, forwarder).await {
                 tracing::error!(%error, "stopped forwarding the local CouchDB's pulls");
             }

@@ -416,7 +416,8 @@ pkgs.testers.runNixOSTest {
             assert code in ["403", "404"], (path, code)
         code = beta.succeed(f"curl -s -o /dev/null -w '%{{http_code}}' -X DELETE {source}/plain")
         assert code == "403", code
-        alpha.fail("ss -ltn | grep -v 127.0.0.1 | grep -qE ':1598[45] '")
+        for machine in [alpha, beta]:
+            machine.fail("ss -ltn | grep -v 127.0.0.1 | grep -qE ':1598[45] '")
 
         # Neither password leaves the credential and the job.
         for machine in [alpha, beta]:

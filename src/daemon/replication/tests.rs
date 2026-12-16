@@ -86,6 +86,7 @@ struct Fleet {
     source_replicator: Replicator,
     target: Daemon<Fake>,
     target_dir: tempfile::TempDir,
+    target_tailnet: Fake,
     /// The target's forwarder.
     forwarder: SocketAddr,
     target_replicator: Replicator,
@@ -110,14 +111,11 @@ async fn fleet() -> Fleet {
     .unwrap()
     .with_databases(Client::at(source_addr, SOURCE_PASSWORD));
     let (target_addr, _) = couchdb().await;
-    let target = Daemon::open(
-        tailnet("127.0.0.1", &["127.0.0.2"]),
-        target_dir.path(),
-        port,
-    )
-    .await
-    .unwrap()
-    .with_databases(Client::at(target_addr, TARGET_PASSWORD));
+    let target_tailnet = tailnet("127.0.0.1", &["127.0.0.2"]);
+    let target = Daemon::open(target_tailnet.clone(), target_dir.path(), port)
+        .await
+        .unwrap()
+        .with_databases(Client::at(target_addr, TARGET_PASSWORD));
     let servers = vec![
         source.listen().await.unwrap(),
         target.listen().await.unwrap(),
@@ -136,6 +134,7 @@ async fn fleet() -> Fleet {
         source_couchdb,
         target,
         target_dir,
+        target_tailnet,
         forwarder,
         _servers: servers,
     }
@@ -251,6 +250,25 @@ async fn pulls_reach_the_source_as_its_replication_account_and_stream_back() {
         frame.unwrap().unwrap().into_data().unwrap(),
         "{\"seq\":1}\n"
     );
+    // And it ends soon after the source pauses the Database.
+    declare(fleet.source_dir.path(), "notes", true);
+    settle(&fleet.source);
+    let end = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("the feed ends once access does");
+    assert!(end.is_none_or(|frame| frame.is_err()));
+}
+
+#[tokio::test]
+async fn nothing_is_relayed_after_this_device_changes_owner() {
+    let mut fleet = fleet().await;
+    let other = device("127.0.0.1", UserId::new(2), "127.0.0.1");
+    fleet.target_tailnet.set_me(other);
+    assert_eq!(
+        fleet.pull(Method::GET, "/").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(fleet.seen().is_none());
 }
 
 #[tokio::test]

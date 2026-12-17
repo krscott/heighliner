@@ -428,7 +428,8 @@ fn resolve_parents(path: &Path) -> PathBuf {
     resolved
 }
 
-/// `status` as text, one Item and its Replicas after another.
+/// `status` as text, one Item and its Replicas after another, then each
+/// Database.
 pub fn format_status(status: &Status) -> String {
     let mut out = String::new();
     if status.items.is_empty() {

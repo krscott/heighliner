@@ -330,7 +330,8 @@ impl StateFile {
 /// A daemon that starts without the file writes it after its first pull
 /// round, from the records it saved and what the Nodes it reaches know of
 /// its declarations, so that a Node whose state directory was lost
-/// gets them back; until then, edits of its Replicas are refused.
+/// gets them back; until then, edits of its Replicas and Database
+/// Declarations are refused.
 pub(crate) struct Declarations {
     file: ConfigFile,
     /// The text last applied, to notice changes, unless it couldn't be
@@ -462,7 +463,7 @@ impl Declarations {
     pub(crate) fn edit(
         &mut self,
         db: &mut ConfigDb,
-        edits: &[(ItemId, crate::config::Change)],
+        edits: &config_file::Edits,
     ) -> Result<(), config_file::Error> {
         let text = self.file.read()?;
         let (Some(text), Some(read)) = (text, &self.read) else {

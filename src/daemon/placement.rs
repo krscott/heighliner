@@ -100,41 +100,48 @@ pub(crate) async fn reconcile(
     // loses nothing: saved again below, it resumes from its checkpoints, and
     // one that keeps failing gets CouchDB's shortest retry delay again.
     let mut stopped = false;
-    for pull @ (source, id) in &owned {
-        let job = job_id(source, *id);
-        let Some(saved) = couchdb.job(&job).await? else {
-            continue;
-        };
-        // A failed read restarts nothing.
-        let restart = || async {
-            let status = couchdb.scheduler_status(&job).await.ok().flatten();
-            status.is_some_and(|status| {
-                status.state == Some(State::Crashing) && status.error_count >= RESTART_AFTER_CRASHES
-            })
-        };
-        let reason = match wanted.get(pull) {
-            None => "it isn't wanted".into(),
-            Some(name) if !couchdb.targets(&saved, name) => "it writes elsewhere".into(),
-            Some(name) => match couchdb.holds(name, *id).await {
-                // A mark that can't be read keeps the job as it is.
-                Err(_) => continue,
-                Ok(false) => {
-                    claimed.lock().unwrap().remove(*name);
-                    format!("{name} is missing or isn't marked as holding it")
-                }
-                Ok(true) if restart().await => {
-                    "it keeps failing, and CouchDB waits ever longer to retry it".into()
-                }
-                Ok(true) => continue,
-            },
-        };
-        couchdb.remove(&saved).await?;
-        tracing::info!("stopped pulling Database {id} from {source}, since {reason}");
-        stopped = true;
-    }
+    let stopping = async {
+        for pull @ (source, id) in &owned {
+            let job = job_id(source, *id);
+            let Some(saved) = couchdb.job(&job).await? else {
+                continue;
+            };
+            // A failed read restarts nothing.
+            let restart = || async {
+                let status = couchdb.scheduler_status(&job).await.ok().flatten();
+                status.is_some_and(|status| {
+                    status.state == Some(State::Crashing)
+                        && status.error_count >= RESTART_AFTER_CRASHES
+                })
+            };
+            let reason = match wanted.get(pull) {
+                None => "it isn't wanted".into(),
+                Some(name) if !couchdb.targets(&saved, name) => "it writes elsewhere".into(),
+                Some(name) => match couchdb.holds(name, *id).await {
+                    // A mark that can't be read keeps the job as it is.
+                    Err(_) => continue,
+                    Ok(false) => {
+                        claimed.lock().unwrap().remove(*name);
+                        format!("{name} is missing or isn't marked as holding it")
+                    }
+                    Ok(true) if restart().await => {
+                        "it keeps failing, and CouchDB waits ever longer to retry it".into()
+                    }
+                    Ok(true) => continue,
+                },
+            };
+            couchdb.remove(&saved).await?;
+            tracing::info!("stopped pulling Database {id} from {source}, since {reason}");
+            stopped = true;
+        }
+        Ok(())
+    };
+    let result = stopping.await;
+    // Even when a failure ends the round, as the next may follow at once.
     if stopped {
         tokio::time::sleep(STOP_GRACE).await;
     }
+    result?;
 
     let mut verified = Claimed::new();
     let mut unknown = BTreeSet::new();

@@ -32,6 +32,8 @@
 //! excludes = ["*.tmp"]               # optional; restic exclude patterns
 //! hook = "/run/current-system/sw/bin/dump-db" # optional; run before snapshots
 //! sqlite = ["~/.local/share/app/*.db"] # optional; databases copied whole
+//! databases = ["brain"]              # optional; this Node's Databases, dumped;
+//!                                    # with one, paths is optional
 //! schedule = "daily"                 # optional; a systemd calendar event
 //! keep = { daily = 30, monthly = 12 } # optional; "forever" keeps a level
 //! ```
@@ -193,6 +195,7 @@ struct Database {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BackupDeclaration {
+    #[serde(default)]
     paths: Vec<String>,
     destinations: Vec<String>,
     #[serde(default)]
@@ -200,6 +203,8 @@ struct BackupDeclaration {
     hook: Option<String>,
     #[serde(default)]
     sqlite: Vec<String>,
+    #[serde(default)]
+    databases: Vec<String>,
     schedule: Option<String>,
     keep: Option<Keep>,
 }
@@ -331,6 +336,12 @@ impl ConfigFile {
                 .map(|pattern| self.expand(pattern))
                 .collect::<Result<_, _>>()
                 .map_err(|error| invalid(format!("backups.{key}.sqlite: {error}")))?;
+            backup.databases = declaration
+                .databases
+                .into_iter()
+                .map(DatabaseName::new)
+                .collect::<Result<_, _>>()
+                .map_err(|error| invalid(format!("backups.{key}.databases: {error}")))?;
             if let Some(schedule) = declaration.schedule {
                 backup.schedule = schedule;
             }
@@ -613,10 +624,12 @@ fn declaration(replica: &Replica) -> Table {
 fn backup_declaration(backup: &Backup) -> Table {
     let strings = |strings: Vec<&str>| value(strings.into_iter().collect::<Array>());
     let mut table = Table::new();
-    table.insert(
-        "paths",
-        strings(backup.paths.iter().map(AbsPath::as_str).collect()),
-    );
+    if !backup.paths.is_empty() {
+        table.insert(
+            "paths",
+            strings(backup.paths.iter().map(AbsPath::as_str).collect()),
+        );
+    }
     let destinations: Vec<String> = backup
         .destinations
         .iter()
@@ -639,6 +652,12 @@ fn backup_declaration(backup: &Backup) -> Table {
         table.insert(
             "sqlite",
             strings(backup.sqlite.iter().map(AbsPath::as_str).collect()),
+        );
+    }
+    if !backup.databases.is_empty() {
+        table.insert(
+            "databases",
+            strings(backup.databases.iter().map(DatabaseName::as_str).collect()),
         );
     }
     if backup.schedule != crate::backup::DEFAULT_SCHEDULE {

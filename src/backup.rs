@@ -19,10 +19,13 @@ use serde::{Deserialize, Serialize};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::config::ConfigDb;
+use crate::couchdb;
+use crate::database::DatabaseName;
 use crate::hlc::Timestamp;
 use crate::model::{AbsPath, NodeId, UnknownFields};
 use crate::tailscale::LocalApi;
 
+pub mod dump;
 pub mod receiver;
 pub mod retention;
 pub mod run;
@@ -91,10 +94,17 @@ impl Backups {
     /// Backups keeping their state, and their REST servers' sockets, in
     /// `state_dir`, sending to receivers on `port`, with the repositories'
     /// password in `password_file`; without one, this Node only receives.
-    pub fn open(state_dir: &Path, port: u16, password_file: Option<PathBuf>) -> io::Result<Self> {
+    /// Backups dump their Databases from `couchdb`, if this Node runs one.
+    pub fn open(
+        state_dir: &Path,
+        port: u16,
+        password_file: Option<PathBuf>,
+        couchdb: Option<couchdb::Client>,
+    ) -> io::Result<Self> {
         Ok(Self {
             port,
-            runner: run::Runner::open(state_dir, password_file.clone(), port)?,
+            runner: run::Runner::open(state_dir, password_file.clone(), port)?
+                .with_couchdb(couchdb),
             receiver: Arc::new(receiver::Receiver::new(state_dir.to_owned())),
             retention: retention::Retention::open(state_dir, password_file)?,
             unscheduled: Mutex::default(),
@@ -162,6 +172,7 @@ impl Backups {
                 (db.node().clone(), db.config())
             };
             let backups = config.backups.get(&me).cloned().unwrap_or_default();
+            let databases = Arc::new(config.databases.get(&me).cloned().unwrap_or_default());
             for (name, backup, run) in running.values() {
                 if !backups
                     .get(name)
@@ -212,11 +223,23 @@ impl Backups {
                     }
                 }
                 let tailnet = tailnet.clone().expect("asked above");
-                let (this, me, run_name, run_backup) =
-                    (self.clone(), me.clone(), name.clone(), backup.clone());
+                let (this, me, run_name, run_backup, databases) = (
+                    self.clone(),
+                    me.clone(),
+                    name.clone(),
+                    backup.clone(),
+                    databases.clone(),
+                );
                 let run = runs.spawn(async move {
                     this.runner
-                        .run(&run_name, &run_backup, &destinations, &me, &tailnet)
+                        .run(
+                            &run_name,
+                            &run_backup,
+                            &databases,
+                            &destinations,
+                            &me,
+                            &tailnet,
+                        )
                         .await;
                 });
                 running.insert(run.id(), (name, backup, run));
@@ -587,6 +610,10 @@ pub struct Backup {
     /// a copy of each as it was at one moment in place of its live files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sqlite: Vec<AbsPath>,
+    /// This Node's Databases, by their local names, each dumped from its
+    /// local CouchDB after the SQLite copies ([`dump`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<DatabaseName>,
     pub destinations: Vec<Destination>,
     /// When to take a snapshot, as a systemd calendar event.
     #[serde(default = "default_schedule")]
@@ -610,6 +637,7 @@ impl Backup {
             excludes: Vec::new(),
             hook: None,
             sqlite: Vec::new(),
+            databases: Vec::new(),
             destinations,
             schedule: default_schedule(),
             keep: Keep::default(),
@@ -629,8 +657,8 @@ impl Backup {
 
     /// Why the Backup can't be run as it stands, if it can't.
     pub fn check(&self) -> Result<(), String> {
-        if self.paths.is_empty() {
-            return Err("paths: it needs at least one".into());
+        if self.paths.is_empty() && self.databases.is_empty() {
+            return Err("paths: it needs at least one, or a database".into());
         }
         if self.destinations.is_empty() {
             return Err("destinations: it needs at least one".into());
@@ -642,6 +670,10 @@ impl Backup {
             .find(|destination| !named.insert(*destination))
         {
             return Err(format!("destinations: {twice} is named twice"));
+        }
+        let mut named = BTreeSet::new();
+        if let Some(twice) = self.databases.iter().find(|name| !named.insert(*name)) {
+            return Err(format!("databases: {twice} is named twice"));
         }
         if let Some(exclude) = self
             .excludes

@@ -237,6 +237,7 @@ pub(super) fn backup_status(
                     .iter()
                     .map(|path| path.as_str().to_owned())
                     .collect(),
+                databases: backup.databases.iter().map(ToString::to_string).collect(),
                 schedule: backup.schedule.clone(),
                 keep: backup.keep.to_string(),
                 departed,

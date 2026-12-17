@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use http_body_util::Full;
+use http_body_util::{Full, LengthLimitError};
 use hyper::body::Bytes;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, StatusCode};
@@ -19,6 +19,7 @@ use openssl::pkey::PKey;
 use openssl::sign::Signer;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
 
@@ -42,6 +43,8 @@ pub enum Error {
     Timeout,
     Transport,
     Status(StatusCode),
+    /// The response is larger than [`http::MAX_BODY`].
+    TooLarge,
     InvalidResponse,
 }
 
@@ -56,6 +59,11 @@ impl fmt::Display for Error {
             Self::Timeout => f.write_str("local CouchDB request timed out"),
             Self::Transport => f.write_str("local CouchDB HTTP exchange failed"),
             Self::Status(status) => write!(f, "local CouchDB returned {status}"),
+            Self::TooLarge => write!(
+                f,
+                "local CouchDB response is over {} MiB",
+                http::MAX_BODY / 1024 / 1024
+            ),
             Self::InvalidResponse => f.write_str("unexpected local CouchDB response"),
         }
     }
@@ -124,6 +132,15 @@ pub struct SchedulerStatus {
     /// None until the scheduler has processed the document.
     pub state: Option<State>,
     pub error_count: u64,
+}
+
+/// A page of a Database's changes feed.
+pub struct Changes {
+    pub ids: Vec<String>,
+    /// Where the next page starts.
+    pub last_seq: Value,
+    /// Whether the feed had no more changes when it was read.
+    pub ended: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -257,7 +274,10 @@ impl Client {
                 .map_err(|_| Error::Transport)?;
             http::send(stream, &self.address.to_string(), request)
                 .await
-                .map_err(|_| Error::Transport)
+                .map_err(|error| match error.is::<LengthLimitError>() {
+                    true => Error::TooLarge,
+                    false => Error::Transport,
+                })
         };
         let (status, bytes) = tokio::time::timeout(Duration::from_secs(30), exchange)
             .await
@@ -460,6 +480,98 @@ impl Client {
         Ok(())
     }
 
+    /// The number of revisions Database `name` keeps of each document's
+    /// history.
+    pub async fn revs_limit(&self, name: &DatabaseName) -> Result<u64, Error> {
+        self.get(&format!("/{name}/_revs_limit")).await
+    }
+
+    /// Up to `limit` IDs of documents in Database `name` changed after
+    /// `since`, deleted ones and design documents included, from the
+    /// start if it's none.
+    pub async fn changes(
+        &self,
+        name: &DatabaseName,
+        since: Option<&Value>,
+        limit: usize,
+    ) -> Result<Changes, Error> {
+        #[derive(Deserialize)]
+        struct Feed {
+            results: Vec<Change>,
+            last_seq: Value,
+            #[serde(default)]
+            pending: u64,
+        }
+        #[derive(Deserialize)]
+        struct Change {
+            id: String,
+        }
+        let mut path = format!("/{name}/_changes?limit={limit}");
+        if let Some(since) = since {
+            let since = match since {
+                Value::String(since) => since.clone(),
+                since => since.to_string(),
+            };
+            path.push_str(&format!("&since={}", http::percent_encode(&since)));
+        }
+        let feed: Feed = self.get(&path).await?;
+        let ended = feed.results.len() < limit || feed.pending == 0;
+        Ok(Changes {
+            ids: feed.results.into_iter().map(|change| change.id).collect(),
+            last_seq: feed.last_seq,
+            ended,
+        })
+    }
+
+    /// Every leaf revision of each of the documents `ids` in Database
+    /// `name`, deleted ones and conflicts included, each with its revision
+    /// history and its attachments inline, as one read of the document
+    /// finds them. A document missing, as when it was purged, has none.
+    pub async fn leaves(
+        &self,
+        name: &DatabaseName,
+        ids: &[String],
+    ) -> Result<Vec<Box<RawValue>>, Error> {
+        #[derive(Deserialize)]
+        struct Response {
+            results: Vec<Result>,
+        }
+        #[derive(Deserialize)]
+        struct Result {
+            docs: Vec<Leaf>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Leaf {
+            Ok(Box<RawValue>),
+            Error(Failure),
+        }
+        #[derive(Deserialize)]
+        struct Failure {
+            error: String,
+        }
+        // Without a rev, CouchDB opens all of a document's leaves.
+        let docs: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
+        let path = format!("/{name}/_bulk_get?revs=true&attachments=true");
+        let body = self
+            .request(Method::POST, &path, Some(json!({"docs": docs})))
+            .await?;
+        let response: Response =
+            serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)?;
+        if response.results.len() != ids.len() {
+            return Err(Error::InvalidResponse);
+        }
+        let mut leaves = Vec::new();
+        for leaf in response.results.into_iter().flat_map(|result| result.docs) {
+            match leaf {
+                Leaf::Ok(doc) => leaves.push(doc),
+                Leaf::Error(failure) if failure.error == "not_found" => {}
+                Leaf::Error(_) => return Err(Error::InvalidResponse),
+            }
+        }
+        Ok(leaves)
+    }
+
     pub async fn scheduler_status(&self, id: &str) -> Result<Option<SchedulerStatus>, Error> {
         match self
             .get(&format!("/_scheduler/docs{}", job_path(id)?))
@@ -501,5 +613,7 @@ fn job_path(id: &str) -> Result<String, Error> {
     Ok(format!("/_replicator/{}", http::percent_encode(id)))
 }
 
+#[cfg(test)]
+pub(crate) mod test_instance;
 #[cfg(test)]
 mod tests;

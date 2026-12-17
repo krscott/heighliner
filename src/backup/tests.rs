@@ -48,10 +48,19 @@ fn a_backup_needs_paths_and_destinations() {
     let destination: Destination = "nas:/b".parse().unwrap();
     let backup = Backup::new(vec![path("/a")], vec![destination.clone()]);
     assert_eq!(backup.check(), Ok(()));
-    assert!(
-        Backup::new(vec![], vec![destination.clone()])
-            .check()
-            .is_err()
+    assert_eq!(
+        Backup::new(vec![], vec![destination.clone()]).check(),
+        Err("paths: it needs at least one, or a database".into())
+    );
+    // Databases alone are enough, each named once.
+    let notes = crate::database::DatabaseName::new("notes").unwrap();
+    let mut databases = Backup::new(vec![], vec![destination.clone()]);
+    databases.databases = vec![notes.clone()];
+    assert_eq!(databases.check(), Ok(()));
+    databases.databases.push(notes);
+    assert_eq!(
+        databases.check(),
+        Err("databases: notes is named twice".into())
     );
     assert!(Backup::new(vec![path("/a")], vec![]).check().is_err());
     let twice = Backup::new(
@@ -102,6 +111,22 @@ fn a_backup_keeps_fields_it_doesnt_know() {
     });
     let backup: Backup = serde_json::from_value(json.clone()).unwrap();
     assert_eq!(serde_json::to_value(&backup).unwrap(), json);
+}
+
+#[test]
+fn a_backup_records_databases_only_when_it_has_them() {
+    // So a Backup without them is recorded as before.
+    let backup = Backup::new(vec![path("/a")], vec!["nas:/b".parse().unwrap()]);
+    let json = serde_json::to_value(&backup).unwrap();
+    assert_eq!(json.get("databases"), None);
+    let mut only = Backup::new(vec![], vec!["nas:/b".parse().unwrap()]);
+    only.databases = vec![crate::database::DatabaseName::new("notes").unwrap()];
+    let json = serde_json::to_value(&only).unwrap();
+    assert_eq!(json["databases"], serde_json::json!(["notes"]));
+    assert_eq!(json["paths"], serde_json::json!([]));
+    assert_eq!(serde_json::from_value::<Backup>(json).unwrap(), only);
+    let bad = serde_json::json!({"paths": [], "destinations": ["nas:/b"], "databases": ["Notes"]});
+    assert!(serde_json::from_value::<Backup>(bad).is_err());
 }
 
 #[test]
@@ -261,7 +286,7 @@ async fn config_changed_wakes_receiver_and_retention() {
     }
 
     let state = tempfile::tempdir().unwrap();
-    let backups = Arc::new(Backups::open(state.path(), DEFAULT_PORT, None).unwrap());
+    let backups = Arc::new(Backups::open(state.path(), DEFAULT_PORT, None, None).unwrap());
     let me = fake::device("nas", UserId::new(1), "100.64.0.1");
     let db = Arc::new(Mutex::new(ConfigDb::new(me.id.clone(), Store::default())));
 

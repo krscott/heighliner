@@ -488,7 +488,7 @@ pub fn format_status(status: &Status) -> String {
             backup.name,
             backup.schedule,
             backup.keep,
-            backup.paths.join(" ")
+            backup.taken().join(" ")
         ));
         for shown in &backup.destinations {
             let state = match &shown.run {

@@ -153,6 +153,10 @@ keep = { last = 3, yearly = "forever" }
 [backups.photos]
 paths = ["/srv/photos"]
 destinations = ["nas:/srv/backups"]
+
+[backups.knowledge]
+databases = ["notes", "tasks"]
+destinations = ["nas:/srv/backups"]
 "#,
         )
         .unwrap();
@@ -182,10 +186,15 @@ destinations = ["nas:/srv/backups"]
     );
     assert_eq!(photos.schedule, "daily");
     assert_eq!(photos.keep.to_string(), "30 daily, 12 monthly");
+    let mut knowledge = Backup::new(vec![], vec!["nas:/srv/backups".parse().unwrap()]);
+    knowledge.databases = ["notes", "tasks"]
+        .map(|name| DatabaseName::new(name).unwrap())
+        .to_vec();
     assert_eq!(
         declared.backups,
         BTreeMap::from([
             (BackupName::new("docs").unwrap(), docs),
+            (BackupName::new("knowledge").unwrap(), knowledge),
             (BackupName::new("photos").unwrap(), photos),
         ])
     );
@@ -284,6 +293,18 @@ fn mistakes_are_refused_saying_where() {
         ("[links]\nBad = \"javascript:alert(1)\"".into(), "links.Bad: expected an absolute HTTP or HTTPS URL"),
         ("[links]\nBad = \"/relative\"".into(), "links.Bad: expected an absolute HTTP or HTTPS URL"),
         ("[backup]\n".to_owned(), "backup"),
+        (
+            "[backups.x]\ndestinations = [\"nas:/b\"]\n".to_owned(),
+            "backups.x.paths: it needs at least one, or a database",
+        ),
+        (
+            "[backups.x]\ndatabases = [\"Notes\"]\ndestinations = [\"nas:/b\"]\n".to_owned(),
+            "backups.x.databases: invalid database name",
+        ),
+        (
+            "[backups.x]\ndatabases = [\"a\", \"a\"]\ndestinations = [\"nas:/b\"]\n".to_owned(),
+            "backups.x.databases: a is named twice",
+        ),
         (
             "[tvs.\"Living Room\"]\naddress = \"192.168.1.50\"\n".to_owned(),
             "tvs.Living Room: \"Living Room\" isn't a TV name",
@@ -458,9 +479,14 @@ fn a_new_file_holds_every_setting_and_reads_back() {
     backup.sqlite = vec![AbsPath::new("/srv/x/*.db").unwrap()];
     backup.schedule = "hourly".into();
     backup.keep.weekly = Some(crate::backup::Count::Forever);
+    let mut databases = Backup::new(vec![], vec!["nas:/srv/backups".parse().unwrap()]);
+    databases.databases = vec![DatabaseName::new("notes").unwrap()];
     let declared = Declared {
         replicas: BTreeMap::from([(ITEM, replica)]),
-        backups: BTreeMap::from([(BackupName::new("x").unwrap(), backup)]),
+        backups: BTreeMap::from([
+            (BackupName::new("x").unwrap(), backup),
+            (BackupName::new("y").unwrap(), databases),
+        ]),
         ..Default::default()
     };
     config.create(&declared).unwrap();

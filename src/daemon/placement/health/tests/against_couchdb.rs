@@ -147,6 +147,8 @@ async fn offline_writes_conflict_on_reconnection_and_are_reported_not_resolved()
     assert_eq!((design.id.as_str(), design.revisions), ("_design/app", 2));
     assert_eq!((document.id.as_str(), document.revisions), ("shared", 2));
     let first_seen = document.first_seen;
+    // Dated no later than the check that lists them.
+    assert!(first_seen <= got(&conflicted).at);
 
     // Both revisions survive, and the same one wins on each copy.
     let mut winners = Vec::new();

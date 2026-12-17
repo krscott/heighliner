@@ -103,8 +103,9 @@ conflicts, with their IDs and when the daemon first saw each since it
 started. These are conflicts between document revisions, which
 `heighliner conflicts` doesn't list. A pull is caught up when CouchDB last
 reported nothing left to read from its source (which it updates only
-every so often) and has never failed to write a document. Running alone doesn't mean
-that, and status never says every copy has every change. CouchDB counts
+every so often) and the pull has never failed to write a document.
+Running alone doesn't mean that, and status never says every copy has
+every change. CouchDB counts
 the documents a pull couldn't write since the pull began, and retries one
 only once it changes again, so a pull that has ever failed to write one
 isn't shown caught up again, even once that document is written. The

@@ -4,8 +4,8 @@
 //! It is served with the Node protocol on each Node's Tailscale addresses,
 //! so the same ownership check authorizes every request (ADR-0003). Items
 //! are named by ID or, when only one has it, by name, Databases by UUID
-//! or, when only one has it on any Node, by local name, and Nodes by node
-//! ID or machine name. A path is absolute or starts with `~`, the home of
+//! or by local name, a named Node's own or else one only one Database has
+//! on any Node, and Nodes by node ID or machine name. A path is absolute or starts with `~`, the home of
 //! the daemon's user on the path's Node.
 
 use std::net::IpAddr;
@@ -344,10 +344,13 @@ pub struct CreateDatabase {
     pub name: String,
     /// Its Node; this one if none.
     pub node: Option<String>,
+    /// Its UUID, which no Node may declare, as for a Database whose last
+    /// declaration was removed; a fresh one if none.
+    #[serde(default)]
+    pub id: Option<DatabaseId>,
 }
 
-/// Declares a Database on another Node by its UUID: one other Nodes
-/// declare, or, given a name, one no Node declares any more.
+/// Declares a Database other Nodes declare on a Node, joining it by UUID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddDatabase {
     /// Its Node; this one if none.

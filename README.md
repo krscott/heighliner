@@ -354,7 +354,7 @@ other Nodes declare by its UUID, so the same name elsewhere never joins
 unrelated data. Commands name a Database by UUID, or by a local name: the
 named Node's, or one only one Database has on any Node. They refuse a local
 name another Node uses for another Database, or one that reads as a UUID.
-After removing a Database's last declaration, `db add <UUID> --name <name>`
+After removing a Database's last declaration, `db create <name> --id <UUID>`
 declares it again. A Node that has left the tailnet keeps its declarations
 until it's forgotten.
 
@@ -373,10 +373,10 @@ first pull of the other Nodes' records, from its saved state and what the Nodes
 it reached know of its Replicas, Database Declarations and Backups. If it can't
 restore all Database settings, it leaves the file missing and reports why.
 Until the file is restored, its Replicas and Database Declarations can't be
-edited. A change to the file
-takes effect once two reads, two seconds apart, find it the same, so a file
-caught halfway through being saved isn't used, and an edit from the CLI or web
-UI is refused while a change is still being read.
+edited. A change to the file takes effect once two reads, two seconds apart,
+find it the same, so a file caught halfway through being saved isn't used,
+and an edit from the CLI or web UI is refused while a change is still being
+read.
 
 ## Backups
 
@@ -573,9 +573,8 @@ Heighliner tolerates partitions only as far as Tailscale does:
 - There's no LAN fallback outside Tailscale.
 
 Each Node's Replicas and Database Declarations are edited in its own config
-file, so an edit made from
-another Node fails while that Node can't be reached; edit its file directly
-instead. A Node's edits reach the others when they reconnect.
+file, so an edit made from another Node fails while that Node can't be
+reached; edit its file directly instead. A Node's edits reach the others when they reconnect.
 
 ## Retiring a Node
 

@@ -1292,16 +1292,22 @@ impl<T: LocalApi + Clone> Api<T> {
         Ok(answer)
     }
 
-    /// Declares a new Database, with a fresh UUID, under a local name no
-    /// Node uses.
+    /// Declares a new Database, under a local name no Node uses, with a
+    /// fresh UUID, or one no Node declares.
     pub(super) async fn create_database(
         &self,
         create: CreateDatabase,
     ) -> Result<DeclaredDatabase, Refusal> {
         let name = local_name(create.name)?;
         let node = self.node(create.node.as_deref(), true).await?;
-        let id = DatabaseId::generate();
+        let id = create.id.unwrap_or_else(DatabaseId::generate);
         self.edit_databases(|config| {
+            if config.database_name(id).is_some() {
+                return Err(Refusal(
+                    StatusCode::CONFLICT,
+                    format!("a Node already declares database {id}; add it instead"),
+                ));
+            }
             name_free(config, &name, id)?;
             let declared = DeclaredDatabase {
                 id,
@@ -1312,8 +1318,8 @@ impl<T: LocalApi + Clone> Api<T> {
         .await
     }
 
-    /// Declares a Database on a Node, by its UUID: one another Node
-    /// declares, or, given a local name too, one no Node declares any more.
+    /// Declares a Database other Nodes declare on a Node, joining it by
+    /// UUID.
     pub(super) async fn add_database(
         &self,
         database: &str,
@@ -1321,22 +1327,15 @@ impl<T: LocalApi + Clone> Api<T> {
     ) -> Result<DeclaredDatabase, Refusal> {
         let chosen = add.name.map(local_name).transpose()?;
         let node = self.node(add.node.as_deref(), true).await?;
-        let by_id = database.parse::<DatabaseId>().ok();
         self.edit_databases(|config| {
-            let (id, name) = match (by_id, chosen) {
-                (Some(id), Some(name)) => (id, name),
-                (_, chosen) => {
-                    let id = self::database(config, database, None)?;
-                    let name = match (chosen, by_id) {
-                        (Some(name), _) => name,
-                        (None, Some(_)) => config
-                            .database_name(id)
-                            .expect("a Node declares the database")
-                            .clone(),
-                        (None, None) => DatabaseName::new(database).map_err(invalid)?,
-                    };
-                    (id, name)
+            let id = self::database(config, database, None)?;
+            let name = match chosen {
+                Some(name) => name,
+                None if database.parse::<DatabaseId>().is_ok() => {
+                    let most = config.database_name(id).expect("a Node declares it");
+                    local_name(most.to_string())?
                 }
+                None => local_name(database.to_owned())?,
             };
             name_free(config, &name, id)?;
             let declared = DeclaredDatabase {
@@ -1368,9 +1367,26 @@ impl<T: LocalApi + Clone> Api<T> {
         .await
     }
 
-    /// Makes `change` to a Node's declaration of a Database. Removing it
-    /// leaves the local Database and its documents in place.
-    pub(super) async fn edit_database_on(
+    /// Pauses or resumes a Database's replication on one Node.
+    pub(super) async fn pause_database(
+        &self,
+        database: &str,
+        node: &str,
+        paused: bool,
+    ) -> Result<(), Refusal> {
+        self.edit_declaration(database, node, DatabaseChange::Pause(paused))
+            .await
+    }
+
+    /// Removes a Node's declaration of a Database. The local Database
+    /// keeps its documents.
+    pub(super) async fn remove_database(&self, database: &str, node: &str) -> Result<(), Refusal> {
+        self.edit_declaration(database, node, DatabaseChange::Remove)
+            .await
+    }
+
+    /// Makes `change` to a Node's declaration of a Database.
+    async fn edit_declaration(
         &self,
         database: &str,
         node: &str,
@@ -1419,16 +1435,16 @@ async fn pause_database<T: LocalApi + Clone>(
     set: Result<Json<SetPaused>, JsonRejection>,
 ) -> Answer<()> {
     let Json(set) = set.map_err(rejected)?;
-    let change = DatabaseChange::Pause(set.paused);
-    Ok(Json(api.edit_database_on(&database, &node, change).await?))
+    Ok(Json(
+        api.pause_database(&database, &node, set.paused).await?,
+    ))
 }
 
 async fn remove_database<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
     Path((database, node)): Path<(String, String)>,
 ) -> Answer<()> {
-    let change = DatabaseChange::Remove;
-    Ok(Json(api.edit_database_on(&database, &node, change).await?))
+    Ok(Json(api.remove_database(&database, &node).await?))
 }
 
 async fn track<T: LocalApi + Clone>(

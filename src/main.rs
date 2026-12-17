@@ -198,6 +198,10 @@ enum DbCommand {
         name: String,
         /// Its Node; this one if none.
         node: Option<String>,
+        /// Declare it with this UUID, which no Node may declare, as to
+        /// bring back a Database whose last declaration was removed.
+        #[arg(long)]
+        id: Option<heighliner::database::DatabaseId>,
     },
     /// Declare a Database other Nodes declare on a Node too, joining it by
     /// its UUID.
@@ -207,29 +211,31 @@ enum DbCommand {
         /// The Node; this one if none.
         node: Option<String>,
         /// Its local name there; the name given, or else the one most
-        /// Nodes give it, if none. Needed for a UUID no Node declares any
-        /// more.
+        /// Nodes give it, if none.
         #[arg(long)]
         name: Option<String>,
     },
     /// Pause a Database's replication, everywhere or on one Node. Local
     /// writes go on.
     Pause {
-        /// Its UUID, or a local name only one Database has.
+        /// Its UUID, or a local name: the Node's own, or else one only one
+        /// Database has.
         database: String,
         /// A Node, to pause only there.
         node: Option<String>,
     },
     /// Resume a Database's replication, everywhere or on one Node.
     Resume {
-        /// Its UUID, or a local name only one Database has.
+        /// Its UUID, or a local name: the Node's own, or else one only one
+        /// Database has.
         database: String,
         /// A Node, to resume only there.
         node: Option<String>,
     },
     /// Remove a Node's declaration of a Database. Its documents stay.
     Remove {
-        /// Its UUID, or a local name only one Database has.
+        /// Its UUID, or a local name: the Node's own, or else one only one
+        /// Database has.
         database: String,
         /// The Node; this one if none.
         node: Option<String>,
@@ -460,8 +466,8 @@ async fn run_command(
             node: Some(node),
         } => client.pause_replica(&item, &node, false).await,
         Command::Db { action } => match action {
-            DbCommand::Create { name, node } => client
-                .create_database(&api::CreateDatabase { name, node })
+            DbCommand::Create { name, node, id } => client
+                .create_database(&api::CreateDatabase { name, node, id })
                 .await
                 .map(|declared| {
                     println!("Declared database {} as {}.", declared.id, declared.name);

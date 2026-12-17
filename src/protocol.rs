@@ -5,9 +5,9 @@
 //! (ADR-0006) and for their TVs (ADR-0009), and send edits of a Node's
 //! Replicas and Database Declarations to that Node (ADR-0008, ADR-0012).
 //! `GET /node/hello` says which major version of the protocol a Node
-//! speaks; every version keeps its
-//! `protocol` and `heighliner` fields. Every other route sits under
-//! `/node/v<major>/`, and Nodes whose majors differ don't exchange records.
+//! speaks; every version keeps its `protocol` and `heighliner` fields.
+//! Every other route sits under `/node/v<major>/`, and Nodes whose majors
+//! differ don't exchange records.
 //!
 //! The routes are served through [`crate::auth::serve`], so only the
 //! owner's devices can use them.

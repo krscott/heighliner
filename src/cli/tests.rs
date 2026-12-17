@@ -457,6 +457,7 @@ async fn the_cli_declares_databases_through_the_daemon() {
     let create = CreateDatabase {
         name: "brain".into(),
         node: None,
+        id: None,
     };
     let brain = on_nas.create_database(&create).await.unwrap();
     let text = std::fs::read_to_string(&nas_file).unwrap();

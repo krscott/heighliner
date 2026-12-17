@@ -1845,7 +1845,6 @@ fn databases_of(daemon: &Daemon<Fake>, node: &str) -> Vec<(String, String, bool)
 #[tokio::test]
 async fn database_declarations_are_edited_on_the_node_that_declares_them() {
     use crate::api::{AddDatabase, CreateDatabase};
-    use crate::database::DatabaseChange;
     let port = free_port().await;
     let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a = Daemon::open(tailnet("127.0.0.1", &["127.0.0.2"]), a_dir.path(), port)
@@ -1859,6 +1858,7 @@ async fn database_declarations_are_edited_on_the_node_that_declares_them() {
     let create = |name: &str, node: Option<&str>| CreateDatabase {
         name: name.to_owned(),
         node: node.map(str::to_owned),
+        id: None,
     };
     let add = |node: Option<&str>, name: Option<&str>| AddDatabase {
         node: node.map(str::to_owned),
@@ -1963,7 +1963,7 @@ async fn database_declarations_are_edited_on_the_node_that_declares_them() {
         );
     }
     a.api()
-        .edit_database_on(&id, "127.0.0.2", DatabaseChange::Pause(false))
+        .pause_database(&id, "127.0.0.2", false)
         .await
         .unwrap();
     assert_eq!(
@@ -1975,10 +1975,7 @@ async fn database_declarations_are_edited_on_the_node_that_declares_them() {
     // An edit waits for a change to the file to be read.
     let a_text = fs::read_to_string(config_file(a_dir.path())).unwrap();
     fs::write(config_file(a_dir.path()), format!("{a_text}# Changed.\n")).unwrap();
-    let refused = a
-        .api()
-        .edit_database_on("brain", "127.0.0.1", DatabaseChange::Pause(false))
-        .await;
+    let refused = a.api().pause_database("brain", "127.0.0.1", false).await;
     assert!(refused.unwrap_err().1.contains("changed since"));
     settle(&a);
 
@@ -2006,7 +2003,7 @@ async fn database_declarations_are_edited_on_the_node_that_declares_them() {
     );
     // On a named Node, its own local name is unambiguous.
     a.api()
-        .edit_database_on("other", "127.0.0.2", DatabaseChange::Pause(true))
+        .pause_database("other", "127.0.0.2", true)
         .await
         .unwrap();
     assert!(databases_of(&a, "n-127.0.0.2")[1].2);
@@ -2020,28 +2017,19 @@ async fn database_declarations_are_edited_on_the_node_that_declares_them() {
 
     // Removing a declaration takes it out of only that Node's file, and
     // only one that Node has.
-    a.api()
-        .edit_database_on("brain", "127.0.0.2", DatabaseChange::Remove)
-        .await
-        .unwrap();
+    a.api().remove_database("brain", "127.0.0.2").await.unwrap();
     let b_text = fs::read_to_string(config_file(b_dir.path())).unwrap();
     assert!(!b_text.contains(&id), "{b_text}");
     assert_eq!(databases_of(&a, "n-127.0.0.2")[0].0, "other");
     assert_eq!(databases_of(&a, "n-127.0.0.1")[0].0, "brain");
-    let refused = a
-        .api()
-        .edit_database_on(&id, "127.0.0.2", DatabaseChange::Remove)
-        .await;
+    let refused = a.api().remove_database(&id, "127.0.0.2").await;
     let refused = refused.unwrap_err();
     assert!(
         refused.1.contains("doesn't declare database"),
         "{}",
         refused.1
     );
-    a.api()
-        .edit_database_on("brain", "127.0.0.1", DatabaseChange::Remove)
-        .await
-        .unwrap();
+    a.api().remove_database("brain", "127.0.0.1").await.unwrap();
     let a_text = fs::read_to_string(config_file(a_dir.path())).unwrap();
     assert!(
         a_text.starts_with(comment) && !a_text.contains(&id),
@@ -2052,7 +2040,6 @@ async fn database_declarations_are_edited_on_the_node_that_declares_them() {
 #[tokio::test]
 async fn databases_join_by_uuid_under_any_name_and_survive_their_last_declaration() {
     use crate::api::{AddDatabase, CreateDatabase};
-    use crate::database::DatabaseChange;
     let port = free_port().await;
     let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a_net = tailnet("127.0.0.1", &["127.0.0.2"]);
@@ -2073,12 +2060,14 @@ async fn databases_join_by_uuid_under_any_name_and_survive_their_last_declaratio
     let uuid_like = CreateDatabase {
         name: "dd7d9254-577f-44a8-a71c-2b25ec016a71".into(),
         node: None,
+        id: None,
     };
     let refused = a.api().create_database(uuid_like).await.unwrap_err();
     assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{}", refused.1);
     let create = CreateDatabase {
         name: "brain".into(),
         node: None,
+        id: None,
     };
     let brain = a.api().create_database(create).await.unwrap();
     let id = brain.id.to_string();
@@ -2097,26 +2086,27 @@ async fn databases_join_by_uuid_under_any_name_and_survive_their_last_declaratio
         .await
         .unwrap();
     assert!(databases_of(&a, "n-127.0.0.1")[0].2 && databases_of(&a, "n-127.0.0.2")[0].2);
-    a.api()
-        .edit_database_on("notes", "127.0.0.2", DatabaseChange::Remove)
-        .await
-        .unwrap();
+    a.api().remove_database("notes", "127.0.0.2").await.unwrap();
     assert!(databases_of(&a, "n-127.0.0.2").is_empty());
 
-    // Once no Node declares it, its UUID brings it back, given a name.
-    a.api()
-        .edit_database_on(&id, "127.0.0.1", DatabaseChange::Remove)
-        .await
-        .unwrap();
-    let refused = a
-        .api()
-        .add_database(&id, add(None, None))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.0, StatusCode::NOT_FOUND, "{}", refused.1);
+    // Once no Node declares it, its UUID brings it back, as a new
+    // Database, which a UUID still declared can't be.
+    let again = |id: Option<crate::database::DatabaseId>| CreateDatabase {
+        name: "brain".into(),
+        node: None,
+        id,
+    };
+    let refused = a.api().create_database(again(Some(brain.id))).await;
+    assert_eq!(refused.unwrap_err().0, StatusCode::CONFLICT);
+    a.api().remove_database(&id, "127.0.0.1").await.unwrap();
+    // Joining needs a Node that declares it, so a mistyped UUID is refused.
+    for name in [None, Some("brain")] {
+        let refused = a.api().add_database(&id, add(None, name)).await;
+        assert_eq!(refused.unwrap_err().0, StatusCode::NOT_FOUND);
+    }
     let restored = a
         .api()
-        .add_database(&id, add(None, Some("brain")))
+        .create_database(again(Some(brain.id)))
         .await
         .unwrap();
     assert_eq!(restored.id, brain.id);
@@ -2137,7 +2127,7 @@ async fn databases_join_by_uuid_under_any_name_and_survive_their_last_declaratio
     assert!(!databases_of(&a, "n-127.0.0.2")[0].2);
     let refused = a
         .api()
-        .edit_database_on(&id, "n-127.0.0.2", DatabaseChange::Remove)
+        .remove_database(&id, "n-127.0.0.2")
         .await
         .unwrap_err();
     assert_eq!(refused.0, StatusCode::CONFLICT, "{}", refused.1);

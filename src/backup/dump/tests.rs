@@ -25,14 +25,17 @@ async fn place(couch: &CouchDb, local: &str, id: DatabaseId) {
     couch.client.claim(&name(local), id).await.unwrap().unwrap();
 }
 
-/// A dump's header, its leaves, and its end.
-fn read(path: &Path) -> (Value, Vec<String>, Value) {
-    let text = std::fs::read_to_string(path).unwrap();
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    assert!(text.ends_with('\n'));
-    let end = serde_json::from_str(&lines.pop().unwrap()).unwrap();
-    let header = serde_json::from_str(&lines.remove(0)).unwrap();
-    (header, lines, end)
+/// A dump's header and its leaves, read whole.
+fn read(path: &Path) -> (Header, Vec<Box<RawValue>>) {
+    let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+    let mut reader = Reader::new(file).unwrap();
+    let leaves = reader.by_ref().collect::<Result<_, _>>().unwrap();
+    (reader.header, leaves)
+}
+
+/// How many revisions `dump` holds, read whole.
+fn check(dump: &[u8]) -> Result<usize, String> {
+    Reader::new(dump)?.try_fold(0, |n, leaf| leaf.map(|_| n + 1))
 }
 
 /// Every leaf of each of `ids` in `db`, as CouchDB gives them.
@@ -54,25 +57,26 @@ async fn leaves(couch: &CouchDb, db: &str, ids: &[&str]) -> Vec<Value> {
 }
 
 /// Loads dumped `lines` into a new database `db`, as a restore would.
-async fn restore(couch: &CouchDb, header: &Value, lines: &[String], db: &str) {
+async fn restore(couch: &CouchDb, header: &Header, leaves: &[Box<RawValue>], db: &str) {
     couch.send(Method::PUT, &format!("/{db}"), "").await;
-    let limit = header["revs_limit"].to_string();
+    let limit = header.revs_limit.to_string();
     couch
         .send(Method::PUT, &format!("/{db}/_revs_limit"), &limit)
         .await;
     // Joined as text, so that numbers aren't rounded on the way.
-    let body = format!(r#"{{"new_edits":false,"docs":[{}]}}"#, lines.join(","));
+    let leaves: Vec<&str> = leaves.iter().map(|leaf| leaf.get()).collect();
+    let body = format!(r#"{{"new_edits":false,"docs":[{}]}}"#, leaves.join(","));
     let saved = couch
         .send(Method::POST, &format!("/{db}/_bulk_docs"), &body)
         .await;
     assert_eq!(saved, json!([]), "every leaf is taken back");
 }
 
-fn ids(lines: &[String]) -> Vec<String> {
-    let mut ids: Vec<String> = lines
+fn ids(leaves: &[Box<RawValue>]) -> Vec<String> {
+    let mut ids: Vec<String> = leaves
         .iter()
-        .map(|line| {
-            let leaf: Value = serde_json::from_str(line).unwrap();
+        .map(|leaf| {
+            let leaf: Value = serde_json::from_str(leaf.get()).unwrap();
             leaf["_id"].as_str().unwrap().to_owned()
         })
         .collect();
@@ -119,6 +123,8 @@ async fn dumps_every_leaf_as_bulk_docs_takes_it_back() {
     }});
     send(Method::PUT, "att", attached).await;
     send(Method::PUT, "lines", json!({"text": "a\nb\r\n"})).await;
+    // A document's own fields may be those of a dump's end.
+    send(Method::PUT, "end", json!({"end": true, "revisions": 1})).await;
     send(Method::PUT, "_local/checkpoint", json!({"seq": 1})).await;
     // A number JSON can carry but a double can't.
     let big = r#"{"n":12345678901234567890123}"#;
@@ -137,30 +143,52 @@ async fn dumps_every_leaf_as_bulk_docs_takes_it_back() {
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!((mode(&dumps.dir), mode(&path)), (0o700, 0o600));
 
-    let (header, lines, end) = read(&path);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(text.ends_with('\n'));
+    let first: Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(
-        header,
+        first,
         json!({"format": FORMAT, "database": NOTES, "name": "notes", "revs_limit": 1000})
     );
-    assert_eq!(end, json!({"end": true, "revisions": lines.len()}));
+    assert_eq!(lines.last(), Some(&r#"{"end":true,"revisions":8}"#));
+    let (header, dumped) = read(&path);
+    let header_read = Header {
+        database: id(NOTES),
+        name: name("notes"),
+        revs_limit: 1000.try_into().unwrap(),
+    };
+    assert_eq!(header, header_read);
+    // Each leaf is read as the text it was written as.
+    let raw: Vec<&str> = dumped.iter().map(|leaf| leaf.get()).collect();
+    assert_eq!(raw, lines[1..lines.len() - 1]);
     // Local documents aren't replicated, and aren't dumped.
     assert_eq!(
-        ids(&lines),
-        ["_design/app", "att", "big", "c", "c", "gone", "lines"]
+        ids(&dumped),
+        [
+            "_design/app",
+            "att",
+            "big",
+            "c",
+            "c",
+            "end",
+            "gone",
+            "lines"
+        ]
     );
     assert!(
-        lines
+        dumped
             .iter()
-            .any(|line| line.contains("12345678901234567890123"))
+            .any(|leaf| leaf.get().contains("12345678901234567890123"))
     );
 
-    restore(&couch, &header, &lines, "restored").await;
-    let all = ["_design/app", "att", "big", "c", "gone", "lines"];
+    restore(&couch, &header, &dumped, "restored").await;
+    let all = ["_design/app", "att", "big", "c", "end", "gone", "lines"];
     let (original, restored) = (
         leaves(&couch, "notes", &all).await,
         leaves(&couch, "restored", &all).await,
     );
-    assert_eq!(original.len(), 7, "{original:#?}");
+    assert_eq!(original.len(), 8, "{original:#?}");
     assert_eq!(restored, original);
     let deleted: Vec<&Value> = restored
         .iter()
@@ -291,8 +319,7 @@ async fn dumps_each_document_whole_while_it_is_written() {
     let _dumps = dumped.unwrap();
     assert!(during > 0, "the database was written during the dump");
 
-    let (header, lines, end) = read(&dir.path().join("dumps/notes.ndjson"));
-    assert_eq!(end["revisions"], lines.len());
+    let (header, lines) = read(&dir.path().join("dumps/notes.ndjson"));
     // Each document once, as one read found it; those there before, all.
     let ids = ids(&lines);
     let mut once = ids.clone();
@@ -304,7 +331,7 @@ async fn dumps_each_document_whole_while_it_is_written() {
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let mut dumped: Vec<Value> = lines
         .iter()
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|leaf| serde_json::from_str(leaf.get()).unwrap())
         .collect();
     dumped.sort_by_key(|leaf: &Value| (leaf["_id"].to_string(), leaf["_rev"].to_string()));
     for (ids, dumped) in ids.chunks(500).zip(dumped.chunks(500)) {
@@ -332,7 +359,7 @@ async fn splits_reads_too_large_for_one_response() {
     let _dumps = stage(&couch.client, &notes, dir.path().join("dumps"))
         .await
         .unwrap();
-    let (_, lines, _) = read(&dir.path().join("dumps/notes.ndjson"));
+    let (_, lines) = read(&dir.path().join("dumps/notes.ndjson"));
     assert_eq!(ids(&lines), ["a", "b", "c"]);
 
     // One alone too large fails, naming it.
@@ -346,4 +373,130 @@ async fn splits_reads_too_large_for_one_response() {
         error,
         "can't dump the database notes: the document \"huge\", with its attachments, is too large to read: local CouchDB response is over 64 MiB"
     );
+}
+
+#[tokio::test]
+async fn reads_only_a_whole_dump() {
+    let couch = CouchDb::start().await;
+    place(&couch, "notes", id(NOTES)).await;
+    for (doc, body) in [("a", r#"{"secret":"hunter2"}"#), ("b", "{}")] {
+        couch
+            .send(Method::PUT, &format!("/notes/{doc}"), body)
+            .await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let notes = [(name("notes"), id(NOTES))];
+    let _dumps = stage(&couch.client, &notes, dir.path().join("dumps"))
+        .await
+        .unwrap();
+    let dump = std::fs::read(dir.path().join("dumps/notes.ndjson")).unwrap();
+    assert_eq!(check(&dump), Ok(2));
+    let text = String::from_utf8(dump.clone()).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let joined = |lines: &[&str]| {
+        lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>()
+    };
+
+    // No dump cut short reads as whole, and none says what it holds.
+    for cut in 0..dump.len() {
+        let error = check(&dump[..cut]).unwrap_err();
+        assert!(!error.contains("hunter2"), "cut at byte {cut}: {error}");
+    }
+    let cut_short = [
+        (0, "it's empty"),
+        (
+            lines[0].len() + 1,
+            "it was cut short: line 2 should be a revision or its end",
+        ),
+        (dump.len() - 1, "it was cut short in line 4"),
+    ];
+    for (cut, error) in cut_short {
+        assert_eq!(check(&dump[..cut]), Err(error.into()));
+    }
+
+    let mut without_leaf = lines.clone();
+    without_leaf.remove(1);
+    let mut miscounted = lines.clone();
+    miscounted[3] = r#"{"end":true,"revisions":3}"#;
+    let mut garbled = lines.clone();
+    let garbled_leaf = lines[1].replacen(':', "", 1);
+    garbled[1] = &garbled_leaf;
+    // A line that is JSON, but not a revision: no history.
+    let mut leaf: Value = serde_json::from_str(lines[1]).unwrap();
+    leaf.as_object_mut().unwrap().remove("_revisions");
+    let historyless = leaf.to_string();
+    let mut not_revision = lines.clone();
+    not_revision[1] = &historyless;
+    let mut not_ended = lines.clone();
+    not_ended[3] = r#"{"end":false,"revisions":2}"#;
+    let corrupt = [
+        (
+            without_leaf,
+            "its end counts 2 revisions, but 1 come before it",
+        ),
+        (
+            miscounted,
+            "its end counts 3 revisions, but 2 come before it",
+        ),
+        (garbled, "line 2 isn't JSON"),
+        (not_revision, "line 2 isn't a document revision"),
+        (not_ended, "line 4 isn't a document revision"),
+    ];
+    for (lines, error) in corrupt {
+        assert_eq!(check(joined(&lines).as_bytes()), Err(error.into()));
+    }
+    let followed = [format!("{text}{}\n", lines[1]), format!("{text}\n")];
+    for followed in followed {
+        assert_eq!(
+            check(followed.as_bytes()),
+            Err("line 5 follows its end".into())
+        );
+    }
+
+    let header = |header: &str| {
+        let mut lines = lines.clone();
+        lines[0] = header;
+        check(joined(&lines).as_bytes())
+    };
+    let headers = [
+        (lines[1], "line 1 isn't a heighliner-couchdb-dump/1 header".to_owned()),
+        (
+            r#"{"format":"heighliner-couchdb-dump/2"}"#,
+            "line 1 is in heighliner-couchdb-dump/2, which this version can't read".to_owned(),
+        ),
+        (
+            &lines[0].replace("1000", "0"),
+            "line 1 is a heighliner-couchdb-dump/1 header, but invalid value: integer `0`, expected a nonzero u64".to_owned(),
+        ),
+        (
+            &lines[0].replace(NOTES, "nope"),
+            "line 1 is a heighliner-couchdb-dump/1 header, but invalid database ID \"nope\": must be a UUID".to_owned(),
+        ),
+    ];
+    for (line, error) in headers {
+        assert_eq!(header(line), Err(error));
+    }
+}
+
+#[test]
+fn reads_lines_as_long_as_a_response_and_no_longer() {
+    let header =
+        format!(r#"{{"format":"{FORMAT}","database":"{NOTES}","name":"notes","revs_limit":1}}"#);
+    let start = r#"{"_id":"a","_rev":"1-a","_revisions":{"start":1,"ids":["a"]},"pad":""#;
+    let mut longest = format!("{header}\n{start}");
+    longest.extend(std::iter::repeat_n('x', LINE - start.len() - 2));
+    longest.push_str("\"}\n{\"end\":true,\"revisions\":1}\n");
+    assert_eq!(check(longest.as_bytes()), Ok(1));
+
+    // Read no further than a line can go.
+    let longer = std::io::Cursor::new(format!("{header}\n{{")).chain(std::io::repeat(b' '));
+    let error = Reader::new(std::io::BufReader::new(longer))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error, "line 2 is over 64 MiB, longer than a dump's lines");
 }

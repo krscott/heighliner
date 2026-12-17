@@ -51,7 +51,7 @@ pub fn url(target: &str) -> String {
 pub async fn restore(couchdb: &Client, path: &Path, target: &str) -> Result<Restored, String> {
     let mut file = File::open(path).map_err(|error| format!("can't read it: {error}"))?;
     file.rewind()
-        .map_err(|error| format!("it must be a file, which is read twice: {error}"))?;
+        .map_err(|error| format!("it must be a file, which is read more than once: {error}"))?;
     let mut reader = Reader::new(BufReader::new(&file))?;
     let revisions = reader.by_ref().try_fold(0, |n, r| r.map(|_| n + 1))?;
     let header = reader.header;
@@ -190,7 +190,7 @@ async fn load(
             error.filter(code).unwrap_or_else(|| "refused".into()),
         );
     }
-    // What it holds is checked too, as it may not say what it didn't take.
+    // So that success means it holds every revision, whatever it listed.
     let mut revs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (id, rev) in lines.keys() {
         revs.entry(id).or_default().push(rev);

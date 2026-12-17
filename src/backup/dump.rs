@@ -219,15 +219,17 @@ pub struct Header {
 struct Revision<'a> {
     _id: String,
     _rev: String,
-    /// Its history, which CouchDB checks as it takes it back.
+    /// Its history, which must end in it.
     #[serde(borrow, rename = "_revisions")]
     history: &'a RawValue,
 }
 
-/// A revision's history, newest first.
+/// A revision's history, newest first. CouchDB's generations have no
+/// upper bound, so `start` is compared as written.
 #[derive(Deserialize)]
-struct History {
-    start: u64,
+struct History<'a> {
+    #[serde(borrow)]
+    start: &'a RawValue,
     ids: Vec<String>,
 }
 
@@ -237,7 +239,7 @@ impl Revision<'_> {
     fn whole(&self) -> bool {
         object::<History>(self.history.get()).is_some_and(|History { start, ids }| {
             ids.first()
-                .is_some_and(|id| self._rev == format!("{start}-{id}"))
+                .is_some_and(|id| self._rev == format!("{}-{id}", start.get()))
         })
     }
 }

@@ -664,8 +664,8 @@ through the Receiver.
 
 A Database's dump is restored for inspection into a new database of a Node's
 local CouchDB, leaving the Database itself alone. Dump it to a private file
-(`restic ls` lists the dumps), then load it on that Node, not with `--on`,
-with the local CouchDB's administrator credential:
+(`restic ls` lists the dumps), then load it on any Node that runs the local
+CouchDB, not with `--on`, with its administrator credential:
 
 ```sh
 dump=$(mktemp)
@@ -678,17 +678,17 @@ rm "$dump"
 ```
 
 It reads the whole dump first, and makes nothing if it's cut short or isn't a
-dump, or is a pipe, which it can't read twice. Then it makes a database named
-`heighliner-restore$<time>-<random>`, which no Database can be declared under,
-so the daemon never replicates it, backs it up or lets a Database Client reach
-it, and only the local CouchDB's administrators can read it. It loads every
-revision as it was dumped, with as much of its history as the dump's
-`_revs_limit` keeps, and design documents last, so that their validation
-doesn't refuse the others. It prints the database's URL, and fails if the local
-CouchDB doesn't then hold every revision, naming the first line it didn't take;
-the new database then holds only part of the dump. Read it, keeping the
-password out of command lines, and once done delete it the same way, with
-`-X DELETE` on its URL:
+dump, or is a pipe, which it can't read more than once. Then it makes a database
+named `heighliner-restore$<time>-<random>`, which no Database can be declared
+under, so the daemon never replicates it, backs it up or lets a Database Client
+reach it, and only the local CouchDB's administrators can read it. It loads
+every revision as it was dumped, with as much of its history as the dump's
+`_revs_limit` keeps, and design documents last, so that their validation doesn't
+refuse the others. It prints the database's URL, and fails if the local CouchDB
+doesn't then hold every revision, naming the first line it didn't take; the new
+database then holds only part of the dump. Read it, keeping the password out of
+command lines, and once done delete it the same way, with `-X DELETE` on its
+URL:
 
 ```sh
 sudo sh -c '(printf "user = heighliner:"; cat /var/lib/heighliner-couchdb-password/password) |
@@ -696,7 +696,7 @@ sudo sh -c '(printf "user = heighliner:"; cat /var/lib/heighliner-couchdb-passwo
 ```
 
 `_all_docs` leaves out deleted documents. `/<document ID>?revs=true&open_revs=all`
-on its URL, with `-H 'Accept: application/json'`, gives every leaf of a
+on its URL, with `-H "Accept: application/json"`, gives every leaf of a
 document, deleted ones included.
 Heighliner copies nothing back into the Database; that is up to you or its
 application.

@@ -511,7 +511,12 @@ async fn restores_a_stale_dump_apart_from_the_live_database() {
     place(&couch, "notes", notes).await;
     couch.send(Method::PUT, "/notes/_revs_limit", "7").await;
     let a = couch.send(Method::PUT, "/notes/a", r#"{"v":"old"}"#).await;
-    let b = couch.send(Method::PUT, "/notes/b", r#"{"v":"old"}"#).await;
+    let mut b = couch.send(Method::PUT, "/notes/b", r#"{"v":"old"}"#).await;
+    // More edits than its _revs_limit keeps the history of.
+    for _ in 0..8 {
+        let edit = json!({"_rev": b["rev"], "v": "old"}).to_string();
+        b = couch.send(Method::PUT, "/notes/b", &edit).await;
+    }
     // An application's account and the replication account read it.
     const APP: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     let app = couch.client.clone().with_account("app=notes", APP);
@@ -682,6 +687,11 @@ fn reads_lines_as_long_as_a_response_and_no_longer() {
     longest.extend(std::iter::repeat_n('x', LINE - start.len() - 2));
     longest.push_str("\"}\n{\"end\":true,\"revisions\":1}\n");
     assert_eq!(check(longest.as_bytes()), Ok(1));
+
+    // Generations have no upper bound in CouchDB.
+    let huge = r#"{"_id":"a","_rev":"99999999999999999999999-a","_revisions":{"start":99999999999999999999999,"ids":["a"]}}"#;
+    let dump = format!("{header}\n{huge}\n{{\"end\":true,\"revisions\":1}}\n");
+    assert_eq!(check(dump.as_bytes()), Ok(1));
 
     // Read no further than a line can go.
     let longer = std::io::Cursor::new(format!("{header}\n{{")).chain(std::io::repeat(b' '));

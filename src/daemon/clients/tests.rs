@@ -92,13 +92,19 @@ async fn clients_reach_only_the_database_declared_and_verified_under_their_name(
         assert_eq!(placement.take_writes(), Vec::<String>::new());
     }
     // A password that stopped working, as a new one would, is set again.
+    // Its new holder, such as another Unix user, doesn't inherit the old
+    // one's role while the declarations are unknown.
     set_password(&placement, "app", "changed");
     round(&placement, None).await.unwrap();
     let account = "PUT /_users/org.couchdb.user:heighliner-client-app";
     assert_eq!(placement.take_writes(), [account]);
+    let app = user(&placement, "app").unwrap();
+    assert_eq!(app["derived_key"], json!(format!("hash:{APP}")));
+    assert_eq!(app["roles"], json!([]));
+    round(&placement, Some(&declared)).await.unwrap();
     assert_eq!(
-        user(&placement, "app").unwrap()["derived_key"],
-        json!(format!("hash:{APP}"))
+        roles(&placement, "app"),
+        json!([format!("heighliner-database:notes:{U}")])
     );
 }
 
@@ -228,16 +234,9 @@ async fn a_failed_admission_does_not_hold_up_accounts() {
 
 #[tokio::test]
 async fn unknown_declarations_keep_only_roles_for_the_clients_database() {
-    let placement = placement(&[
-        ("app=notes", APP),
-        ("new=notes", IDLE),
-        ("moved=notes", HELD),
-    ])
-    .await;
+    let placement = placement(&[("app=notes", APP), ("new=notes", IDLE)]).await;
     let declared = config(&[("a", &[("notes", U, false), ("todo", V, false)])]);
     round(&placement, Some(&declared)).await.unwrap();
-    // Another Unix user got a new password for this client.
-    set_password(&placement, "moved", "the previous user's");
     let id = "org.couchdb.user:heighliner-client-new";
     placement.couch.lock().unwrap().users.remove(id);
     // The client moved from todo to notes while the daemon was stopped.
@@ -255,15 +254,9 @@ async fn unknown_declarations_keep_only_roles_for_the_clients_database() {
         json!([format!("heighliner-database:notes:{U}")])
     );
     assert!(user(&placement, "new").is_none());
-    // A new holder doesn't inherit the old one's roles.
-    let moved = user(&placement, "moved").unwrap();
-    assert_eq!(moved["derived_key"], json!(format!("hash:{HELD}")));
-    assert_eq!(moved["roles"], json!([]));
     round(&placement, Some(&declared)).await.unwrap();
-    for client in ["new", "moved"] {
-        assert_eq!(
-            roles(&placement, client),
-            json!([format!("heighliner-database:notes:{U}")])
-        );
-    }
+    assert_eq!(
+        roles(&placement, "new"),
+        json!([format!("heighliner-database:notes:{U}")])
+    );
 }

@@ -14,8 +14,8 @@
 //! The accounts of clients that are no longer configured are deleted.
 //! While this Node's declarations are unknown, as at startup before the
 //! first pull round, accounts keep only the roles they have for their
-//! client's Database, and an account whose password changes, as for a new
-//! Unix user, keeps none.
+//! client's Database, and an account whose password no longer works, as
+//! for a new Unix user, keeps none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -30,9 +30,9 @@ use super::placement::Claimed;
 /// account its password and the role this Node's declarations in `config`
 /// name. When `config` is None, as before the first pull round, or its
 /// declarations can't be read, an account keeps only the roles it has for
-/// its client's Database, or none if its password changes, and a missing
-/// one waits. Logs each failure, and
-/// returns the first once everything is tried.
+/// its client's Database, or none if its password no longer works, and a
+/// missing one waits. Logs each failure, and returns the first once
+/// everything is tried.
 pub(crate) async fn reconcile(
     couchdb: &Client,
     me: &NodeId,

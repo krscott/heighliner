@@ -127,9 +127,10 @@ Database, or holds documents heighliner didn't place there, the account
 reaches nothing. Documents stay either way. Giving a client another user gives
 it a new password, and removing a client deletes its account, once the daemon
 is running. That stops new requests; one already open, such as a continuous
-`_changes` feed, runs until it closes or CouchDB restarts. Accounts named `heighliner-client-*` are heighliner's: it deletes
-any that no client configures. A Database whose `_security` lists no members is
-open to every account, so keep its members.
+`_changes` feed, runs until it closes or CouchDB restarts. Accounts named
+`heighliner-client-*` are heighliner's: it deletes any that no client
+configures. A Database whose `_security` lists no members is open to every
+account, so keep its members.
 
 ## Tailscale setup
 

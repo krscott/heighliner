@@ -54,8 +54,8 @@ pub(crate) fn member_role_prefix(name: &DatabaseName) -> String {
 pub enum Roles {
     Exactly(Vec<String>),
     /// Only the roles it has that start with this, while which of them
-    /// it should have is unknown, and none if its password changes. A
-    /// missing account isn't created.
+    /// it should have is unknown, and none if its password no longer
+    /// works. A missing account isn't created.
     Within(String),
 }
 

@@ -261,11 +261,11 @@ async fn join_database<T: LocalApi + Clone>(
         api.add_database(&id.to_string(), add)
             .await
             .map_err(|Refusal(code, message)| match code {
-                // The page offered it, but no Node declares it any more.
+                // No Node declares it any more.
                 StatusCode::NOT_FOUND => Refusal(
                     code,
                     format!(
-                        "no Node declares database {id} any more; choose another from the Data page"
+                        "no Node declares database {id} any more; reload the Data page to see which can be joined"
                     ),
                 ),
                 _ => Refusal(code, message),
@@ -282,7 +282,10 @@ fn holds_databases<T>(api: &Api<T>) -> Result<(), Refusal> {
         Some(_) => Ok(()),
         None => Err(Refusal(
             StatusCode::CONFLICT,
-            "this Node doesn't run its local CouchDB, so it can't hold Databases; run the daemon with --databases (services.heighliner.databases.enable on NixOS)".to_owned(),
+            format!(
+                "this Node doesn't run its local CouchDB, so it can't hold Databases; {}",
+                crate::daemon::api::ENABLE_DATABASES
+            ),
         )),
     }
 }

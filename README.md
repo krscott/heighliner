@@ -216,13 +216,13 @@ Versions and Data Conflicts: removing a Replica or untracking an Item leaves its
 files in place, and `sync` refuses a path that already holds files unless you
 pass `--adopt`.
 
-The web UI does everything the CLI does except `db pause`, `db remove` and
-declaring Databases on other Nodes. Open it from any of your
-devices, including a phone, at `http://<node>.<tailnet>.ts.net:7130/` or the Node's
-Tailscale IP. The short MagicDNS name isn't accepted. Open Apps to find Home,
-Data, Peripherals, KB/M (Remote Input) and TV Remote. Home shows the Nodes
-and anything needing your attention. Data lists Items, Backups, the Node's
-Databases and Data Conflicts.
+Open the web UI from any of your devices, including a phone, at
+`http://<node>.<tailnet>.ts.net:7130/` or the Node's Tailscale IP. The short
+MagicDNS name isn't accepted. Open Apps to find Home, Data, Peripherals, KB/M
+(Remote Input) and TV Remote. Home shows the Nodes and anything needing your
+attention. Data lists Items, Backups, the Node's Databases and Data Conflicts.
+The Data page lets you create or join a Database on the Node serving it. Use
+`heighliner db` for the other Database operations.
 
 To install Heighliner on a phone, choose a Node that stays online. Enable
 [MagicDNS and HTTPS certificates](https://tailscale.com/docs/how-to/set-up-https-certificates)

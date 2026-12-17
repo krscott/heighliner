@@ -2137,7 +2137,7 @@ async fn databases_are_created_and_joined_on_the_data_page() {
             "00000000-0000-4000-8000-000000000000",
             "",
             StatusCode::NOT_FOUND,
-            "any more; choose another from the Data page",
+            "any more; reload the Data page",
         ),
         (
             &notes.to_string(),

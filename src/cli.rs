@@ -615,10 +615,8 @@ pub fn format_status(status: &Status) -> String {
 /// The answering Node's Databases: how each is placed, each pull, and the
 /// documents whose conflicts its applications haven't resolved.
 fn format_databases(status: &Status, out: &mut String) {
-    use api::{Placement, PullState};
+    use api::{DocumentConflicts, Placement, PullState};
 
-    /// Of the conflicted documents the API lists, how many to show.
-    const SHOWN: usize = 10;
     let count = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     if !status.databases.is_empty() {
         out.push_str("Databases:\n");
@@ -700,7 +698,7 @@ fn format_databases(status: &Status, out: &mut String) {
             "    {} with conflicts:\n",
             count(total, "document", "documents")
         ));
-        for doc in conflicts.documents.iter().take(SHOWN) {
+        for doc in conflicts.documents.iter().take(DocumentConflicts::SHOWN) {
             out.push_str(&format!(
                 "      {} ({} revisions, since {})\n",
                 quoted(&doc.id),
@@ -710,7 +708,7 @@ fn format_databases(status: &Status, out: &mut String) {
         }
         let more = conflicts
             .count
-            .saturating_sub(conflicts.documents.len().min(SHOWN));
+            .saturating_sub(conflicts.documents.len().min(DocumentConflicts::SHOWN));
         if more > 0 {
             out.push_str(&format!("      and {more} more\n"));
         }
@@ -719,7 +717,7 @@ fn format_databases(status: &Status, out: &mut String) {
 
 /// `text` from any Node's writes, quoted unless it is plain, so that it
 /// can't break or reorder the line it is printed in.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     // Debug escapes control, format (such as bidi) and other unprintable
     // characters, and quotes.
     let escaped = format!("{text:?}");

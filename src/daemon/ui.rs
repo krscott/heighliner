@@ -19,8 +19,9 @@ use maud::{DOCTYPE, Markup, html};
 use self::bar::{App, Here, Place};
 use super::api::Api;
 use crate::api::{
-    self, BackupStatus, DestinationStatus, ItemStatus, NodeStatus, Peripheral, Peripherals, Reach,
-    ReplicaStatus, Replication, Status,
+    self, BackupStatus, DatabaseStatus, DestinationStatus, DocumentConflicts, ItemStatus,
+    NodeStatus, Peripheral, Peripherals, Placement, PullState, PullStatus, Reach, ReplicaStatus,
+    Replication, Status,
 };
 use crate::bluetooth;
 use crate::hlc::Timestamp;
@@ -589,6 +590,123 @@ fn backup_card(now: Timestamp, status: &Status, backup: &BackupStatus) -> Markup
     }
 }
 
+/// `n` things, as `one` or `many` of them.
+fn count(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A pull's state, as a badge with what it means, and whether its source
+/// is offline. A pull caught up says nothing of the Database's other
+/// copies.
+fn pull_state(status: &Status, pull: &PullStatus) -> Markup {
+    html! {
+        @match pull.state {
+            state if state.caught_up() => span.badge.good { "caught up" },
+            PullState::Running { pending, write_failures } => {
+                span.badge.busy { "running" } " "
+                @match pending {
+                    Some(0) => "every change read",
+                    Some(pending) => { (count(pending, "change", "changes")) " to read" }
+                    None => span.note { "progress unknown" },
+                }
+                @if write_failures > 0 {
+                    " " span.badge.bad { (count(write_failures, "document", "documents")) " not written" }
+                    " " span.note { "since the pull began" }
+                }
+            }
+            PullState::Paused => span.badge.idle { "paused" },
+            PullState::Missing => span.badge.warn { "no job" },
+            PullState::Starting => span.badge.busy { "starting" },
+            PullState::Retrying { errors } => {
+                span.badge.bad { "failing" }
+                @if errors > 0 { " " (count(errors, "error", "errors")) " in a row" }
+            }
+            PullState::Stopped => { span.badge.bad { "stopped" } " " span.note { "by CouchDB" } }
+            PullState::Unknown => span.badge.unknown { "unknown" },
+        }
+        @if status.offline(&pull.source) { " " span.note { "source offline" } }
+    }
+}
+
+/// A Database's documents with unresolved conflicts, which its
+/// applications resolve, naming only their IDs. When each was first seen
+/// isn't shown, since that restarts with the daemon.
+fn document_conflicts(conflicts: Option<&DocumentConflicts>) -> Markup {
+    html! {
+        @match conflicts {
+            None => p { span.badge.unknown { "conflicts unknown" } },
+            Some(conflicts) if conflicts.count == 0 => {},
+            Some(conflicts) => {
+                p {
+                    span.badge.warn {
+                        (count(conflicts.count as u64, "document", "documents")) " with conflicts"
+                    }
+                    " " span.note { "for its applications to resolve" }
+                }
+                ul.replicas {
+                    @for doc in conflicts.documents.iter().take(DocumentConflicts::SHOWN) {
+                        li {
+                            code { (crate::cli::quoted(&doc.id)) } " "
+                            span.note { (doc.revisions) " revisions" }
+                        }
+                    }
+                }
+                @let shown = conflicts.documents.len().min(DocumentConflicts::SHOWN);
+                @if conflicts.count > shown {
+                    p.note { "and " (conflicts.count - shown) " more" }
+                }
+            }
+        }
+    }
+}
+
+/// A Database this Node declares: how its local name holds it, each pull
+/// into it and its conflicts, as last checked.
+fn database_card(now: Timestamp, status: &Status, database: &DatabaseStatus) -> Markup {
+    html! {
+        li.card {
+            p.title {
+                (database.name)
+                @if database.paused { " " span.badge.idle { "paused" } }
+            }
+            p.note { "UUID " code { (database.id) } }
+            @match &database.checked {
+                None => p { span.badge.unknown { "not checked yet" } },
+                Some(checked) => {
+                    @match checked.placement {
+                        Placement::Placed => {},
+                        Placement::HoldsOther { id } => p {
+                            span.badge.bad { "not placed" } " "
+                            (database.name) " holds Database " code { (id) }
+                        },
+                        Placement::Unmarked => p {
+                            span.badge.bad { "not placed" } " "
+                            (database.name) " holds documents heighliner didn't place there"
+                        },
+                        Placement::Unknown => p { span.badge.unknown { "placement unknown" } },
+                    }
+                    @if checked.pulls.is_empty() {
+                        p.note { "No other Node declares it" }
+                    } @else {
+                        ul.replicas {
+                            @for pull in &checked.pulls {
+                                li {
+                                    "from "
+                                    (pull.source_name.clone().unwrap_or_else(|| node_name(status, &pull.source)))
+                                    @if status.departed(&pull.source) { " " span.badge.idle { "departed" } }
+                                    " " (pull_state(status, pull))
+                                }
+                            }
+                        }
+                    }
+                    (document_conflicts(checked.conflicts.as_ref()))
+                    p.note { "Checked " (time_ago(now, checked.at)) }
+                }
+            }
+        }
+    }
+}
+
 fn replication(now: Timestamp, replication: &Replication) -> Markup {
     html! {
         @match replication {
@@ -788,7 +906,8 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     page(status, &api.here(), place, "Fleet", StatusCode::OK, main)
 }
 
-/// The Data app's page: its alerts, the Items and the Backups.
+/// The Data app's page: its alerts, the Items, the Backups and this
+/// Node's Databases.
 async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
     let status = &status;
@@ -832,6 +951,14 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                 h2 { "Backups" }
                 ul.cards {
                     @for backup in &status.backups { (backup_card(now, status, backup)) }
+                }
+            }
+        }
+        @if !status.databases.is_empty() {
+            section #databases {
+                h2 { "Databases on " (node_name(status, &status.node)) }
+                ul.cards {
+                    @for database in &status.databases { (database_card(now, status, database)) }
                 }
             }
         }

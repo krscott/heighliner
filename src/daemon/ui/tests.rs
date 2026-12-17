@@ -1914,3 +1914,261 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn data_shows_databases_only_when_this_node_declares_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = daemon(dir.path()).await;
+    let (_, _, body) = get_page(&daemon, ITEMS).await;
+    assert!(!body.contains("id=\"databases\""), "{body}");
+    // Without its local CouchDB, a Node that declares Databases says so on
+    // Home rather than list them as if known.
+    let declared = crate::config_file::Declared {
+        databases: [(
+            crate::database::DatabaseName::new("notes".to_owned()).unwrap(),
+            crate::database::DatabaseDeclaration {
+                id: crate::database::DatabaseId::generate(),
+                paused: false,
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    daemon
+        .db()
+        .lock()
+        .unwrap()
+        .declare(Timestamp::now(), &declared);
+    let (_, _, body) = get_page(&daemon, ITEMS).await;
+    assert!(!body.contains("id=\"databases\""), "{body}");
+    let (_, _, home) = get_page(&daemon, "/").await;
+    assert!(home.contains("doesn't run its local CouchDB"), "{home}");
+    // With it, the page lists them from the last check without asking
+    // CouchDB, here one that can't be reached.
+    let couchdb = crate::couchdb::Client::at(
+        std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+        crate::couchdb::test_instance::PASSWORD,
+    );
+    let daemon = daemon.with_databases(couchdb);
+    let (code, _, body) = get_page(&daemon, ITEMS).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(
+        body.contains("<section id=\"databases\"><h2>Databases on laptop</h2>"),
+        "{body}"
+    );
+    assert!(body.contains(">not checked yet<"), "{body}");
+}
+
+#[test]
+fn database_cards_say_how_each_pull_and_conflict_stands() {
+    use crate::api::{ConflictedDocument, DatabaseCheck};
+    let now = Timestamp::from_millis(10 * 86_400_000);
+    let node = |id: &str, name: &str, offline, departed, reach| crate::api::NodeStatus {
+        node: crate::model::NodeId::new(id).unwrap(),
+        name: Some(name.to_owned()),
+        ip: None,
+        departed,
+        offline,
+        reach,
+    };
+    let live = Reach::Live { read_at: now };
+    let status = Status {
+        node: crate::model::NodeId::new("n-laptop").unwrap(),
+        nodes: vec![
+            node("n-laptop", "laptop", false, false, Reach::Here),
+            node("n-nas", "nas", false, false, live.clone()),
+            node("n-phone", "phone", true, false, live.clone()),
+            node("n-old", "old", false, true, live),
+        ],
+        items: Vec::new(),
+        backups: Vec::new(),
+        databases: Vec::new(),
+        problems: Vec::new(),
+    };
+    let pull = |source: &str, state| PullStatus {
+        source: crate::model::NodeId::new(source).unwrap(),
+        source_name: None,
+        state,
+    };
+    let id: crate::database::DatabaseId = "4f0c2b1e-8a3d-4c5e-9f6a-7b8c9d0e1f2a".parse().unwrap();
+    let other: crate::database::DatabaseId =
+        "11111111-2222-4333-8444-555555555555".parse().unwrap();
+    let card = |database: &DatabaseStatus| database_card(now, &status, database).into_string();
+    let doc = |id: &str| ConflictedDocument {
+        id: id.to_owned(),
+        revisions: 2,
+        first_seen: Timestamp::from_millis(now.as_millis() - 120_000),
+    };
+    let mut documents = vec![doc("<b>x</b>"), doc("rtl\u{202e}gpj.exe"), doc("two words")];
+    documents.extend((0..8).map(|n| doc(&format!("doc-{n}"))));
+    let mut database = DatabaseStatus {
+        name: crate::database::DatabaseName::new("notes".to_owned()).unwrap(),
+        id,
+        paused: false,
+        checked: Some(DatabaseCheck {
+            at: Timestamp::from_millis(now.as_millis() - 180_000),
+            placement: Placement::Placed,
+            pulls: vec![
+                pull(
+                    "n-nas",
+                    PullState::Running {
+                        pending: Some(0),
+                        write_failures: 0,
+                    },
+                ),
+                pull(
+                    "n-phone",
+                    PullState::Running {
+                        pending: Some(3),
+                        write_failures: 0,
+                    },
+                ),
+                pull(
+                    "n-old",
+                    PullState::Running {
+                        pending: Some(0),
+                        write_failures: 2,
+                    },
+                ),
+                pull("n-gone", PullState::Retrying { errors: 4 }),
+            ],
+            conflicts: Some(DocumentConflicts {
+                count: 12,
+                documents,
+            }),
+        }),
+    };
+    let html = card(&database);
+    assert!(html.contains("<p class=\"title\">notes</p>"), "{html}");
+    assert!(html.contains(&format!("<code>{id}</code>")), "{html}");
+    assert!(html.contains("Checked <time"), "{html}");
+    assert!(html.contains("3 min ago"), "{html}");
+    // One pull caught up says so of that pull only.
+    assert_eq!(html.matches(">caught up<").count(), 1, "{html}");
+    assert!(
+        html.contains("from nas <span class=\"badge good\">caught up</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("3 changes to read <span class=\"note\">source offline</span>"),
+        "{html}"
+    );
+    // A pull that read every change but failed to write isn't caught up.
+    assert!(html.contains("from old <span class=\"badge idle\">departed</span> <span class=\"badge busy\">running</span> every change read <span class=\"badge bad\">2 documents not written</span> <span class=\"note\">since the pull began</span></li>"), "{html}");
+    // A source no longer on the tailnet goes by its node ID.
+    assert!(
+        html.contains("from n-gone <span class=\"badge bad\">failing</span> 4 errors in a row"),
+        "{html}"
+    );
+    // Conflicted IDs are escaped, quoted when they could mislead, and bounded.
+    assert!(html.contains("12 documents with conflicts"), "{html}");
+    assert!(html.contains("<code>&lt;b&gt;x&lt;/b&gt;</code>"), "{html}");
+    assert!(
+        html.contains("<code>&quot;rtl\\u{202e}gpj.exe&quot;</code>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<code>&quot;two words&quot;</code>"),
+        "{html}"
+    );
+    assert!(!html.contains('\u{202e}'), "{html}");
+    assert!(
+        html.contains("<code>doc-6</code>") && !html.contains("doc-7"),
+        "{html}"
+    );
+    // When each was first seen restarts with the daemon, so isn't shown.
+    assert!(
+        html.contains("<code>doc-0</code> <span class=\"note\">2 revisions</span></li>"),
+        "{html}"
+    );
+    assert!(html.contains("and 2 more"), "{html}");
+    assert!(
+        !html.contains("paused") && !html.contains("unknown"),
+        "{html}"
+    );
+
+    let checked = database.checked.as_mut().unwrap();
+    checked.placement = Placement::HoldsOther { id: other };
+    checked.pulls = vec![
+        pull(
+            "n-nas",
+            PullState::Running {
+                pending: None,
+                write_failures: 0,
+            },
+        ),
+        pull("n-phone", PullState::Unknown),
+        pull("n-old", PullState::Missing),
+    ];
+    checked.conflicts = None;
+    let html = card(&database);
+    assert!(
+        html.contains(&format!(
+            "<span class=\"badge bad\">not placed</span> notes holds Database <code>{other}</code>"
+        )),
+        "{html}"
+    );
+    assert!(
+        html.contains("running</span> <span class=\"note\">progress unknown</span>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("from phone <span class=\"badge unknown\">unknown</span>"),
+        "{html}"
+    );
+    assert!(html.contains("from old <span class=\"badge idle\">departed</span> <span class=\"badge warn\">no job</span></li>"), "{html}");
+    assert!(html.contains(">conflicts unknown<"), "{html}");
+    assert!(!html.contains("caught up"), "{html}");
+
+    let checked = database.checked.as_mut().unwrap();
+    checked.placement = Placement::Unknown;
+    checked.pulls.clear();
+    checked.conflicts = Some(DocumentConflicts {
+        count: 0,
+        documents: Vec::new(),
+    });
+    let html = card(&database);
+    assert!(html.contains(">placement unknown<"), "{html}");
+    assert!(html.contains("No other Node declares it"), "{html}");
+    assert!(!html.contains("conflicts"), "{html}");
+
+    let checked = database.checked.as_mut().unwrap();
+    checked.placement = Placement::Unmarked;
+    checked.pulls = vec![
+        pull("n-nas", PullState::Paused),
+        pull("n-phone", PullState::Starting),
+        pull("n-old", PullState::Stopped),
+        pull("n-gone", PullState::Retrying { errors: 0 }),
+    ];
+    let html = card(&database);
+    assert!(html.contains("<span class=\"badge bad\">not placed</span> notes holds documents heighliner didn't place there"), "{html}");
+    assert!(
+        html.contains("from nas <span class=\"badge idle\">paused</span></li>"),
+        "{html}"
+    );
+    assert!(html.contains("from phone <span class=\"badge busy\">starting</span> <span class=\"note\">source offline</span></li>"), "{html}");
+    assert!(
+        html.contains(
+            "<span class=\"badge bad\">stopped</span> <span class=\"note\">by CouchDB</span></li>"
+        ),
+        "{html}"
+    );
+    // Failures after running a while aren't counted in a row.
+    assert!(
+        html.contains("from n-gone <span class=\"badge bad\">failing</span></li>"),
+        "{html}"
+    );
+
+    database.paused = true;
+    database.checked = None;
+    let html = card(&database);
+    assert!(
+        html.contains("<span class=\"badge idle\">paused</span>"),
+        "{html}"
+    );
+    assert!(html.contains(">not checked yet<"), "{html}");
+    assert!(
+        !html.contains("Checked") && !html.contains("from "),
+        "{html}"
+    );
+}

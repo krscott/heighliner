@@ -553,6 +553,14 @@ async fn restores_a_stale_dump_apart_from_the_live_database() {
     let refused = restore::restore(&couch.client, &path, "notes").await.err();
     let exists = "the local CouchDB already has a database notes";
     assert_eq!(refused.as_deref(), Some(exists));
+    // Nor is one in a pipe, which can't be read again to load it.
+    let (piped, mut writer) = std::io::pipe().unwrap();
+    std::io::Write::write_all(&mut writer, &dump).unwrap();
+    drop(writer);
+    let piped = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&piped));
+    let refused = restore::restore(&couch.client, Path::new(&piped), &target).await;
+    let refused = refused.err().unwrap();
+    assert!(refused.starts_with("can't read it again"), "{refused}");
     assert_eq!(couch.text("/_all_dbs").await, databases);
 
     let restored = restore::restore(&couch.client, &path, &target)
@@ -637,13 +645,15 @@ async fn restores_design_documents_last_and_says_what_couchdb_refused() {
     let db = restore(&couch, &path).await;
     assert!(held(&db, &["_design/v", "a"]).await);
 
-    // A design document it refuses, and a revision whose history makes it
-    // another, are told apart from what it takes.
+    // A design document it refuses, though the same revision follows as
+    // one it takes, and a revision whose history makes it another, are
+    // told apart from what it takes.
     let secret = r#","secret":"hunter2""#;
     let revisions = [
         revision("_design/bad", "1-d", r#","views":"hunter2""#),
         revision("m", "2-m", secret).replace(r#""start":2"#, r#""start":1"#),
         revision("b", "1-b", secret),
+        revision("_design/bad", "1-d", r#","views":{}"#),
     ];
     dump_of(&path, &revisions);
     let target = restore::target();
@@ -654,7 +664,8 @@ async fn restores_design_documents_last_and_says_what_couchdb_refused() {
     assert_eq!(
         error,
         format!(
-            "the local CouchDB didn't take 2 of its 3 revisions, the first on line 2: invalid_design_doc. The new database {target} holds only part of the dump, if any: read what it holds or delete it, as the README's Restoring a Database says"
+            "the local CouchDB didn't take 2 of its 4 revisions, the first on line 2: invalid_design_doc. The new database {} holds only part of the dump, if any: read what it holds or delete it, as the README's Restoring a Database says",
+            restore::url(&target)
         )
     );
     assert!(held(&crate::http::percent_encode(&target), &["b"]).await);

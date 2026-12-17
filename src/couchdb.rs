@@ -30,7 +30,7 @@ use crate::database::{ClientName, DatabaseClient, DatabaseId, DatabaseName};
 use crate::http;
 use crate::model::NodeId;
 
-const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 15984);
+pub(crate) const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 15984);
 
 /// Where the daemon relays CouchDB's pulls to other Nodes.
 pub const FORWARDER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 15985);

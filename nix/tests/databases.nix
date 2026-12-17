@@ -97,10 +97,11 @@ pkgs.testers.runNixOSTest {
         leaf = '{"_id":"doc","_rev":"1-a","_revisions":{"start":1,"ids":["a"]},"value":12345678901234567890123}'
         lines = [json.dumps(header), leaf, '{"end":true,"revisions":1}']
         dump = "".join(line + "\n" for line in lines)
-        machine.succeed(f"install -m 600 -o alice /dev/null /tmp/dump.ndjson && printf %s {shlex.quote(dump)} >/tmp/dump.ndjson")
+        write = f"umask 077 && printf %s {shlex.quote(dump)} >/tmp/dump.ndjson"
+        machine.succeed(f"runuser -u alice -- sh -c {shlex.quote(write)}")
         machine.succeed("head -c -1 /tmp/dump.ndjson >/tmp/cut.ndjson")
         # As the README says to run it.
-        restore = f"systemd-run --pipe --wait --quiet --collect -p LoadCredential=couchdb-password:{source} heighliner db restore"
+        restore = f"systemd-run --pipe --wait --quiet --collect --same-dir -p LoadCredential=couchdb-password:{source} heighliner db restore"
         before = machine.succeed(f"{admin}/_all_dbs")
         for command, error in [
             (f"{restore} /tmp/cut.ndjson", "it was cut short in line 3"),

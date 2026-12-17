@@ -150,7 +150,7 @@ enum Command {
         node: Option<String>,
     },
     /// Declare, pause, resume or remove the Databases Nodes replicate
-    /// through their local CouchDB.
+    /// through their local CouchDB, or restore a Backup's dump of one.
     Db {
         #[command(subcommand)]
         action: DbCommand,
@@ -429,11 +429,11 @@ async fn restore(dump: &Path) -> Result<(), String> {
         .map_err(|error| format!("can't restore {}: {error}", dump.display()))?;
     let header = restored.header;
     println!(
-        "Restored {} revisions of Database {}, dumped from {}, into the new local CouchDB database {target}, at http://127.0.0.1:15984/{}. Only the local CouchDB's administrators can read it, and it isn't replicated or backed up.",
+        "Restored {} revisions of Database {}, dumped from {}, into the new local CouchDB database {target}, at {}. Only the local CouchDB's administrators can read it, and it isn't replicated or backed up.",
         restored.revisions,
         header.database,
         header.name,
-        target.replace('$', "%24"),
+        restore::url(&target),
     );
     Ok(())
 }

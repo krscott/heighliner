@@ -719,7 +719,7 @@ fn format_databases(status: &Status, out: &mut String) {
 
 /// `text` from any Node's writes, quoted unless it is plain, so that it
 /// can't break or reorder the line it is printed in.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     // Debug escapes control, format (such as bidi) and other unprintable
     // characters, and quotes.
     let escaped = format!("{text:?}");

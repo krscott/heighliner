@@ -108,6 +108,8 @@ since the pull began and retries a document only once it changes again, so such
 a pull isn't shown caught up again; the local CouchDB's log names each document
 it couldn't write. Status shows no document bodies, and heighliner resolves no
 conflicts: an application picks the winner and deletes the other revisions.
+The web UI's Data page shows the same for the Node serving it, naming at most
+10 conflicted documents per Database.
 
 ## Tailscale setup
 
@@ -179,8 +181,8 @@ The web UI does everything the CLI does but `db`. Open it from any of your
 devices, including a phone, at `http://<node>.<tailnet>.ts.net:7130/` or the Node's
 Tailscale IP. The short MagicDNS name isn't accepted. Open Apps to find Home,
 Data, Peripherals, KB/M (Remote Input) and TV Remote. Home shows the Nodes
-and anything needing your attention. Data lists Items, Backups and Data
-Conflicts.
+and anything needing your attention. Data lists Items, Backups, the Node's
+Databases and Data Conflicts.
 
 To install Heighliner on a phone, choose a Node that stays online. Enable
 [MagicDNS and HTTPS certificates](https://tailscale.com/docs/how-to/set-up-https-certificates)

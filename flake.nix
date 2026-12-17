@@ -84,8 +84,8 @@
             shfmt
             shellcheck
             syncthing
-            couchdb3
             restic
+            couchdb3
             restic-rest-server
             bash
           ];

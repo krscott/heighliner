@@ -176,7 +176,7 @@ fn refused(addr: SocketAddr) -> bool {
 }
 
 /// Stops Syncthing's monitor and child, which share `child`'s process group.
-pub(crate) fn kill_group(child: &Child) {
+fn kill_group(child: &Child) {
     let group = format!("-{}", child.id());
     let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
 }

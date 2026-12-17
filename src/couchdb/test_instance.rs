@@ -2,7 +2,7 @@
 //! configures heighliner's.
 
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddrV4;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -13,7 +13,6 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use super::Client;
-use crate::syncthing::test_instance::{free_port, kill_group};
 
 pub(crate) const PASSWORD: &str =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -28,72 +27,91 @@ pub(crate) struct CouchDb {
 impl CouchDb {
     pub(crate) async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let bin = which("couchdb");
-        let prefix = bin.parent().unwrap().parent().unwrap();
-        // Without a node name Erlang runs standalone, as in the module.
-        let args = fs::read_to_string(prefix.join("etc/vm.args")).unwrap();
-        let args: String = args
+        let couchdb = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("couchdb"))
+            .find(|path| path.is_file())
+            .expect("couchdb is on PATH; run the tests in `nix develop`");
+        let release = fs::canonicalize(couchdb).unwrap();
+        let release = release.parent().unwrap().parent().unwrap();
+        // Standalone, as the module runs it, with no Erlang distribution.
+        let mut vm_args: String = fs::read_to_string(release.join("etc/vm.args"))
+            .unwrap()
             .lines()
-            .filter(|line| {
-                !line.trim_start().starts_with("-name") && !line.trim_start().starts_with("-sname")
-            })
+            .filter(|line| !line.trim_start().starts_with("-name"))
             .map(|line| format!("{line}\n"))
             .collect();
-        fs::write(dir.path().join("vm.args"), args).unwrap();
-        let port = free_port();
-        let data = dir.path().join("data");
-        fs::create_dir(&data).unwrap();
-        let ini = format!(
-            "[couchdb]\nsingle_node = true\ndatabase_dir = {data}\nview_index_dir = {data}\n\
-             uuid = 0123456789abcdef0123456789abcdef\n\
-             [smoosh]\nstate_dir = {data}\n[cluster]\nn = 1\n\
-             [chttpd]\nbind_address = 127.0.0.1\nport = {port}\nrequire_valid_user = true\n\
-             [chttpd_auth]\nsecret = 0123456789abcdef\n\
-             [log]\nlevel = warning\n\
-             [admins]\nheighliner = {PASSWORD}\n",
-            data = data.display(),
-        );
-        fs::write(dir.path().join("local.ini"), ini).unwrap();
-        let log_path = dir.path().join("log");
-        let log = fs::File::create(&log_path).unwrap();
-        let child = Command::new(&bin)
-            .env("COUCHDB_ARGS_FILE", dir.path().join("vm.args"))
-            .env(
-                "COUCHDB_INI_FILES",
-                format!(
-                    "{} {}",
-                    prefix.join("etc/default.ini").display(),
-                    dir.path().join("local.ini").display()
-                ),
-            )
+        // Its replicator won't start without CA certificates, which the Nix
+        // build sandbox has only where its cacert input says.
+        if let Some(bundle) = std::env::var_os("NIX_SSL_CERT_FILE") {
+            let bundle = bundle.to_str().unwrap();
+            vm_args.push_str(&format!("-public_key cacerts_path '\"{bundle}\"'\n"));
+        }
+        let path = |name: &str| dir.path().join(name);
+        fs::write(path("vm.args"), vm_args).unwrap();
+        let (data, uri_file) = (path("data"), path("couchdb.uri"));
+        fs::write(
+            path("test.ini"),
+            format!(
+                "[couchdb]\nsingle_node = true\ndatabase_dir = {data}\nview_index_dir = {data}\nuri_file = {uri}\n\
+                 [smoosh]\nstate_dir = {data}\n\
+                 [cluster]\nn = 1\n\
+                 [chttpd]\nbind_address = 127.0.0.1\nport = 0\nrequire_valid_user = true\n\
+                 [log]\nlevel = warning\n\
+                 [admins]\nheighliner = {PASSWORD}\n",
+                data = data.display(),
+                uri = uri_file.display(),
+            ),
+        )
+        .unwrap();
+        let ini: Vec<PathBuf> = vec![release.join("etc/default.ini"), path("test.ini")];
+        let ini: Vec<String> = ini.iter().map(|ini| ini.display().to_string()).collect();
+        let child = Command::new(release.join("bin/couchdb"))
+            .env("COUCHDB_ARGS_FILE", path("vm.args"))
+            .env("COUCHDB_INI_FILES", ini.join(" "))
             .env("HOME", dir.path())
-            .current_dir(dir.path())
-            // CouchDB runs Erlang and JavaScript helpers; a process group
-            // of their own lets Drop stop them all.
+            // Erlang runs helpers; a process group of their own lets Drop
+            // stop them all.
             .process_group(0)
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(path("couchdb.log")).unwrap())
+            .stderr(fs::File::create(path("couchdb.err")).unwrap())
             .spawn()
             .unwrap();
-        let client = Client::at(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), PASSWORD);
-        let couchdb = Self {
-            _dir: dir,
-            child,
-            client,
-        };
+        let mut couchdb = None;
         for _ in 0..300 {
-            // CouchDB creates its system databases after it starts serving.
-            let users = couchdb.request(Method::GET, "/_users", None).await;
-            let jobs = couchdb.request(Method::GET, "/_replicator", None).await;
-            if users.is_ok() && jobs.is_ok() {
-                return couchdb;
+            let uri = fs::read_to_string(&uri_file).unwrap_or_default();
+            let address = uri
+                .trim()
+                .trim_start_matches("http://")
+                .trim_end_matches('/');
+            if let Ok(address) = address.parse::<SocketAddrV4>() {
+                let client = Client::at(address, PASSWORD);
+                // It creates its system databases after it starts serving.
+                let users = client.request(Method::GET, "/_users", None).await;
+                let jobs = client.request(Method::GET, "/_replicator", None).await;
+                if users.is_ok() && jobs.is_ok() {
+                    couchdb = Some(client);
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let log = fs::read_to_string(&log_path).unwrap_or_default();
-        let tail: Vec<&str> = log.lines().rev().take(40).collect();
-        let tail: Vec<&str> = tail.into_iter().rev().collect();
-        panic!("CouchDB didn't start:\n{}", tail.join("\n"));
+        let Some(client) = couchdb else {
+            let mut child = child;
+            kill_group(&child);
+            let _ = child.wait();
+            let log = |name| fs::read_to_string(path(name)).unwrap_or_default();
+            panic!(
+                "CouchDB didn't start:\n{}\n{}",
+                log("couchdb.log"),
+                log("couchdb.err")
+            );
+        };
+        Self {
+            _dir: dir,
+            child,
+            client,
+        }
     }
 
     /// An administrator's request, as an application would make it.
@@ -124,11 +142,11 @@ impl Drop for CouchDb {
     }
 }
 
-fn which(program: &str) -> PathBuf {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
-        .map(|found| fs::canonicalize(found).unwrap())
-        .unwrap_or_else(|| panic!("{program} is on PATH; run the tests in `nix develop`"))
+fn kill_group(child: &Child) {
+    let group = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    if let Some(group) = group {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
 }

@@ -1,4 +1,6 @@
 {
+  cacert,
+  couchdb3,
   lib,
   openssl,
   pkg-config,
@@ -47,17 +49,17 @@ rustPlatform.buildRustPackage {
     sqlite
   ];
 
-  # The Syncthing driver's tests run real Syncthing instances, and the
-  # Backup tests real restic, REST servers and systemd-analyze.
+  # The Syncthing driver's tests run real Syncthing instances, the
+  # Backup tests real restic, REST servers and systemd-analyze, and the
+  # Database health tests a real CouchDB, which needs CA certificates.
   nativeCheckInputs = [
+    cacert
+    couchdb3
     restic
     restic-rest-server
     syncthing
     systemd
   ];
-  # CouchDB's replicator needs the system's CA certificates, which the build
-  # sandbox lacks, so its tests run only in the dev shell.
-  checkFlags = [ "--skip=daemon::placement::health::tests::against_couchdb::" ];
 
   meta = {
     license = lib.licenses.gpl3Plus;

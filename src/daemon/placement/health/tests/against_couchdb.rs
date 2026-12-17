@@ -1,5 +1,4 @@
-//! Against a real CouchDB, which the Nix package's check phase can't
-//! start: its replicator needs the operating system's CA certificates.
+//! Against a real CouchDB.
 
 use std::time::Duration;
 

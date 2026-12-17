@@ -48,6 +48,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import shlex
 
     start_all()
     unit = "heighliner-couchdb.service"
@@ -90,6 +91,33 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(f"{admin}/_up")
         assert json.loads(machine.succeed(f"{admin}/"))["uuid"] == identity
         assert json.loads(machine.succeed(f"{admin}/offline/doc"))["value"] == 42
+
+    with subtest("A dump restores into a new database only administrators read"):
+        header = {"format": "heighliner-couchdb-dump/1", "database": "dd7d9254-577f-44a8-a71c-2b25ec016a71", "name": "offline", "revs_limit": 3}
+        leaf = '{"_id":"doc","_rev":"1-a","_revisions":{"start":1,"ids":["a"]},"value":12345678901234567890123}'
+        lines = [json.dumps(header), leaf, '{"end":true,"revisions":1}']
+        dump = "".join(line + "\n" for line in lines)
+        write = f"umask 077 && printf %s {shlex.quote(dump)} >/tmp/dump.ndjson"
+        machine.succeed(f"runuser -u alice -- sh -c {shlex.quote(write)}")
+        machine.succeed("head -c -1 /tmp/dump.ndjson >/tmp/cut.ndjson")
+        # As the README says to run it.
+        restore = f"systemd-run --pipe --wait --quiet --collect --same-dir -p LoadCredential=couchdb-password:{source} heighliner db restore"
+        before = machine.succeed(f"{admin}/_all_dbs")
+        for command, error in [
+            (f"{restore} /tmp/cut.ndjson", "it was cut short in line 3"),
+            ("heighliner --on machine db restore /tmp/dump.ndjson", "without --on"),
+        ]:
+            code, output = machine.execute(f"{command} 2>&1")
+            assert code == 1 and error in output, output
+        assert machine.succeed(f"{admin}/_all_dbs") == before
+        out = machine.succeed(f"{restore} /tmp/dump.ndjson")
+        db = out.split("at http://127.0.0.1:15984/")[1].split(". ")[0]
+        assert db.startswith("heighliner-restore%24"), out
+        assert "12345678901234567890123" in machine.succeed(f"{admin}/{db}/doc")
+        assert machine.succeed(f"{admin}/{db}/_revs_limit").strip() == "3"
+        assert json.loads(machine.succeed(f"{admin}/offline/doc"))["value"] == 42
+        security = json.loads(machine.succeed(f"{admin}/{db}/_security"))
+        assert security["members"] == {"names": [], "roles": ["_admin"]}, security
 
     with subtest("State and credentials stay private"):
         machine.succeed(f"""test "$(stat -c '%U %a' {source})" = 'root 600'""")

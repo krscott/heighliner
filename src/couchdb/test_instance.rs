@@ -9,9 +9,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use http_body_util::Full;
-use hyper::Method;
 use hyper::body::Bytes;
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use hyper::{Method, StatusCode};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -155,6 +155,18 @@ impl CouchDb {
         let reply = String::from_utf8(reply.to_vec()).unwrap();
         assert!(status.is_success(), "{path}: {status}: {reply}");
         serde_json::from_str(&reply).unwrap()
+    }
+
+    /// The status of a GET of `path` with `authorization`.
+    pub(crate) async fn status_as(&self, authorization: HeaderValue, path: &str) -> StatusCode {
+        let read = self
+            .client
+            .request_as(authorization, Method::GET, path, String::new());
+        match read.await {
+            Ok(_) => StatusCode::OK,
+            Err(super::Error::Status(status)) => status,
+            Err(error) => panic!("{path}: {error}"),
+        }
     }
 
     /// The text of the reply to a GET of `path`.

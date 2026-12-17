@@ -3,7 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use hyper::Method;
+use hyper::header::HeaderValue;
+use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::*;
@@ -56,20 +57,11 @@ async fn leaves(couch: &CouchDb, db: &str, ids: &[&str]) -> Vec<Value> {
     leaves
 }
 
-/// Loads dumped `lines` into a new database `db`, as a restore would.
-async fn restore(couch: &CouchDb, header: &Header, leaves: &[Box<RawValue>], db: &str) {
-    couch.send(Method::PUT, &format!("/{db}"), "").await;
-    let limit = header.revs_limit.to_string();
-    couch
-        .send(Method::PUT, &format!("/{db}/_revs_limit"), &limit)
-        .await;
-    // Joined as text, so that numbers aren't rounded on the way.
-    let leaves: Vec<&str> = leaves.iter().map(|leaf| leaf.get()).collect();
-    let body = format!(r#"{{"new_edits":false,"docs":[{}]}}"#, leaves.join(","));
-    let saved = couch
-        .send(Method::POST, &format!("/{db}/_bulk_docs"), &body)
-        .await;
-    assert_eq!(saved, json!([]), "every leaf is taken back");
+/// Restores the dump at `path` into a new database, as `db restore`
+/// does, and returns the database's name as a path segment.
+async fn restore(couch: &CouchDb, path: &Path) -> String {
+    let restored = restore::restore(&couch.client, path).await.unwrap();
+    crate::http::percent_encode(&restored.target)
 }
 
 fn ids(leaves: &[Box<RawValue>]) -> Vec<String> {
@@ -182,11 +174,11 @@ async fn dumps_every_leaf_as_bulk_docs_takes_it_back() {
             .any(|leaf| leaf.get().contains("12345678901234567890123"))
     );
 
-    restore(&couch, &header, &dumped, "restored").await;
+    let db = restore(&couch, &path).await;
     let all = ["_design/app", "att", "big", "c", "end", "gone", "lines"];
     let (original, restored) = (
         leaves(&couch, "notes", &all).await,
-        leaves(&couch, "restored", &all).await,
+        leaves(&couch, &db, &all).await,
     );
     assert_eq!(original.len(), 8, "{original:#?}");
     assert_eq!(restored, original);
@@ -197,7 +189,7 @@ async fn dumps_every_leaf_as_bulk_docs_takes_it_back() {
     assert_eq!(deleted.len(), 2, "the tombstone and the deleted conflict");
     assert!(
         couch
-            .text("/restored/big")
+            .text(&format!("/{db}/big"))
             .await
             .contains("12345678901234567890123")
     );
@@ -319,7 +311,8 @@ async fn dumps_each_document_whole_while_it_is_written() {
     let _dumps = dumped.unwrap();
     assert!(during > 0, "the database was written during the dump");
 
-    let (header, lines) = read(&dir.path().join("dumps/notes.ndjson"));
+    let path = dir.path().join("dumps/notes.ndjson");
+    let (_, lines) = read(&path);
     // Each document once, as one read found it; those there before, all.
     let ids = ids(&lines);
     let mut once = ids.clone();
@@ -327,7 +320,7 @@ async fn dumps_each_document_whole_while_it_is_written() {
     assert_eq!(ids, once);
     let originals = ids.iter().filter(|id| id.starts_with('d')).count();
     assert_eq!(originals, count);
-    restore(&couch, &header, &lines, "restored").await;
+    let db = restore(&couch, &path).await;
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let mut dumped: Vec<Value> = lines
         .iter()
@@ -335,7 +328,7 @@ async fn dumps_each_document_whole_while_it_is_written() {
         .collect();
     dumped.sort_by_key(|leaf: &Value| (leaf["_id"].to_string(), leaf["_rev"].to_string()));
     for (ids, dumped) in ids.chunks(500).zip(dumped.chunks(500)) {
-        assert_eq!(leaves(&couch, "restored", ids).await, dumped);
+        assert_eq!(leaves(&couch, &db, ids).await, dumped);
     }
 }
 
@@ -359,8 +352,13 @@ async fn splits_reads_too_large_for_one_response() {
     let _dumps = stage(&couch.client, &notes, dir.path().join("dumps"))
         .await
         .unwrap();
-    let (_, lines) = read(&dir.path().join("dumps/notes.ndjson"));
+    let path = dir.path().join("dumps/notes.ndjson");
+    let (_, lines) = read(&path);
     assert_eq!(ids(&lines), ["a", "b", "c"]);
+    // Each is restored, in a request of its own.
+    let db = restore(&couch, &path).await;
+    let info: Value = serde_json::from_str(&couch.text(&format!("/{db}")).await).unwrap();
+    assert_eq!(info["doc_count"], 3);
 
     // One alone too large fails, naming it.
     couch
@@ -435,6 +433,15 @@ async fn reads_only_a_whole_dump() {
     let historyless = leaf(|leaf| drop(leaf.as_object_mut().unwrap().remove("_revisions")));
     let null_history = leaf(|leaf| leaf["_revisions"] = Value::Null);
     let listed_history = leaf(|leaf| leaf["_revisions"] = json!([1, ["a"]]));
+    // CouchDB would save the revision its history ends in instead.
+    let other_rev = leaf(|leaf| leaf["_rev"] = json!("2-hunter2"));
+    let no_history = leaf(|leaf| leaf["_revisions"]["ids"] = json!([]));
+    let numbered = leaf(|leaf| {
+        leaf["_revisions"]["ids"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(1))
+    });
     let not_revision = "line 2 isn't a document revision";
     let corrupt = [
         (
@@ -449,6 +456,9 @@ async fn reads_only_a_whole_dump() {
         (with(1, Some(&historyless)), not_revision),
         (with(1, Some(&null_history)), not_revision),
         (with(1, Some(&listed_history)), not_revision),
+        (with(1, Some(&other_rev)), not_revision),
+        (with(1, Some(&no_history)), not_revision),
+        (with(1, Some(&numbered)), not_revision),
         // serde would take an array of a struct's values for the struct.
         (
             with(1, Some(r#"["a","1-a",{"start":1,"ids":["a"]}]"#)),
@@ -498,6 +508,187 @@ async fn reads_only_a_whole_dump() {
     }
 }
 
+#[tokio::test]
+async fn restores_a_stale_dump_apart_from_the_live_database() {
+    let couch = CouchDb::start().await;
+    let notes = id(NOTES);
+    place(&couch, "notes", notes).await;
+    couch.send(Method::PUT, "/notes/_revs_limit", "7").await;
+    let a = couch.send(Method::PUT, "/notes/a", r#"{"v":"old"}"#).await;
+    let mut b = couch.send(Method::PUT, "/notes/b", r#"{"v":"old"}"#).await;
+    // More edits than its _revs_limit keeps the history of.
+    for _ in 0..8 {
+        let edit = json!({"_rev": b["rev"], "v": "old"}).to_string();
+        b = couch.send(Method::PUT, "/notes/b", &edit).await;
+    }
+    // An application's account and the replication account read it.
+    const APP: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    let app = couch.client.clone().with_account("app=notes", APP);
+    let account = &app.accounts()[0];
+    let role = crate::couchdb::member_role(&name("notes"), notes);
+    let roles = crate::couchdb::Roles::Exactly(vec![role]);
+    app.ensure_account(account, roles).await.unwrap();
+    app.admit(&name("notes"), notes).await.unwrap();
+    couch.client.ensure_replicator().await.unwrap();
+    let basic = openssl::base64::encode_block(format!("{}:{APP}", account.user()).as_bytes());
+    let callers = [
+        HeaderValue::from_str(&format!("Basic {basic}")).unwrap(),
+        couch.client.replicator().authorization(),
+    ];
+    for caller in &callers {
+        assert_eq!(
+            couch.status_as(caller.clone(), "/notes/a").await,
+            StatusCode::OK
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let notes_dump = [(name("notes"), notes)];
+    let _dumps = stage(&couch.client, &notes_dump, dir.path().join("dumps"))
+        .await
+        .unwrap();
+    let path = dir.path().join("dumps/notes.ndjson");
+    // Since the Backup, one document was deleted and the other edited.
+    let rev = |saved: &Value| saved["rev"].as_str().unwrap().to_owned();
+    let deleted = format!("/notes/a?rev={}", rev(&a));
+    couch.send(Method::DELETE, &deleted, "").await;
+    let edit = json!({"_rev": rev(&b), "v": "new"}).to_string();
+    couch.send(Method::PUT, "/notes/b", &edit).await;
+    let live = leaves(&couch, "notes", &["a", "b"]).await;
+
+    // A dump cut short, and a database that exists, are left alone.
+    let databases = couch.text("/_all_dbs").await;
+    let dump = std::fs::read(&path).unwrap();
+    let cut = dir.path().join("cut.ndjson");
+    std::fs::write(&cut, &dump[..dump.len() - 1]).unwrap();
+    let refused = restore::restore(&couch.client, &cut).await.err();
+    assert_eq!(refused.as_deref(), Some("it was cut short in line 4"));
+    let into_notes = restore::restore_into(&couch.client, &path, "notes".into());
+    let exists = "the local CouchDB already has a database notes";
+    assert_eq!(into_notes.await.err().as_deref(), Some(exists));
+    // Nor is a FIFO, which can't be read more than once, waited on.
+    let fifo = dir.path().join("fifo");
+    rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
+    // On a thread of its own, since a blocked open would block this one.
+    let (sent, refused) = std::sync::mpsc::channel();
+    let client = couch.client.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = sent.send(runtime.block_on(restore::restore(&client, &fifo)).err());
+    });
+    let refused = refused.recv_timeout(std::time::Duration::from_secs(5));
+    let not_file = "it must be a regular file, which is read more than once";
+    assert_eq!(refused.expect("it doesn't wait").as_deref(), Some(not_file));
+    assert_eq!(couch.text("/_all_dbs").await, databases);
+
+    let restored = restore::restore(&couch.client, &path).await.unwrap();
+    let target = restored.target;
+    assert_eq!((restored.header.database, restored.revisions), (notes, 2));
+    assert!(
+        DatabaseName::new(target.clone()).is_err(),
+        "{target} can't be declared"
+    );
+    let db = crate::http::percent_encode(&target);
+    assert_eq!(couch.text(&format!("/{db}/_revs_limit")).await, "7\n");
+    let mut dumped: Vec<Value> = (read(&path).1.iter())
+        .map(|leaf| serde_json::from_str(leaf.get()).unwrap())
+        .collect();
+    dumped.sort_by_key(|leaf: &Value| leaf["_id"].to_string());
+    assert_eq!(leaves(&couch, &db, &["a", "b"]).await, dumped);
+    assert_eq!(dumped[0]["v"], "old", "{dumped:?}");
+    assert_eq!(leaves(&couch, "notes", &["a", "b"]).await, live);
+    // Only administrators read it, and nothing replicates it.
+    let security: Value =
+        serde_json::from_str(&couch.text(&format!("/{db}/_security")).await).unwrap();
+    let admins = json!({"names": [], "roles": ["_admin"]});
+    assert_eq!(security, json!({"admins": admins, "members": admins}));
+    for caller in callers {
+        let read = couch.status_as(caller, &format!("/{db}/a")).await;
+        assert_eq!(read, StatusCode::FORBIDDEN);
+    }
+    let jobs = couch.client.document_ids().await.unwrap();
+    assert!(
+        jobs.iter().all(|job| job.starts_with("_design/")),
+        "{jobs:?}"
+    );
+    let again = restore::restore_into(&couch.client, &path, target.clone());
+    let refused = again.await.err();
+    let exists = format!("the local CouchDB already has a database {target}");
+    assert_eq!(refused, Some(exists));
+}
+
+/// A dump of `revisions` from Database NOTES, written to `path`.
+fn dump_of(path: &Path, revisions: &[String]) {
+    let header = json!({"format": FORMAT, "database": NOTES, "name": "notes", "revs_limit": 9});
+    let end = json!({"end": true, "revisions": revisions.len()});
+    let lines = [header.to_string()]
+        .into_iter()
+        .chain(revisions.iter().cloned());
+    let text: String = lines
+        .chain([end.to_string()])
+        .map(|line| line + "\n")
+        .collect();
+    std::fs::write(path, text).unwrap();
+}
+
+#[tokio::test]
+async fn restores_design_documents_last_and_says_what_couchdb_refused() {
+    let couch = CouchDb::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dump.ndjson");
+    let revision = |id: &str, rev: &str, fields: &str| {
+        let (n, hash) = rev.split_once('-').unwrap();
+        format!(
+            r#"{{"_id":"{id}","_rev":"{rev}","_revisions":{{"start":{n},"ids":["{hash}"]}}{fields}}}"#
+        )
+    };
+    let held = |db: &str, ids: &'static [&'static str]| {
+        let (couch, db) = (&couch, db.to_owned());
+        async move {
+            leaves(couch, &db, ids)
+                .await
+                .iter()
+                .all(|leaf| leaf.is_object())
+        }
+    };
+    // Validation refusing every write, before what it would refuse.
+    let refuse = r#","validate_doc_update":"function () { throw({forbidden: 'hunter2'}); }""#;
+    dump_of(
+        &path,
+        &[
+            revision("_design/v", "1-v", refuse),
+            revision("a", "1-a", ""),
+        ],
+    );
+    let db = restore(&couch, &path).await;
+    assert!(held(&db, &["_design/v", "a"]).await);
+
+    // A design document it refuses counts, though the same revision
+    // follows as one it takes, and what it takes is loaded.
+    let revisions = [
+        revision("_design/bad", "1-d", r#","views":"hunter2""#),
+        revision("b", "1-b", r#","secret":"hunter2""#),
+        revision("_design/bad", "1-d", r#","views":{}"#),
+    ];
+    dump_of(&path, &revisions);
+    let target = "heighliner-restore$refused";
+    let error = restore::restore_into(&couch.client, &path, target.into())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error,
+        format!(
+            "the local CouchDB didn't take 1 of its 3 revisions, the first on line 2: invalid_design_doc. The new database {} holds only part of the dump, if any: read what it holds or delete it, as the README's Restoring a Database says",
+            restore::url(target)
+        )
+    );
+    assert!(held(&crate::http::percent_encode(target), &["b"]).await);
+}
+
 #[test]
 fn reads_lines_as_long_as_a_response_and_no_longer() {
     let header =
@@ -507,6 +698,11 @@ fn reads_lines_as_long_as_a_response_and_no_longer() {
     longest.extend(std::iter::repeat_n('x', LINE - start.len() - 2));
     longest.push_str("\"}\n{\"end\":true,\"revisions\":1}\n");
     assert_eq!(check(longest.as_bytes()), Ok(1));
+
+    // Generations have no upper bound in CouchDB.
+    let huge = r#"{"_id":"a","_rev":"99999999999999999999999-a","_revisions":{"start":99999999999999999999999,"ids":["a"]}}"#;
+    let dump = format!("{header}\n{huge}\n{{\"end\":true,\"revisions\":1}}\n");
+    assert_eq!(check(dump.as_bytes()), Ok(1));
 
     // Read no further than a line can go.
     let longer = std::io::Cursor::new(format!("{header}\n{{")).chain(std::io::repeat(b' '));

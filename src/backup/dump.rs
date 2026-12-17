@@ -219,9 +219,55 @@ pub struct Header {
 struct Revision<'a> {
     _id: String,
     _rev: String,
-    /// Its history, which CouchDB checks as it takes it back.
+    /// Its history, which must end in it.
     #[serde(borrow, rename = "_revisions")]
     history: &'a RawValue,
+}
+
+/// A revision's history, newest first. CouchDB's generations have no
+/// upper bound, so `start` is compared as written.
+#[derive(Deserialize)]
+struct History<'a> {
+    #[serde(borrow)]
+    start: &'a RawValue,
+    ids: Newest,
+}
+
+/// The newest of a history's IDs. The others are checked one at a time,
+/// and not kept: a history may hold many.
+struct Newest(String);
+
+impl<'de> Deserialize<'de> for Newest {
+    fn deserialize<D: serde::Deserializer<'de>>(ids: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Newest;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of revision IDs")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut ids: A,
+            ) -> Result<Newest, A::Error> {
+                let newest = (ids.next_element()?)
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                while ids.next_element::<String>()?.is_some() {}
+                Ok(Newest(newest))
+            }
+        }
+        ids.deserialize_seq(Visitor)
+    }
+}
+
+impl Revision<'_> {
+    /// Whether its history ends in it. Given one that ends in another
+    /// revision, CouchDB saves that one instead, and says nothing.
+    fn whole(&self) -> bool {
+        object::<History>(self.history.get())
+            .is_some_and(|History { start, ids }| self._rev == format!("{}-{}", start.get(), ids.0))
+    }
 }
 
 /// A dump's last line. A revision always has an `_id`, so isn't one.
@@ -284,7 +330,7 @@ impl<R: BufRead> Reader<R> {
         }
         let revision =
             RawValue::from_string(line).map_err(|_| format!("line {number} isn't JSON"))?;
-        if !object::<Revision>(revision.get()).is_some_and(|r| r.history.get().starts_with('{')) {
+        if !object::<Revision>(revision.get()).is_some_and(|r| r.whole()) {
             return Err(format!("line {number} isn't a document revision"));
         }
         self.revisions += 1;
@@ -356,5 +402,6 @@ fn header(line: &str) -> Result<Header, String> {
     })
 }
 
+pub mod restore;
 #[cfg(test)]
 mod tests;

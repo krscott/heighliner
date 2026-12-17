@@ -758,8 +758,14 @@ fn database_actions(
                         "Backup " (backup.name) " on " (here) " dumps " (name) ". Once "
                         (name) " is removed, every run of " (backup.name) " fails"
                         @if !backup.paths.is_empty() { ", its paths included," }
-                        " until " (name) " is taken out of its " code { "databases" }
-                        " in " (here) "'s config file."
+                        " until "
+                        // A Backup must take something.
+                        @if backup.paths.is_empty() && backup.databases.len() == 1 {
+                            (backup.name) " is removed from "
+                        } @else {
+                            (name) " is taken out of its " code { "databases" } " in "
+                        }
+                        (here) "'s config file."
                     }
                 }
                 @if !shared {

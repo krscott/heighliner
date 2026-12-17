@@ -2235,7 +2235,8 @@ async fn databases_are_paused_and_removed_here_by_uuid() {
     // This Node backs up journal, which only it declares.
     let file = format!(
         "[databases.notes]\nid = \"{notes}\"\n\n[databases.journal]\nid = \"{journal}\"\n\n\
-         [backups.nightly]\npaths = [\"/srv/docs\"]\ndatabases = [\"journal\"]\ndestinations = [\"nas:/srv/backups\"]\n"
+         [backups.nightly]\npaths = [\"/srv/docs\"]\ndatabases = [\"journal\"]\ndestinations = [\"nas:/srv/backups\"]\n\n\
+         [backups.solo]\ndatabases = [\"journal\"]\ndestinations = [\"nas:/srv/backups\"]\n"
     );
     let path = dir.path().join(crate::config_file::DEFAULT_NAME);
     std::fs::write(&path, file).unwrap();
@@ -2300,11 +2301,16 @@ async fn databases_are_paused_and_removed_here_by_uuid() {
     );
     assert_eq!(
         body.matches("<p class=\"callout\">Backup ").count(),
-        1,
+        2,
         "{body}"
     );
     assert!(
-        body.contains("Backup nightly on laptop dumps journal. Once journal is removed, every run of nightly fails, its paths included, until"),
+        body.contains("Backup nightly on laptop dumps journal. Once journal is removed, every run of nightly fails, its paths included, until journal is taken out of its <code>databases</code> in laptop's config file."),
+        "{body}"
+    );
+    // A Backup of journal alone would take nothing without it.
+    assert!(
+        body.contains("every run of solo fails until solo is removed from laptop's config file."),
         "{body}"
     );
     assert!(!body.contains("Backup nas-copy"), "{body}");

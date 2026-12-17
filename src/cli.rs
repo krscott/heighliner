@@ -615,6 +615,7 @@ fn format_databases(status: &Status, out: &mut String) {
                     write_failures,
                 } => {
                     let mut state = match pending {
+                        Some(0) => "read every change".to_owned(),
                         Some(pending) => {
                             format!("running, {} to read", count(pending, "change", "changes"))
                         }
@@ -622,13 +623,16 @@ fn format_databases(status: &Status, out: &mut String) {
                     };
                     if write_failures > 0 {
                         let failed = count(write_failures, "document", "documents");
-                        state.push_str(&format!("; {failed} couldn't be written"));
+                        state.push_str(&format!(
+                            "; {failed} couldn't be written since the pull began"
+                        ));
                     }
                     state
                 }
                 PullState::Paused => "paused".to_owned(),
                 PullState::Missing => "no job".to_owned(),
                 PullState::Starting => "starting".to_owned(),
+                PullState::Retrying { errors: 0 } => "failing".to_owned(),
                 PullState::Retrying { errors } => {
                     format!("failing, {} in a row", count(errors, "error", "errors"))
                 }
@@ -674,17 +678,13 @@ fn format_databases(status: &Status, out: &mut String) {
 /// `text` from any Node's writes, quoted unless it is plain, so that it
 /// can't break or reorder the line it is printed in.
 fn quoted(text: &str) -> String {
+    // Debug escapes control, format (such as bidi) and other unprintable
+    // characters, and quotes.
+    let escaped = format!("{text:?}");
     let plain = !text.is_empty()
-        && text.chars().all(|c| {
-            !c.is_control()
-                && !c.is_whitespace()
-                && !matches!(c, '"' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-        });
-    if plain {
-        text.to_owned()
-    } else {
-        format!("{text:?}")
-    }
+        && !text.contains(char::is_whitespace)
+        && escaped[1..escaped.len() - 1] == *text;
+    if plain { text.to_owned() } else { escaped }
 }
 
 /// The Fleet's Peripherals as text: each one's Nodes and its state there,

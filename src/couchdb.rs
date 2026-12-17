@@ -124,7 +124,12 @@ pub enum State {
 pub struct SchedulerStatus {
     /// None until the scheduler has processed the document.
     pub state: Option<State>,
+    /// Crashes in a row, each soon after the job started. A job running
+    /// again keeps its count until it next stops.
     pub error_count: u64,
+    /// When the job last started, stopped or crashed, as `2026-11-21T07:39:10Z`.
+    #[serde(default)]
+    pub last_updated: Option<String>,
     /// None unless it reports progress, as a running job does once it
     /// has some. A failing job's error text isn't read: it can quote
     /// either endpoint.
@@ -141,8 +146,9 @@ fn progress<'de, D: serde::Deserializer<'de>>(info: D) -> Result<Option<Progress
 pub struct Progress {
     /// None while CouchDB doesn't know.
     pub changes_pending: Option<u64>,
-    /// Since the job last started. CouchDB doesn't retry them until they
-    /// change again.
+    /// Since the replication began: each run starts from the counts in
+    /// its checkpoints, so it never goes down. CouchDB doesn't retry a
+    /// document until it changes again.
     pub doc_write_failures: u64,
 }
 

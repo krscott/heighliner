@@ -519,10 +519,11 @@ impl<T: LocalApi + Clone> Api<T> {
         let (databases, couchdb_problem) = match &self.database_health {
             Some(health) => {
                 let health = health.lock().unwrap();
-                let error = health.error().map(|error| {
+                let databases = health.status(&me, &config, name_of);
+                let error = health.error().filter(|_| !databases.is_empty()).map(|error| {
                     format!("can't read this Node's local CouchDB, so its Databases' state is unknown: {error}")
                 });
-                (health.status(&me, &config, name_of), error)
+                (databases, error)
             }
             None => {
                 let declares = config

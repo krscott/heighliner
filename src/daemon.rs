@@ -1471,6 +1471,7 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
         let (placed, mut checking) = watch::channel(None);
         let (health, checker, check_as) =
             (daemon.database_health.clone(), couchdb.clone(), me.clone());
+        let setup = daemon.database_health.clone();
         tasks.spawn(async move {
             while checking.changed().await.is_ok() {
                 let round: Option<Arc<(Config, placement::Placed)>> =
@@ -1484,6 +1485,7 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
         tasks.spawn(async move {
             let mut delay = Duration::from_secs(1);
             while let Err(error) = couchdb.ensure_replicator().await {
+                setup.lock().unwrap().unreachable(&error);
                 tracing::warn!(%error, "can't set up the replication account; retrying in {}s", delay.as_secs());
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(60));

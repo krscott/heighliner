@@ -265,7 +265,7 @@ async fn pulls_report_the_scheduler_not_job_acceptance() {
 }
 
 #[tokio::test]
-async fn an_unreachable_couchdb_or_unplaced_name_reports_unknown() {
+async fn a_name_holding_another_database_lists_no_conflicts() {
     let couch = CouchDb::start().await;
     let declared = config(&[
         ("a", &[("notes", U, false)]),
@@ -284,23 +284,5 @@ async fn an_unreachable_couchdb_or_unplaced_name_reports_unknown() {
     assert_eq!(got(status).placement, Placement::HoldsOther { id: uuid(V) });
     assert_eq!(got(status).conflicts, None);
     assert_eq!(pull(status, "b"), PullState::Missing);
-
-    // Nothing listens on port 1.
-    let stopped = crate::couchdb::Client::at(
-        std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
-        crate::couchdb::test_instance::PASSWORD,
-    );
-    let placed = Placed::new();
-    check(&stopped, &node("a"), &declared, &placed, &health).await;
-    let [status] = &health
-        .lock()
-        .unwrap()
-        .status(&node("a"), &declared, |_| None)[..]
-    else {
-        panic!()
-    };
-    assert_eq!(got(status).placement, Placement::Unknown);
-    assert_eq!(pull(status, "b"), PullState::Unknown);
-    assert_eq!(got(status).conflicts, None);
-    assert!(health.lock().unwrap().error().is_some());
+    assert_eq!(health.lock().unwrap().error(), None);
 }

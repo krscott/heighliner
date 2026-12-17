@@ -102,10 +102,12 @@ state in CouchDB's scheduler, and how many documents have unresolved
 conflicts, with their IDs and when the daemon first saw each since it
 started. These are conflicts between document revisions, which
 `heighliner conflicts` doesn't list. A pull is caught up when CouchDB last
-reported nothing left to read from its source and no write failures since
-the job started, which it updates only every so often. Running alone
-doesn't mean that, and nothing marks a Database Fully Replicated. CouchDB
-doesn't retry a document a pull couldn't write until it changes again.
+reported nothing left to read from its source, which it updates only every
+so often, and no document it couldn't write. Running alone doesn't mean
+that, and status never says every copy has every change. CouchDB counts
+the documents a pull couldn't write since the pull began, and retries one
+only once it changes again, so a pull that has ever failed to write one
+isn't shown caught up again, even once that document is written.
 Status shows no document bodies, and heighliner resolves no conflicts: an
 application picks the winner and deletes the other revisions.
 

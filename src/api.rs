@@ -175,8 +175,8 @@ impl DestinationStatus {
     }
 }
 
-/// A Database the Node answering declares. Nothing here says it is Fully
-/// Replicated: a pull that is caught up has only what its source had.
+/// A Database the Node answering declares. Nothing here says every copy
+/// has every change: a pull that is caught up has only what its source had.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseStatus {
     pub name: DatabaseName,
@@ -236,17 +236,20 @@ pub enum PullState {
     Missing,
     /// Saved, but CouchDB hasn't started it, or has no progress to report.
     Starting,
-    /// Running without errors since it last failed, if ever. `pending`
-    /// counts the source's changes it hasn't read, if CouchDB knows.
-    /// `write_failures` counts documents it read but couldn't write since
-    /// the job last started, which it doesn't retry until they change.
+    /// Running. `pending` counts the source's changes it hasn't read, if
+    /// CouchDB knows. `write_failures` counts documents it read but
+    /// couldn't write since the pull began, so it never goes down, even
+    /// once a document is written later. CouchDB doesn't retry one until
+    /// it changes again.
     Running {
         pending: Option<u64>,
         write_failures: u64,
     },
-    /// It failed `errors` times in a row, as while the source can't be
-    /// reached, and CouchDB retries it, waiting longer each time. It counts
-    /// as failing until it has run without error for a while.
+    /// It keeps failing, as while the source can't be reached, and CouchDB
+    /// retries it, waiting longer each time. `errors` counts failures in a
+    /// row that came soon after it started, so it is 0 when it failed after
+    /// running a while. A job running again counts as failing until it has
+    /// run for two minutes, as CouchDB judges.
     Retrying { errors: u64 },
     /// CouchDB stopped it for good. Placement saves it again.
     Stopped,
@@ -257,8 +260,8 @@ pub enum PullState {
 
 impl PullState {
     /// Whether, when it was read, it had nothing left to read from its
-    /// source and no write failures since the job last started. CouchDB
-    /// updates the count it has left to read only every so often.
+    /// source and had never failed to write a document. CouchDB updates
+    /// the count it has left to read only every so often.
     pub fn caught_up(self) -> bool {
         self == Self::Running {
             pending: Some(0),
@@ -268,12 +271,12 @@ impl PullState {
 }
 
 /// How many of a Database's documents have unresolved conflicts, and the
-/// first of them by ID. These are documents, not Data Conflicts, and
+/// ones seen longest. These are documents, not Data Conflicts, and
 /// resolving them is up to the applications.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentConflicts {
     pub count: usize,
-    /// At most [`DocumentConflicts::LISTED`].
+    /// At most [`DocumentConflicts::LISTED`], the longest seen first.
     pub documents: Vec<ConflictedDocument>,
 }
 

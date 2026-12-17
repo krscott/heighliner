@@ -500,6 +500,8 @@ fn status_shows_each_database_its_pulls_and_conflicts() {
                         pull("n-j", PullState::Unknown),
                         pull("n-k", PullState::Retrying { errors: 1 }),
                         pull("n-l", running(Some(1), 1)),
+                        pull("n-m", running(Some(0), 1)),
+                        pull("n-n", PullState::Retrying { errors: 0 }),
                     ],
                     conflicts: Some(DocumentConflicts {
                         count: 140,
@@ -532,7 +534,7 @@ Databases:
   notes ({id}, as of 1970-01-01T00:00:00Z)
     from b: failing, 4 errors in a row, source offline
     from c: caught up
-    from d: running, 7 changes to read; 2 documents couldn't be written
+    from d: running, 7 changes to read; 2 documents couldn't be written since the pull began
     from e: running, progress unknown
     from f: paused
     from g: no job
@@ -540,7 +542,9 @@ Databases:
     from i: stopped by CouchDB
     from j: unknown
     from k: failing, 1 error in a row, source departed
-    from l: running, 1 change to read; 1 document couldn't be written
+    from l: running, 1 change to read; 1 document couldn't be written since the pull began
+    from m: read every change; 1 document couldn't be written since the pull began
+    from n: failing
     140 documents with conflicts:
       a (2 revisions, since 1970-01-01T00:00:00Z)
       "b\n\u{{1b}}[2J" (2 revisions, since 1970-01-01T00:00:00Z)

@@ -97,9 +97,11 @@ pub(crate) async fn reconcile(
     // A pull writes into its target whatever that holds, so before any name
     // is created or marked, stop each pull that isn't wanted, writes
     // elsewhere, or whose target isn't marked as holding its Database: one
-    // that was deleted, perhaps to be declared for another. Removing a pull
-    // loses nothing: saved again below, it resumes from its checkpoints, and
-    // one that keeps failing gets CouchDB's shortest retry delay again.
+    // that was deleted, perhaps to be declared for another. A pull saved
+    // again below resumes from its checkpoints, and one that keeps failing
+    // gets CouchDB's shortest retry delay again. But a pull's job is the only
+    // record of a source whose declarations can't be read, so it isn't
+    // restarted.
     let mut stopped = false;
     let stopping = async {
         for pull @ (source, id) in &owned {
@@ -125,7 +127,7 @@ pub(crate) async fn reconcile(
                         claimed.lock().unwrap().remove(*name);
                         format!("{name} is missing or isn't marked as holding it")
                     }
-                    Ok(true) if restart().await => {
+                    Ok(true) if !config.has_unreadable_databases(source) && restart().await => {
                         "it keeps failing, and CouchDB waits ever longer to retry it".into()
                     }
                     Ok(true) => continue,

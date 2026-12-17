@@ -558,28 +558,16 @@ async fn a_pull_that_keeps_crashing_is_started_afresh() {
         ]
     );
     assert_eq!(placement.jobs()[&pull], placement.pulls("notes", "b", U));
-    // So is one from a Node whose declarations can't be read.
-    placement
-        .couch
-        .lock()
-        .unwrap()
-        .scheduler
-        .insert(pull.clone(), crashing(5));
+    // Not one from a Node whose declarations can't be read, as its job is
+    // the only record that it's wanted, nor one whose target can't be
+    // checked.
     let mut unknown = config(&[("a", &active)]);
     unreadable(&mut unknown, "b");
     placement.take_writes();
     placement.reconcile(&unknown).await.unwrap();
-    assert_eq!(
-        placement.take_writes(),
-        [
-            format!("DELETE /_replicator/{path}?rev=1-x"),
-            format!("PUT /_replicator/{path}"),
-        ]
-    );
-    assert_eq!(placement.jobs()[&pull], placement.pulls("notes", "b", U));
-    // Nor while its target can't be checked, so it isn't lost.
+    assert_eq!(placement.take_writes(), Vec::<String>::new());
     placement.couch.lock().unwrap().broken = Some("notes".into());
-    placement.reconcile(&unknown).await.unwrap();
+    placement.reconcile(&both).await.unwrap();
     assert_eq!(placement.take_writes(), Vec::<String>::new());
     placement.couch.lock().unwrap().broken = None;
     // A scheduler that can't be read restarts nothing.

@@ -1920,7 +1920,7 @@ async fn data_shows_databases_only_when_this_node_declares_them() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
     let (_, _, body) = get_page(&daemon, ITEMS).await;
-    assert!(!body.contains("<h2>Databases</h2>"), "{body}");
+    assert!(!body.contains("id=\"databases\""), "{body}");
     // Without its local CouchDB, a Node that declares Databases says so on
     // Home rather than list them as if known.
     let declared = crate::config_file::Declared {
@@ -1940,9 +1940,23 @@ async fn data_shows_databases_only_when_this_node_declares_them() {
         .unwrap()
         .declare(Timestamp::now(), &declared);
     let (_, _, body) = get_page(&daemon, ITEMS).await;
-    assert!(!body.contains("<h2>Databases</h2>"), "{body}");
+    assert!(!body.contains("id=\"databases\""), "{body}");
     let (_, _, home) = get_page(&daemon, "/").await;
     assert!(home.contains("doesn't run its local CouchDB"), "{home}");
+    // With it, the page lists them from the last check without asking
+    // CouchDB, here one that can't be reached.
+    let couchdb = crate::couchdb::Client::at(
+        std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+        crate::couchdb::test_instance::PASSWORD,
+    );
+    let daemon = daemon.with_databases(couchdb);
+    let (code, _, body) = get_page(&daemon, ITEMS).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(
+        body.contains("<section id=\"databases\"><h2>Databases on laptop</h2>"),
+        "{body}"
+    );
+    assert!(body.contains(">not checked yet<"), "{body}");
 }
 
 #[test]
@@ -2025,10 +2039,7 @@ fn database_cards_say_how_each_pull_and_conflict_stands() {
         }),
     };
     let html = card(&database);
-    assert!(
-        html.contains("notes <span class=\"note\">on laptop</span>"),
-        "{html}"
-    );
+    assert!(html.contains("<p class=\"title\">notes</p>"), "{html}");
     assert!(html.contains(&format!("<code>{id}</code>")), "{html}");
     assert!(html.contains("Checked <time"), "{html}");
     assert!(html.contains("3 min ago"), "{html}");
@@ -2118,11 +2129,35 @@ fn database_cards_say_how_each_pull_and_conflict_stands() {
     });
     let html = card(&database);
     assert!(html.contains(">placement unknown<"), "{html}");
+    assert!(html.contains("No other Node declares it"), "{html}");
+    assert!(!html.contains("conflicts"), "{html}");
+
+    let checked = database.checked.as_mut().unwrap();
+    checked.placement = Placement::Unmarked;
+    checked.pulls = vec![
+        pull("n-nas", PullState::Paused),
+        pull("n-phone", PullState::Starting),
+        pull("n-old", PullState::Stopped),
+        pull("n-gone", PullState::Retrying { errors: 0 }),
+    ];
+    let html = card(&database);
+    assert!(html.contains("<span class=\"badge bad\">not placed</span> notes holds documents heighliner didn't place there"), "{html}");
     assert!(
-        html.contains("No other Node declares it, so nothing is pulled"),
+        html.contains("from nas <span class=\"badge idle\">paused</span></li>"),
         "{html}"
     );
-    assert!(!html.contains("conflicts"), "{html}");
+    assert!(html.contains("from phone <span class=\"badge busy\">starting</span> <span class=\"note\">source offline</span></li>"), "{html}");
+    assert!(
+        html.contains(
+            "<span class=\"badge bad\">stopped</span> <span class=\"note\">by CouchDB</span></li>"
+        ),
+        "{html}"
+    );
+    // Failures after running a while aren't counted in a row.
+    assert!(
+        html.contains("from n-gone <span class=\"badge bad\">failing</span></li>"),
+        "{html}"
+    );
 
     database.paused = true;
     database.checked = None;

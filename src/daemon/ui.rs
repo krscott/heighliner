@@ -666,7 +666,7 @@ fn database_card(now: Timestamp, status: &Status, database: &DatabaseStatus) -> 
     html! {
         li.card {
             p.title {
-                (database.name) " " span.note { "on " (node_name(status, &status.node)) }
+                (database.name)
                 @if database.paused { " " span.badge.idle { "paused" } }
             }
             p.note { "UUID " code { (database.id) } }
@@ -686,7 +686,7 @@ fn database_card(now: Timestamp, status: &Status, database: &DatabaseStatus) -> 
                         Placement::Unknown => p { span.badge.unknown { "placement unknown" } },
                     }
                     @if checked.pulls.is_empty() {
-                        p.note { "No other Node declares it, so nothing is pulled" }
+                        p.note { "No other Node declares it" }
                     } @else {
                         ul.replicas {
                             @for pull in &checked.pulls {
@@ -956,7 +956,7 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
         }
         @if !status.databases.is_empty() {
             section #databases {
-                h2 { "Databases" }
+                h2 { "Databases on " (node_name(status, &status.node)) }
                 ul.cards {
                     @for database in &status.databases { (database_card(now, status, database)) }
                 }

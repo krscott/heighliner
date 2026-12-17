@@ -1473,6 +1473,8 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
         let (health, checker, check_as) =
             (daemon.database_health.clone(), couchdb.clone(), me.clone());
         let setup = daemon.database_health.clone();
+        // Pages show what each check and setup attempt found.
+        let (checked, set_up) = (daemon.changes.clone(), daemon.changes.clone());
         tasks.spawn(async move {
             while checking.changed().await.is_ok() {
                 let round: Option<Arc<(Config, placement::Placed)>> =
@@ -1480,6 +1482,7 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 if let Some(round) = round {
                     let (config, placed) = &*round;
                     placement::health::check(&checker, &check_as, config, placed, &health).await;
+                    self::signal(&checked);
                 }
             }
         });
@@ -1487,11 +1490,13 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
             let mut delay = Duration::from_secs(1);
             while let Err(error) = couchdb.ensure_replicator().await {
                 setup.lock().unwrap().set_up(Err(&error));
+                self::signal(&set_up);
                 tracing::warn!(%error, "can't set up the replication account; retrying in {}s", delay.as_secs());
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(60));
             }
             setup.lock().unwrap().set_up(Ok(()));
+            self::signal(&set_up);
             loop {
                 // First after a pull round, failed or not, so that one
                 // that succeeds restores a lost state directory's records

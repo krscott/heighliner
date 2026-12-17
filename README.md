@@ -115,7 +115,7 @@ When the Node runs its local CouchDB, the page also creates a Database there,
 or joins one other Nodes declare, chosen by name and submitted by UUID. Each
 Database's card pauses or resumes its replication there, or removes its
 declaration there, by UUID. Removing warns of the Node's Backups that dump it,
-which fail until it's taken out of them.
+which fail until they're edited.
 
 #### Database Clients
 

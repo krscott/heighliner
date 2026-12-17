@@ -346,7 +346,7 @@ fn on_this_node<T>(api: &Api<T>, database: &str) -> Result<(DatabaseId, NodeId),
     Ok((id, api.db.lock().unwrap().node().clone()))
 }
 
-/// Goes to the Data page's Databases once a Declaration is edited, or
+/// Goes to the Data page's Databases once a Database Declaration is edited, or
 /// shows why `what` failed.
 async fn to_databases<T: LocalApi + Clone, R>(
     api: &Api<T>,

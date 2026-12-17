@@ -1893,7 +1893,7 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     };
     assert!(declares(&destination, "n-desktop"));
     assert!(!declares(&entry, "n-laptop"));
-    // Pausing it there goes to the selected Node too.
+    // Pausing and removing it there go to the selected Node too.
     let notes = destination
         .db()
         .lock()
@@ -1906,18 +1906,18 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
         .unwrap()
         .id;
     let paused = format!("/via/n-desktop/ui/databases/{notes}/paused");
-    assert!(
-        get("/via/n-desktop/items")
-            .await
-            .contains(&format!(r#"action="{paused}""#))
-    );
-    let response = post(&paused, "paused=true").await;
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        response.headers()[header::LOCATION],
-        "/via/n-desktop/items#databases"
-    );
-    assert_eq!(paused_on(&destination, "n-desktop", notes), Some(true));
+    let remove = format!("/via/n-desktop/ui/databases/{notes}/remove");
+    let items = get("/via/n-desktop/items").await;
+    for (action, form, after) in [(&paused, "paused=true", Some(true)), (&remove, "", None)] {
+        assert!(items.contains(&format!(r#"action="{action}""#)), "{action}");
+        let response = post(action, form).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{action}");
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/via/n-desktop/items#databases"
+        );
+        assert_eq!(paused_on(&destination, "n-desktop", notes), after);
+    }
     for path in [
         "/via/n-desktop/node/hello",
         "/via/n-desktop/api/v1/status",
@@ -2304,7 +2304,7 @@ async fn databases_are_paused_and_removed_here_by_uuid() {
         "{body}"
     );
     assert!(
-        body.contains("Backup nightly on laptop dumps journal. Once it's removed"),
+        body.contains("Backup nightly on laptop dumps journal. Once journal is removed, every run of nightly fails, its paths included, until"),
         "{body}"
     );
     assert!(!body.contains("Backup nas-copy"), "{body}");

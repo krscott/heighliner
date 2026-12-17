@@ -755,10 +755,11 @@ fn database_actions(
                 }
                 @for backup in &backups {
                     p.callout {
-                        "Backup " (backup.name) " on " (here) " dumps " (name)
-                        ". Once it's removed, every run of " (backup.name)
-                        " fails, its paths included, until " (name) " is taken out of its "
-                        code { "databases" } " in " (here) "'s config file."
+                        "Backup " (backup.name) " on " (here) " dumps " (name) ". Once "
+                        (name) " is removed, every run of " (backup.name) " fails"
+                        @if !backup.paths.is_empty() { ", its paths included," }
+                        " until " (name) " is taken out of its " code { "databases" }
+                        " in " (here) "'s config file."
                     }
                 }
                 @if !shared {

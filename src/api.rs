@@ -142,10 +142,17 @@ pub struct BackupStatus {
 }
 
 impl BackupStatus {
-    /// What its snapshots take: its paths, then its Databases.
-    pub fn taken(&self) -> Vec<String> {
-        let databases = self.databases.iter().map(|name| format!("database {name}"));
-        self.paths.iter().cloned().chain(databases).collect()
+    /// What its snapshots take: its paths, joined by `separator`, then its
+    /// Databases.
+    pub fn taken(&self, separator: &str) -> String {
+        let mut taken = self.paths.join(separator);
+        if !self.databases.is_empty() {
+            if !taken.is_empty() {
+                taken.push_str("; ");
+            }
+            taken.push_str(&format!("databases: {}", self.databases.join(", ")));
+        }
+        taken
     }
 }
 

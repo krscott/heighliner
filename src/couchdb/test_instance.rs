@@ -36,12 +36,18 @@ impl CouchDb {
         let release = fs::canonicalize(couchdb).unwrap();
         let release = release.parent().unwrap().parent().unwrap();
         // Standalone, as the module runs it, with no Erlang distribution.
-        let vm_args: String = fs::read_to_string(release.join("etc/vm.args"))
+        let mut vm_args: String = fs::read_to_string(release.join("etc/vm.args"))
             .unwrap()
             .lines()
             .filter(|line| !line.trim_start().starts_with("-name"))
             .map(|line| format!("{line}\n"))
             .collect();
+        // Its replicator won't start without CA certificates, which the Nix
+        // build sandbox has only where its cacert input says.
+        if let Some(bundle) = std::env::var_os("NIX_SSL_CERT_FILE") {
+            let bundle = bundle.to_str().unwrap();
+            vm_args.push_str(&format!("-public_key cacerts_path '\"{bundle}\"'\n"));
+        }
         let path = |name: &str| dir.path().join(name);
         fs::write(path("vm.args"), vm_args).unwrap();
         let (data, uri_file) = (path("data"), path("couchdb.uri"));
@@ -52,7 +58,7 @@ impl CouchDb {
                  [smoosh]\nstate_dir = {data}\n\
                  [cluster]\nn = 1\n\
                  [chttpd]\nbind_address = 127.0.0.1\nport = 0\nrequire_valid_user = true\n\
-                 [log]\nlevel = error\n\
+                 [log]\nlevel = warning\n\
                  [admins]\nheighliner = {PASSWORD}\n",
                 data = data.display(),
                 uri = uri_file.display(),
@@ -69,8 +75,8 @@ impl CouchDb {
             // stop them all.
             .process_group(0)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(fs::File::create(path("couchdb.log")).unwrap())
+            .stderr(fs::File::create(path("couchdb.err")).unwrap())
             .spawn()
             .unwrap();
         let mut couchdb = None;
@@ -93,7 +99,12 @@ impl CouchDb {
             let mut child = child;
             kill_group(&child);
             let _ = child.wait();
-            panic!("CouchDB didn't start");
+            let log = |name| fs::read_to_string(path(name)).unwrap_or_default();
+            panic!(
+                "CouchDB didn't start:\n{}\n{}",
+                log("couchdb.log"),
+                log("couchdb.err")
+            );
         };
         Self {
             _dir: dir,

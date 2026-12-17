@@ -1,23 +1,7 @@
 //! Dumps of a Backup's Databases from the local CouchDB, which its
 //! snapshots take: CouchDB's own files are private to it, and hold every
-//! Database, its replication jobs and its accounts.
-//!
-//! Each Database is dumped to `<name>.ndjson`, one JSON value a line:
-//!
-//! 1. `{"format": "heighliner-couchdb-dump/1", "database": <UUID>,
-//!    "name": <local name>, "revs_limit": <n>}`
-//! 2. Each leaf revision of each document, deleted ones, conflicts and
-//!    design documents included, with its `_revisions` and its attachments
-//!    inline, as `_bulk_get?revs=true&attachments=true` gives it and
-//!    `_bulk_docs` with `"new_edits": false` takes it back.
-//! 3. `{"end": true, "revisions": <how many lines 2 has>}`, so a dump cut
-//!    short can be told from a whole one.
-//!
-//! Each document's leaves come from one read of it, but documents are
-//! read one batch after another, so a dump taken while apps write holds
-//! each document as it was at some moment during the dump, as replication
-//! would copy them. Local documents (`_local/`), `_security` and the
-//! purge history aren't dumped.
+//! Database, its replication jobs and its accounts. The README's Backups
+//! section gives the dump format and what a dump holds.
 
 use std::collections::HashSet;
 use std::os::unix::fs::DirBuilderExt;
@@ -49,7 +33,7 @@ pub struct Dumps {
 
 impl Drop for Dumps {
     fn drop(&mut self) {
-        if let Err(error) = super::sqlite::remove(&self.dir) {
+        if let Err(error) = super::remove_dir(&self.dir) {
             tracing::warn!(%error, path = %self.dir.display(), "can't remove a backup's database dumps");
         }
     }
@@ -57,15 +41,14 @@ impl Drop for Dumps {
 
 /// Dumps each of `databases`, by its local name and the Database it must
 /// hold, from `couchdb` into `dir`, removed first. It fails if any can't
-/// be dumped whole, or its name doesn't hold that Database both before
-/// and after its dump.
+/// be dumped whole, or its name doesn't hold that Database, in one instance
+/// of it, from before its dump to after.
 pub async fn stage(
     couchdb: &Client,
     databases: &[(DatabaseName, DatabaseId)],
     dir: PathBuf,
 ) -> Result<Dumps, String> {
-    super::sqlite::remove(&dir)
-        .map_err(|error| format!("can't clear {}: {error}", dir.display()))?;
+    super::remove_dir(&dir).map_err(|error| format!("can't clear {}: {error}", dir.display()))?;
     let mut dumps = Dumps {
         dir,
         files: Vec::new(),
@@ -101,6 +84,9 @@ async fn dump(
             )),
         }
     };
+    // Read first, so that if it holds the Database when that's checked,
+    // and the instance is the same after, it held it all along.
+    let instance = couchdb.instance(name).await.map_err(error)?;
     holds().await?;
     let revs_limit = couchdb.revs_limit(name).await.map_err(error)?;
     let file = tokio::fs::OpenOptions::new()
@@ -154,16 +140,19 @@ async fn dump(
                 Err(e) => return Err(error(e)),
             };
             for leaf in leaves {
+                let leaf = leaf.get();
                 // JSON has line breaks only between tokens, where a space does.
-                let leaf = leaf.get().replace(['\n', '\r'], " ");
-                out.line(leaf.as_bytes()).await?;
+                match leaf.contains(['\n', '\r']) {
+                    true => out.line(leaf.replace(['\n', '\r'], " ").as_bytes()).await?,
+                    false => out.line(leaf.as_bytes()).await?,
+                }
                 revisions += 1;
             }
         }
-        if page.ended {
-            break;
+        match page.next {
+            Some(next) => since = Some(next),
+            None => break,
         }
-        since = Some(page.last_seq);
     }
     let end = serde_json::json!({"end": true, "revisions": revisions});
     out.line(end.to_string().as_bytes()).await?;
@@ -171,8 +160,15 @@ async fn dump(
         .flush()
         .await
         .map_err(|error| format!("can't write {}: {error}", path.display()))?;
-    // A name deleted and made again meanwhile may hold other documents.
-    holds().await
+    holds().await?;
+    // Made again meanwhile, it may hold other documents, though its mark
+    // is the same, and a read of the documents may have missed them.
+    if couchdb.instance(name).await.map_err(error)? != instance {
+        return Err(format!(
+            "the local CouchDB database {name} was deleted and made again while it was dumped"
+        ));
+    }
+    Ok(())
 }
 
 /// A dump being written.

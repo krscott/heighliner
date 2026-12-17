@@ -563,7 +563,7 @@ fn backup_card(now: Timestamp, status: &Status, backup: &BackupStatus) -> Markup
                 @if backup.departed { " " span.badge.idle { "departed" } }
                 @if backup.unscheduled.is_some() { " " span.badge.bad { "can't run" } }
             }
-            p.note { (backup.taken().join(", ")) }
+            p.note { (backup.taken(", ")) }
             p.note { (backup.schedule) "; keeps " (backup.keep) }
             ul.replicas {
                 @for shown in &backup.destinations {

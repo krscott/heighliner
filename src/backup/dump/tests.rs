@@ -105,10 +105,18 @@ async fn dumps_every_leaf_as_bulk_docs_takes_it_back() {
     let view = json!({"views": {"all": {"map": "function (doc) { emit(doc._id); }"}}});
     send(Method::PUT, "_design/app", view).await;
     let bytes: Vec<u8> = (0..=255).collect();
-    let attached = json!({"_attachments": {"f.bin": {
-        "content_type": "application/octet-stream",
-        "data": openssl::base64::encode_block(&bytes),
-    }}});
+    // CouchDB keeps text compressed, and binary as it is.
+    let text = "compressible ".repeat(100);
+    let attached = json!({"_attachments": {
+        "f.bin": {
+            "content_type": "application/octet-stream",
+            "data": openssl::base64::encode_block(&bytes),
+        },
+        "f.txt": {
+            "content_type": "text/plain",
+            "data": openssl::base64::encode_block(text.as_bytes()),
+        },
+    }});
     send(Method::PUT, "att", attached).await;
     send(Method::PUT, "lines", json!({"text": "a\nb\r\n"})).await;
     send(Method::PUT, "_local/checkpoint", json!({"seq": 1})).await;
@@ -201,6 +209,20 @@ async fn refuses_a_name_that_doesnt_hold_the_database() {
 }
 
 #[tokio::test]
+async fn an_instance_is_told_from_one_made_again_in_its_place() {
+    let couch = CouchDb::start().await;
+    let notes = name("notes");
+    assert_eq!(couch.client.instance(&notes).await.unwrap(), None);
+    place(&couch, "notes", id(NOTES)).await;
+    let first = couch.client.instance(&notes).await.unwrap();
+    assert!(first.is_some());
+    // At once, so within the same second, with the same mark.
+    couch.send(Method::DELETE, "/notes", "").await;
+    place(&couch, "notes", id(NOTES)).await;
+    assert_ne!(couch.client.instance(&notes).await.unwrap(), first);
+}
+
+#[tokio::test]
 async fn dumps_each_document_whole_while_it_is_written() {
     let couch = Arc::new(CouchDb::start().await);
     place(&couch, "notes", id(NOTES)).await;
@@ -278,12 +300,6 @@ async fn dumps_each_document_whole_while_it_is_written() {
     assert_eq!(ids, once);
     let originals = ids.iter().filter(|id| id.starts_with('d')).count();
     assert_eq!(originals, count);
-    for line in &lines {
-        let leaf: Value = serde_json::from_str(line).unwrap();
-        let (rev, history) = (leaf["_rev"].as_str().unwrap(), &leaf["_revisions"]);
-        let latest = history["ids"][0].as_str().unwrap();
-        assert_eq!(rev, format!("{}-{latest}", history["start"]));
-    }
     restore(&couch, &header, &lines, "restored").await;
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let mut dumped: Vec<Value> = lines

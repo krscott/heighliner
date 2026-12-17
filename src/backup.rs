@@ -328,6 +328,14 @@ impl Backups {
     }
 }
 
+/// Removes the directory at `dir`, if there is one.
+fn remove_dir(dir: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
+}
+
 /// The tag on every snapshot a Backup takes, naming it, so that a
 /// repository can hold several Backups' snapshots, told apart.
 pub fn snapshot_tag(name: &BackupName) -> String {

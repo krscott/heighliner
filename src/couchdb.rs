@@ -45,6 +45,8 @@ pub enum Error {
     Status(StatusCode),
     /// The response is larger than [`http::MAX_BODY`].
     TooLarge,
+    /// CouchDB couldn't read this document.
+    Unread(String),
     InvalidResponse,
 }
 
@@ -64,6 +66,7 @@ impl fmt::Display for Error {
                 "local CouchDB response is over {} MiB",
                 http::MAX_BODY / 1024 / 1024
             ),
+            Self::Unread(id) => write!(f, "local CouchDB couldn't read the document {id:?}"),
             Self::InvalidResponse => f.write_str("unexpected local CouchDB response"),
         }
     }
@@ -137,10 +140,8 @@ pub struct SchedulerStatus {
 /// A page of a Database's changes feed.
 pub struct Changes {
     pub ids: Vec<String>,
-    /// Where the next page starts.
-    pub last_seq: Value,
-    /// Whether the feed had no more changes when it was read.
-    pub ended: bool,
+    /// Where the next page starts, unless this one was the last.
+    pub next: Option<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -480,6 +481,20 @@ impl Client {
         Ok(())
     }
 
+    /// Which instance of Database `name` the local CouchDB holds, which
+    /// changes when it's deleted and made again, or none if it's missing.
+    pub async fn instance(&self, name: &DatabaseName) -> Result<Option<String>, Error> {
+        #[derive(Deserialize)]
+        struct ShardMap {
+            _rev: String,
+        }
+        match self.get(&format!("/_node/_local/_dbs/{name}")).await {
+            Ok(ShardMap { _rev }) => Ok(Some(_rev)),
+            Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The number of revisions Database `name` keeps of each document's
     /// history.
     pub async fn revs_limit(&self, name: &DatabaseName) -> Result<u64, Error> {
@@ -499,8 +514,6 @@ impl Client {
         struct Feed {
             results: Vec<Change>,
             last_seq: Value,
-            #[serde(default)]
-            pending: u64,
         }
         #[derive(Deserialize)]
         struct Change {
@@ -515,11 +528,11 @@ impl Client {
             path.push_str(&format!("&since={}", http::percent_encode(&since)));
         }
         let feed: Feed = self.get(&path).await?;
-        let ended = feed.results.len() < limit || feed.pending == 0;
+        // A short page is one that found every shard's feed at its end.
+        let next = (feed.results.len() >= limit).then_some(feed.last_seq);
         Ok(Changes {
             ids: feed.results.into_iter().map(|change| change.id).collect(),
-            last_seq: feed.last_seq,
-            ended,
+            next,
         })
     }
 
@@ -548,6 +561,7 @@ impl Client {
         }
         #[derive(Deserialize)]
         struct Failure {
+            id: String,
             error: String,
         }
         // Without a rev, CouchDB opens all of a document's leaves.
@@ -566,7 +580,7 @@ impl Client {
             match leaf {
                 Leaf::Ok(doc) => leaves.push(doc),
                 Leaf::Error(failure) if failure.error == "not_found" => {}
-                Leaf::Error(_) => return Err(Error::InvalidResponse),
+                Leaf::Error(failure) => return Err(Error::Unread(failure.id)),
             }
         }
         Ok(leaves)

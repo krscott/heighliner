@@ -392,7 +392,7 @@ fn status_names_flags_replication_and_nodes() {
   nas:/srv/docs peer, is current with only the senders it reaches (as of 1970-01-01T00:00:00Z)
 Backups:
   db on nas (hourly; keeps the last 3, as of 1970-01-01T00:00:00Z)
-    /srv/db /srv/dumps database notes
+    /srv/db /srv/dumps; databases: notes
     laptop:/b: failed at 1970-01-01T00:00:00Z, 2 tries in a row; last snapshot at 1970-01-01T00:00:00Z; retention failed
     nas:/b: not tried yet
 Nodes:

@@ -170,10 +170,6 @@ pub struct Runner {
     making: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// The local CouchDB, and the Databases a run dumps from it, each by its
-/// local name and the Database it must hold.
-type Selected<'a> = (&'a couchdb::Client, Vec<(DatabaseName, DatabaseId)>);
-
 /// What a run's snapshots take, made ready once for all its Destinations.
 struct Prepared {
     /// The paths each snapshot takes: the Backup's, less its databases'
@@ -199,11 +195,11 @@ impl Runner {
         // As restic's ls names them: absolute, with no links or `..`.
         let (copies_dir, dumps_dir) = {
             let state_dir = fs::canonicalize(state_dir)?;
-            (state_dir.join("sqlite"), state_dir.join("couchdb"))
+            (state_dir.join("sqlite"), state_dir.join("couchdb-dumps"))
         };
         // Left by a run that was stopped with the daemon.
-        sqlite::remove(&copies_dir)?;
-        sqlite::remove(&dumps_dir)?;
+        super::remove_dir(&copies_dir)?;
+        super::remove_dir(&dumps_dir)?;
         Ok(Self {
             password_file,
             port,
@@ -416,7 +412,15 @@ impl Runner {
         backup: &Backup,
         databases: &BTreeMap<DatabaseName, DatabaseDeclaration>,
     ) -> Result<Prepared, String> {
-        let selected = self.select(&backup.databases, databases)?;
+        let selected = select(&backup.databases, databases)?;
+        let couchdb = match (&self.couchdb, selected.is_empty()) {
+            (_, true) => None,
+            (Some(couchdb), false) => Some(couchdb),
+            (None, false) => return Err(
+                "databases: this Node doesn't run heighliner's local CouchDB; enable services.heighliner.databases"
+                    .to_owned(),
+            ),
+        };
         if let Some(hook) = &backup.hook {
             run_hook(hook).await?;
         }
@@ -441,8 +445,8 @@ impl Runner {
         if let Some(staged) = staged.as_ref().filter(|staged| !staged.copies.is_empty()) {
             targets.push(staged.dir.to_string_lossy().into_owned());
         }
-        let dumps = match selected {
-            Some((couchdb, selected)) => {
+        let dumps = match couchdb {
+            Some(couchdb) => {
                 let dir = self.dumps_dir.join(name.as_str());
                 let dumps = dump::stage(couchdb, &selected, dir).await?;
                 targets.push(dumps.dir.to_string_lossy().into_owned());
@@ -463,34 +467,6 @@ impl Runner {
             staged,
             dumps,
         })
-    }
-
-    /// The local CouchDB and the Databases named in `names`, each with the
-    /// one `declared` under its name, unless it names none.
-    fn select(
-        &self,
-        names: &[DatabaseName],
-        declared: &BTreeMap<DatabaseName, DatabaseDeclaration>,
-    ) -> Result<Option<Selected<'_>>, String> {
-        if names.is_empty() {
-            return Ok(None);
-        }
-        let Some(couchdb) = &self.couchdb else {
-            return Err(
-                "databases: this Node doesn't run heighliner's local CouchDB; enable services.heighliner.databases"
-                    .to_owned(),
-            );
-        };
-        let selected = names
-            .iter()
-            .map(|name| match declared.get(name) {
-                Some(declaration) => Ok((name.clone(), declaration.id)),
-                None => Err(format!(
-                    "databases: this Node declares no Database named {name} in its databases"
-                )),
-            })
-            .collect::<Result<_, String>>()?;
-        Ok(Some((couchdb, selected)))
     }
 
     /// Keeps that `name`'s try at `destination` just took a snapshot,
@@ -693,8 +669,11 @@ impl Runner {
         if dirs.is_empty() {
             return None;
         }
-        let unchecked =
-            |why: String| Some(format!("can't check its database copies are in it: {why}"));
+        let unchecked = |why: String| {
+            Some(format!(
+                "can't check the copies and dumps of its databases are in it: {why}"
+            ))
+        };
         let Some(snapshot) = String::from_utf8_lossy(&backup.stdout)
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -890,6 +869,23 @@ async fn read_tail(pipe: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
         }
     }
     kept
+}
+
+/// The Databases named in `names`, each with the one `declared` under its
+/// name.
+fn select(
+    names: &[DatabaseName],
+    declared: &BTreeMap<DatabaseName, DatabaseDeclaration>,
+) -> Result<Vec<(DatabaseName, DatabaseId)>, String> {
+    names
+        .iter()
+        .map(|name| match declared.get(name) {
+            Some(declaration) => Ok((name.clone(), declaration.id)),
+            None => Err(format!(
+                "databases: this Node declares no Database named {name} in its databases"
+            )),
+        })
+        .collect()
 }
 
 /// Where the receiver of `destination`, which may be this Node, serves its
@@ -1157,7 +1153,10 @@ mod tests {
             };
         let taken = run(&runner, &only, &databases).await;
         assert_eq!((taken.error, taken.missing), (None, None));
-        assert!(!state.join("couchdb/db").exists(), "the dumps are removed");
+        assert!(
+            !state.join("couchdb-dumps/db").exists(),
+            "the dumps are removed"
+        );
 
         let on_disk = crate::backup::repository(&dest, &alpha);
         let restic = |args: &'static [&'static str]| {
@@ -1168,7 +1167,10 @@ mod tests {
                 String::from_utf8(output.stdout).unwrap()
             }
         };
-        let dumps = format!("{}/couchdb/db", fs::canonicalize(&state).unwrap().display());
+        let dumps = format!(
+            "{}/couchdb-dumps/db",
+            fs::canonicalize(&state).unwrap().display()
+        );
         let files = |listed: String| -> BTreeSet<String> {
             listed
                 .lines()

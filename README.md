@@ -489,37 +489,41 @@ the run ends.
 `databases` names Databases this Node declares, by their local names; with
 one, `paths` may be left out. After the SQLite copies, each run dumps each
 named Database from the [local CouchDB](#local-couchdb) through its HTTP API,
-paused or not, into `<state directory>/couchdb/<backup name>/<name>.ndjson`,
+paused or not, into `<state directory>/couchdb-dumps/<backup name>/<name>.ndjson`,
+`/var/lib/heighliner/couchdb-dumps/<backup name>/<name>.ndjson` by default,
 which its snapshots take, and removes the dumps when the run ends. CouchDB's
 own files, other Databases, `_security`, replication jobs and credentials
 aren't taken. A Database is dumped only while its name is marked as holding the
-UUID declared under it, checked before and after the dump, so a name reused
-for other data isn't backed up as the Database. If a named Database isn't
-declared, the Node doesn't run the local CouchDB, or a dump fails, no snapshot
-is taken and the run fails, saying why, and is tried again as a missed one is.
-A snapshot whose `excludes` leave out a dump, as `*.ndjson` would, is listed as
-missing that Database.
+UUID declared under it, in one instance from before the dump to after, so a
+name reused for other data, or deleted and made again meanwhile, isn't backed
+up as the Database. If a named Database isn't declared, the Node doesn't run
+the local CouchDB, or a dump fails, no snapshot is taken, not even of the
+Backup's `paths`, and the run fails, saying why, and is tried again as a missed
+one is. A snapshot whose `excludes` leave out a dump, as `*.ndjson` would, is
+listed as missing that Database.
 
 A dump's first line names its format, `heighliner-couchdb-dump/1`, the
 Database's UUID and local name, and its `_revs_limit`. Each line after holds a
 leaf revision of a document, as `_bulk_get?revs=true&attachments=true` gives
 it: every conflict and deleted leaf, and design documents, each with its
 revision history and its attachments inline. The last line,
-`{"end":true,"revisions":<n>}`, tells a whole dump from one cut short. Loading
-the leaves into a new, empty database with `_bulk_docs` and `"new_edits": false`
-restores them with their revisions; restore into a name no Database is declared
-under, so it isn't replicated. Each document's leaves are read together, but
-documents are read in batches, so a dump taken while apps write holds each
-document as it was at some moment during the dump, as replication would copy it,
-not the whole Database at one moment. Local documents (`_local/`), such as
-replication checkpoints, and the purge history aren't dumped. A batch is
-halved while its response is over 64 MiB, so one document with attachments
-larger than that can't be dumped, and its Backup fails naming it.
+`{"end":true,"revisions":<n>}`, tells a whole dump from one cut short. To
+restore one, make a new, empty database under a name no Database is declared
+under, so it isn't replicated, set its `_revs_limit` from the first line, then
+load the leaves with `_bulk_docs` and `"new_edits": false`, which keeps their
+revisions. Each document's leaves are read together, but documents are read
+in batches, so a dump taken while apps write holds each document as it was at
+some moment during the dump, as replication would copy it, not the whole
+Database at one moment. Local documents (`_local/`), such as replication
+checkpoints, and the purge history aren't dumped. A batch is halved while its
+response is over 64 MiB, so a document with more than about 48 MiB of
+attachments, which the response encodes in base64, can't be dumped, and its
+Backup fails naming it.
 
-Older versions can't read the record of a Backup with only `databases`, so
-their Receivers report it unreadable and apply no retention until upgraded;
-upgrade a Backup's Receivers before declaring one. A Backup with `paths` and
-`databases` reads as before on older versions.
+Older versions can't read the record of a Backup with only `databases`, and
+while any Backup's record can't be read, a Receiver applies retention to none.
+So upgrade every Node that receives Backups before declaring one. A Backup with
+`paths` and `databases` reads as before on older versions.
 
 restic and the hook run as heighliner's user, in its service's sandbox, which
 can only reach the tailnet. Files that user can't read are left out of a

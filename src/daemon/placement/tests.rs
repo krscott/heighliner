@@ -576,7 +576,15 @@ async fn a_pull_that_keeps_crashing_is_started_afresh() {
         .insert(pull.clone(), crashing(5));
     let mut unknown = config(&[("a", &active)]);
     unreadable(&mut unknown, "b");
+    placement.take_writes();
     placement.reconcile(&unknown).await.unwrap();
+    assert_eq!(
+        placement.take_writes(),
+        [
+            format!("DELETE /_replicator/{path}?rev=1-x"),
+            format!("PUT /_replicator/{path}"),
+        ]
+    );
     assert_eq!(placement.jobs()[&pull], placement.pulls("notes", "b", U));
     // A scheduler that can't be read restarts nothing.
     placement

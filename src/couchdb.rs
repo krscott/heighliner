@@ -402,14 +402,14 @@ impl Client {
             }
             security => (false, security?),
         };
-        let held = marked(&security);
+        let mark = Mark::of(&security);
         let security_object = security.as_object_mut().ok_or(Error::InvalidResponse)?;
         let mut changed = false;
-        match held {
-            Some(Some(held)) if held == id => {}
-            Some(Some(held)) => return Ok(Err(Collision::Holds(held))),
-            Some(None) => return Ok(Err(Collision::Unmarked)),
-            None => {
+        match mark {
+            Mark::Holds(held) if held == id => {}
+            Mark::Holds(held) => return Ok(Err(Collision::Holds(held))),
+            Mark::Foreign => return Ok(Err(Collision::Unmarked)),
+            Mark::Absent => {
                 // Whatever reached one this call created was written under
                 // its declared name.
                 if !created {
@@ -438,10 +438,11 @@ impl Client {
         Ok(Ok(()))
     }
 
-    /// Whether Database `name` exists and is marked as holding `id`.
+    /// Whether Database `name` exists and is marked as holding `id`. A
+    /// missing one isn't.
     pub async fn holds(&self, name: &DatabaseName, id: DatabaseId) -> Result<bool, Error> {
         match self.get(&format!("/{name}/_security")).await {
-            Ok(security) => Ok(marked(&security) == Some(Some(id))),
+            Ok(security) => Ok(Mark::of(&security) == Mark::Holds(id)),
             Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(false),
             Err(e) => Err(e),
         }
@@ -470,11 +471,24 @@ impl Client {
     }
 }
 
-/// The Database a `_security` object is marked as holding: None without a
-/// mark, and Some(None) for a mark heighliner didn't write.
-fn marked(security: &Value) -> Option<Option<DatabaseId>> {
-    let held = security.get(MARK)?.get("database").and_then(Value::as_str);
-    Some(held.and_then(|held| held.parse().ok()))
+/// What a Database's `_security` says it holds.
+#[derive(PartialEq, Eq)]
+enum Mark {
+    Absent,
+    Holds(DatabaseId),
+    /// A mark heighliner didn't write.
+    Foreign,
+}
+
+impl Mark {
+    fn of(security: &Value) -> Self {
+        let Some(mark) = security.get(MARK) else {
+            return Self::Absent;
+        };
+        let held = mark.get("database").and_then(Value::as_str);
+        held.and_then(|held| held.parse().ok())
+            .map_or(Self::Foreign, Self::Holds)
+    }
 }
 
 fn job_path(id: &str) -> Result<String, Error> {

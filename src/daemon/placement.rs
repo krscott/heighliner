@@ -54,8 +54,8 @@ fn parse_job_id(job: &str) -> Option<(NodeId, DatabaseId)> {
 }
 
 /// Brings the local CouchDB in line with `config`, and records in `claimed`
-/// the names that may be served. A failed request while stopping pulls
-/// ends the round with no name created. After that, each name and job
+/// the names that may be served. A failed listing, read or removal of a
+/// job while stopping pulls ends the round with no name created. After that, each name and job
 /// succeeds or fails on its own. The next round retries what failed.
 pub(crate) async fn reconcile(
     couchdb: &Client,
@@ -96,15 +96,16 @@ pub(crate) async fn reconcile(
     // A pull writes into its target whatever that holds, so before any name
     // is created or marked, stop each pull that isn't wanted, writes
     // elsewhere, or whose target isn't marked as holding its Database: one
-    // that was deleted, perhaps to be declared for another. A pull saved
-    // again below starts afresh anyway. So does one that keeps failing.
+    // that was deleted, perhaps to be declared for another. Removing a pull
+    // loses nothing: saved again below, it resumes from its checkpoints, and
+    // one that keeps failing gets CouchDB's shortest retry delay again.
     let mut stopped = false;
     for pull @ (source, id) in &owned {
         let job = job_id(source, *id);
         let Some(saved) = couchdb.job(&job).await? else {
             continue;
         };
-        // Only a shortcut, so a failed read means no.
+        // A failed read restarts nothing.
         let restart = || async {
             let status = couchdb.scheduler_status(&job).await.ok().flatten();
             status.is_some_and(|status| {
@@ -114,9 +115,9 @@ pub(crate) async fn reconcile(
         let reason = match wanted.get(pull) {
             None => "it isn't wanted".into(),
             Some(name) if !couchdb.targets(&saved, name) => "it writes elsewhere".into(),
-            // Kept if unknown, as when sources can't be read.
+            // A mark that can't be read keeps the job.
             Some(name) if !couchdb.holds(name, *id).await.unwrap_or(true) => {
-                format!("{name} isn't marked as holding it")
+                format!("{name} is missing or isn't marked as holding it")
             }
             Some(_) if restart().await => {
                 "it keeps failing, and CouchDB waits ever longer to retry it".into()

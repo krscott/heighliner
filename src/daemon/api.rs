@@ -24,6 +24,7 @@ use crate::config::{
     BACKUP_KIND, Change, Config, ConfigDb, Edit, EditError, Problem, REPLICA_KIND,
 };
 use crate::config_file::{self, Edits};
+use crate::daemon::placement::health::Health;
 use crate::database::{DatabaseChange, DatabaseDeclaration, DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
 use crate::input::RemoteInput;
@@ -57,6 +58,9 @@ pub(super) struct Api<T> {
     /// This Node's part in Backups, if it takes part.
     pub(super) backups: Option<Arc<Backups>>,
     pub(super) tvs: Arc<Tvs>,
+    /// What the local CouchDB last said of this Node's Databases, if it
+    /// replicates them.
+    pub(super) database_health: Option<Arc<Mutex<Health>>>,
 }
 
 impl<T: Clone> Clone for Api<T> {
@@ -77,6 +81,7 @@ impl<T: Clone> Clone for Api<T> {
             remote_input: self.remote_input.clone(),
             backups: self.backups.clone(),
             tvs: self.tvs.clone(),
+            database_health: self.database_health.clone(),
         }
     }
 }
@@ -530,13 +535,33 @@ impl<T: LocalApi + Clone> Api<T> {
             &devices,
             Timestamp::now(),
         );
+        let (databases, couchdb_problem) = match &self.database_health {
+            Some(health) => {
+                let health = health.lock().unwrap();
+                let databases = health.status(&me, &config, name_of);
+                let error = health.error().filter(|_| !databases.is_empty()).map(|error| {
+                    format!("can't read this Node's local CouchDB, so its Databases' state is unknown: {error}")
+                });
+                (databases, error)
+            }
+            None => {
+                let declares = config
+                    .databases
+                    .get(&me)
+                    .is_some_and(|mine| !mine.is_empty());
+                let text = "this Node declares Databases, but doesn't run its local CouchDB, so it neither holds nor serves them; run the daemon with --databases (services.heighliner.databases.enable on NixOS)";
+                (Vec::new(), declares.then(|| text.to_owned()))
+            }
+        };
         Status {
             node: me,
             nodes,
             items,
             backups,
+            databases,
             problems: file_error
                 .into_iter()
+                .chain(couchdb_problem)
                 .map(|text| api::Problem {
                     text,
                     about: Subject::Fleet,

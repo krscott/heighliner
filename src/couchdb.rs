@@ -5,6 +5,7 @@
 //! carry this client's administrator credentials, only those of the
 //! replication account, which administers just the Databases granted to it.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
@@ -123,7 +124,32 @@ pub enum State {
 pub struct SchedulerStatus {
     /// None until the scheduler has processed the document.
     pub state: Option<State>,
+    /// Crashes in a row, each soon after the job started. A job running
+    /// again keeps its count until it next stops.
     pub error_count: u64,
+    /// When the job last started, stopped or crashed, as `2026-11-21T07:39:10Z`.
+    #[serde(default)]
+    pub last_updated: Option<String>,
+    /// None unless it reports progress, as a running job does once it
+    /// has some. A failing job's error text isn't read: it can quote
+    /// either endpoint.
+    #[serde(default, deserialize_with = "progress")]
+    pub info: Option<Progress>,
+}
+
+/// Anything other than progress, such as an error, reads as none.
+fn progress<'de, D: serde::Deserializer<'de>>(info: D) -> Result<Option<Progress>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(info)?).unwrap_or(None))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Progress {
+    /// None while CouchDB doesn't know.
+    pub changes_pending: Option<u64>,
+    /// Since the replication began: each run starts from the counts in
+    /// its checkpoints, so it never goes down. CouchDB doesn't retry a
+    /// document until it changes again.
+    pub doc_write_failures: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -460,6 +486,92 @@ impl Client {
         Ok(())
     }
 
+    /// Database `name`'s update sequence, which changes with each write,
+    /// or None if it doesn't exist.
+    pub async fn update_seq(&self, name: &DatabaseName) -> Result<Option<Value>, Error> {
+        #[derive(Deserialize)]
+        struct Info {
+            update_seq: Value,
+        }
+        match self.get::<Info>(&format!("/{name}")).await {
+            Ok(info) => Ok(Some(info.update_seq)),
+            Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The IDs of Database `name`'s documents with unresolved conflicts,
+    /// each with how many leaf revisions conflict, the winner included.
+    /// Mango returns only those fields. It leaves design documents out, so
+    /// they are read whole, and all but those fields dropped. No body
+    /// reaches the caller.
+    pub async fn conflicts(&self, name: &DatabaseName) -> Result<BTreeMap<String, usize>, Error> {
+        #[derive(Deserialize)]
+        struct Doc {
+            _id: String,
+            #[serde(default)]
+            _conflicts: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct Found {
+            docs: Vec<Doc>,
+            bookmark: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Rows {
+            rows: Vec<Row>,
+        }
+        #[derive(Deserialize)]
+        struct Row {
+            doc: Option<Doc>,
+        }
+        const PAGE: usize = 1000;
+        let mut found = BTreeMap::new();
+        let mut add = |doc: Doc| {
+            if !doc._conflicts.is_empty() {
+                found.insert(doc._id, doc._conflicts.len() + 1);
+            }
+        };
+        let mut bookmark = None;
+        loop {
+            let mut query = json!({
+                "selector": {"_conflicts": {"$exists": true}},
+                "conflicts": true,
+                "fields": ["_id", "_conflicts"],
+                "limit": PAGE,
+            });
+            if let Some(bookmark) = &bookmark {
+                query["bookmark"] = json!(bookmark);
+            }
+            let body = self
+                .request(Method::POST, &format!("/{name}/_find"), Some(query))
+                .await?;
+            let page: Found = serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)?;
+            let full = page.docs.len() == PAGE;
+            page.docs.into_iter().for_each(&mut add);
+            if !full {
+                break;
+            }
+            // A full page without a new bookmark would end the listing
+            // short, or never end it.
+            match page.bookmark {
+                Some(next) if bookmark.as_ref() != Some(&next) => bookmark = Some(next),
+                _ => return Err(Error::InvalidResponse),
+            }
+        }
+        let design: Rows = self
+            .get(&format!(
+                "/{name}/_design_docs?include_docs=true&conflicts=true"
+            ))
+            .await?;
+        design
+            .rows
+            .into_iter()
+            .filter_map(|row| row.doc)
+            .for_each(add);
+        Ok(found)
+    }
+
     pub async fn scheduler_status(&self, id: &str) -> Result<Option<SchedulerStatus>, Error> {
         match self
             .get(&format!("/_scheduler/docs{}", job_path(id)?))
@@ -501,5 +613,7 @@ fn job_path(id: &str) -> Result<String, Error> {
     Ok(format!("/_replicator/{}", http::percent_encode(id)))
 }
 
+#[cfg(test)]
+pub(crate) mod test_instance;
 #[cfg(test)]
 mod tests;

@@ -140,7 +140,11 @@ async fn dumps_every_leaf_as_bulk_docs_takes_it_back() {
         ids(&lines),
         ["_design/app", "att", "big", "c", "c", "gone", "lines"]
     );
-    assert!(lines.iter().any(|line| line.contains("12345678901234567890123")));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("12345678901234567890123"))
+    );
 
     restore(&couch, &header, &lines, "restored").await;
     let all = ["_design/app", "att", "big", "c", "gone", "lines"];
@@ -150,9 +154,17 @@ async fn dumps_every_leaf_as_bulk_docs_takes_it_back() {
     );
     assert_eq!(original.len(), 7, "{original:#?}");
     assert_eq!(restored, original);
-    let deleted: Vec<&Value> = restored.iter().filter(|leaf| leaf["_deleted"] == true).collect();
+    let deleted: Vec<&Value> = restored
+        .iter()
+        .filter(|leaf| leaf["_deleted"] == true)
+        .collect();
     assert_eq!(deleted.len(), 2, "the tombstone and the deleted conflict");
-    assert!(couch.text("/restored/big").await.contains("12345678901234567890123"));
+    assert!(
+        couch
+            .text("/restored/big")
+            .await
+            .contains("12345678901234567890123")
+    );
 
     drop(dumps);
     assert!(!dir.path().join("dumps").exists());
@@ -182,7 +194,9 @@ async fn refuses_a_name_that_doesnt_hold_the_database() {
     place(&couch, "notes", id(NOTES)).await;
     let dumps = dir.path().join("both");
     let both = [(name("notes"), id(NOTES)), (name("plain"), id(OTHER))];
-    stage(&couch.client, &both, dumps.clone()).await.unwrap_err();
+    stage(&couch.client, &both, dumps.clone())
+        .await
+        .unwrap_err();
     assert!(!dumps.exists());
 }
 
@@ -196,16 +210,28 @@ async fn dumps_each_document_whole_while_it_is_written() {
         .map(|n| json!({"_id": format!("d{n:05}"), "n": 0}))
         .collect();
     let saved = couch
-        .send(Method::POST, "/notes/_bulk_docs", &json!({"docs": docs}).to_string())
+        .send(
+            Method::POST,
+            "/notes/_bulk_docs",
+            &json!({"docs": docs}).to_string(),
+        )
         .await;
     let mut revs: BTreeMap<String, String> = saved
         .as_array()
         .unwrap()
         .iter()
-        .map(|saved| (saved["id"].as_str().unwrap().to_owned(), saved["rev"].as_str().unwrap().to_owned()))
+        .map(|saved| {
+            (
+                saved["id"].as_str().unwrap().to_owned(),
+                saved["rev"].as_str().unwrap().to_owned(),
+            )
+        })
         .collect();
 
-    let (stop, writes) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let (stop, writes) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
     let writer = {
         let (couch, stop, writes) = (couch.clone(), stop.clone(), writes.clone());
         tokio::spawn(async move {
@@ -281,7 +307,9 @@ async fn splits_reads_too_large_for_one_response() {
     };
     let large = attachment(25).to_string();
     for doc in ["a", "b", "c"] {
-        couch.send(Method::PUT, &format!("/notes/{doc}"), &large).await;
+        couch
+            .send(Method::PUT, &format!("/notes/{doc}"), &large)
+            .await;
     }
     let dir = tempfile::tempdir().unwrap();
     let notes = [(name("notes"), id(NOTES))];

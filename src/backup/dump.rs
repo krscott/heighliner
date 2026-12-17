@@ -64,7 +64,8 @@ pub async fn stage(
     databases: &[(DatabaseName, DatabaseId)],
     dir: PathBuf,
 ) -> Result<Dumps, String> {
-    super::sqlite::remove(&dir).map_err(|error| format!("can't clear {}: {error}", dir.display()))?;
+    super::sqlite::remove(&dir)
+        .map_err(|error| format!("can't clear {}: {error}", dir.display()))?;
     let mut dumps = Dumps {
         dir,
         files: Vec::new(),

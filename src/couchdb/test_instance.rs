@@ -76,7 +76,10 @@ impl CouchDb {
         let mut couchdb = None;
         for _ in 0..300 {
             let uri = fs::read_to_string(&uri_file).unwrap_or_default();
-            let address = uri.trim().trim_start_matches("http://").trim_end_matches('/');
+            let address = uri
+                .trim()
+                .trim_start_matches("http://")
+                .trim_end_matches('/');
             if let Ok(address) = address.parse::<SocketAddrV4>() {
                 let client = Client::at(address, PASSWORD);
                 if client.request(Method::GET, "/_up", None).await.is_ok() {

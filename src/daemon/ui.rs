@@ -743,15 +743,19 @@ fn database_actions(
         .collect();
     html! {
         @if database.paused {
-            p.note { "Replication is paused here. Local applications still read and write it." }
+            p.note { "Replication is paused here. That alone doesn't change local access to it." }
         }
+        // Each card has these controls, so their names say which Database.
         div.actions {
-            (button(&actions::database_paused(database.id), &[("paused", paused)], label))
+            form.inline method="post" action=(local(actions::database_paused(database.id))) {
+                input type="hidden" name="paused" value=(paused);
+                button aria-label=(format!("{label} of {name}")) { (label) }
+            }
             details.confirm {
-                summary.danger { "Remove" }
+                summary.danger aria-label=(format!("Remove {name}")) { "Remove" }
                 p.note {
-                    (here) " stops replicating it. Nothing is deleted: whatever " code { (name) }
-                    " holds on " (here) " stays there."
+                    (here) " stops replicating it, and once its Database Clients' accounts there are next updated, they can't make new requests to it. Nothing is deleted: whatever "
+                    code { (name) } " holds on " (here) " stays there."
                 }
                 @for backup in &backups {
                     p.callout {

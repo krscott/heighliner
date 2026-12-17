@@ -2276,16 +2276,25 @@ async fn databases_are_paused_and_removed_here_by_uuid() {
         .merge(db.store(), Timestamp::now());
 
     let (_, _, body) = get_page(&daemon, ITEMS).await;
-    for id in [notes, journal] {
+    for (id, name) in [(notes, "notes"), (journal, "journal")] {
         let pause = format!(
-            r#"action="/ui/databases/{id}/paused"><input type="hidden" name="paused" value="true"><button>Pause replication</button>"#
+            r#"action="/ui/databases/{id}/paused"><input type="hidden" name="paused" value="true"><button aria-label="Pause replication of {name}">Pause replication</button>"#
         );
         assert!(body.contains(&pause), "{pause} in {body}");
+        let remove =
+            format!(r#"<summary class="danger" aria-label="Remove {name}">Remove</summary>"#);
+        assert!(body.contains(&remove), "{remove} in {body}");
         assert!(
             body.contains(&format!(r#"action="/ui/databases/{id}/remove""#)),
             "{body}"
         );
     }
+    // Removing costs local applications their access, but no documents.
+    assert_eq!(
+        body.matches("stops replicating it, and once its Database Clients' accounts there are next updated, they can't make new requests to it. Nothing is deleted").count(),
+        2,
+        "{body}"
+    );
     // Only journal, which no other Node declares, needs its UUID kept, and
     // only this Node's Backup of it fails once it's removed.
     assert_eq!(
@@ -2340,10 +2349,13 @@ async fn databases_are_paused_and_removed_here_by_uuid() {
         if paused {
             let (_, _, page) = get_page(&daemon, ITEMS).await;
             assert!(
-                page.contains("Local applications still read and write it."),
+                page.contains("That alone doesn't change local access to it."),
                 "{page}"
             );
-            assert!(page.contains(">Resume replication<"), "{page}");
+            assert!(
+                page.contains(r#"aria-label="Resume replication of notes">Resume replication<"#),
+                "{page}"
+            );
         }
     }
     assert_eq!(paused_on(&daemon, "n-nas", notes), Some(false));

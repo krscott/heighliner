@@ -1112,6 +1112,32 @@ async fn status_lists_declared_databases_only_with_the_local_couchdb() {
     };
     assert_eq!(database.name.as_str(), "notes");
     assert_eq!(database.checked, None);
+
+    // A CouchDB that can't be set up is a problem only while a Database is
+    // declared, and stops being one once it is set up.
+    let failed = crate::couchdb::Error::Timeout;
+    daemon.database_health.lock().unwrap().set_up(Err(&failed));
+    let status = daemon.api().status().await;
+    let [problem] = &status.problems[..] else {
+        panic!("{:?}", status.problems)
+    };
+    assert!(
+        problem
+            .text
+            .starts_with("can't read this Node's local CouchDB"),
+        "{}",
+        problem.text
+    );
+    fs::write(config_file(dir.path()), "").unwrap();
+    assert!(settle(&daemon));
+    let status = daemon.api().status().await;
+    assert!(status.databases.is_empty());
+    assert!(status.problems.is_empty(), "{:?}", status.problems);
+    fs::write(config_file(dir.path()), text).unwrap();
+    assert!(settle(&daemon));
+    daemon.database_health.lock().unwrap().set_up(Ok(()));
+    let status = daemon.api().status().await;
+    assert!(status.problems.is_empty(), "{:?}", status.problems);
 }
 
 #[tokio::test]

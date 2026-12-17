@@ -1485,11 +1485,12 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
         tasks.spawn(async move {
             let mut delay = Duration::from_secs(1);
             while let Err(error) = couchdb.ensure_replicator().await {
-                setup.lock().unwrap().unreachable(&error);
+                setup.lock().unwrap().set_up(Err(&error));
                 tracing::warn!(%error, "can't set up the replication account; retrying in {}s", delay.as_secs());
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(60));
             }
+            setup.lock().unwrap().set_up(Ok(()));
             loop {
                 // First after a pull round, failed or not, so that one
                 // that succeeds restores a lost state directory's records

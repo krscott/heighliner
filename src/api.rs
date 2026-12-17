@@ -190,6 +190,7 @@ pub struct DatabaseStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseCheck {
+    /// When its pulls were read.
     pub at: Timestamp,
     pub placement: Placement,
     /// One for each other Node that declares it, or that a job still
@@ -248,8 +249,8 @@ pub enum PullState {
     /// It keeps failing, as while the source can't be reached, and CouchDB
     /// retries it, waiting longer each time. `errors` counts failures in a
     /// row that came soon after it started, so it is 0 when it failed after
-    /// running a while. A job running again counts as failing until it has
-    /// run for two minutes, as CouchDB judges.
+    /// running a while. A job running again with such failures counts as
+    /// failing until it has run for two minutes, as CouchDB judges.
     Retrying { errors: u64 },
     /// CouchDB stopped it for good. Placement saves it again.
     Stopped,

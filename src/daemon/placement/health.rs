@@ -29,7 +29,8 @@ use crate::model::NodeId;
 #[derive(Default)]
 pub(crate) struct Health {
     checked: BTreeMap<DatabaseName, Checked>,
-    /// Why the latest check couldn't list the replication jobs.
+    /// Why the local CouchDB couldn't be set up, or the latest check
+    /// couldn't list its replication jobs.
     error: Option<String>,
 }
 
@@ -94,9 +95,9 @@ impl Health {
         self.error.as_deref()
     }
 
-    /// Records why the local CouchDB couldn't be set up, before any check.
-    pub(crate) fn unreachable(&mut self, error: &crate::couchdb::Error) {
-        self.error = Some(error.to_string());
+    /// Records whether the local CouchDB could be set up, before any check.
+    pub(crate) fn set_up(&mut self, result: Result<(), &crate::couchdb::Error>) {
+        self.error = result.err().map(ToString::to_string);
     }
 }
 
@@ -167,7 +168,10 @@ pub(crate) async fn check(
                 }
                 Some(_) => match couchdb.scheduler_status(&job_id(source, id)).await {
                     Ok(status) => pull_state(status, Timestamp::now()),
-                    Err(_) => PullState::Unknown,
+                    Err(error) => {
+                        tracing::warn!(%error, "can't read the pull of Database {id} from {source}, so its state is unknown");
+                        PullState::Unknown
+                    }
                 },
             };
             read.push((source.clone(), state));
@@ -184,7 +188,7 @@ pub(crate) async fn check(
         });
         let previous = previous.flatten().unwrap_or_default();
         let conflicts = if placement == Placement::Placed {
-            scan(couchdb, name, previous).await
+            scan(couchdb, name, previous, at).await
         } else {
             Scan {
                 seq: None,
@@ -206,8 +210,8 @@ pub(crate) async fn check(
 }
 
 /// Lists Database `name`'s conflicts again, unless it is unchanged since
-/// `previous`.
-async fn scan(couchdb: &Client, name: &DatabaseName, previous: Scan) -> Scan {
+/// `previous`, and dates those not seen before with the check's time `at`.
+async fn scan(couchdb: &Client, name: &DatabaseName, previous: Scan, at: Timestamp) -> Scan {
     // Read before listing, so a write in between lists them again next time.
     let seq = match couchdb.update_seq(name).await {
         Ok(Some(seq)) => seq,
@@ -237,9 +241,8 @@ async fn scan(couchdb: &Client, name: &DatabaseName, previous: Scan) -> Scan {
             ..previous
         };
     };
-    let now = Timestamp::now();
     let docs = found.into_iter().map(|(doc, revisions)| {
-        let first_seen = previous.docs.get(&doc).map_or(now, |(_, at)| *at);
+        let first_seen = previous.docs.get(&doc).map_or(at, |(_, seen)| *seen);
         (doc, (revisions, first_seen))
     });
     Scan {
@@ -280,13 +283,6 @@ fn pull_state(status: Option<SchedulerStatus>, now: Timestamp) -> PullState {
 
 /// A UTC time written as CouchDB writes it, such as `2026-11-21T07:39:10Z`.
 fn parse_utc(text: &str) -> Option<Timestamp> {
-    let number = |range: std::ops::Range<usize>| -> Option<u64> {
-        let digits = text.get(range)?;
-        digits
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| digits.parse().ok())?
-    };
     let shape = text.len() == 20
         && text.bytes().enumerate().all(|(i, b)| match i {
             4 | 7 => b == b'-',
@@ -298,6 +294,7 @@ fn parse_utc(text: &str) -> Option<Timestamp> {
     if !shape {
         return None;
     }
+    let number = |range: std::ops::Range<usize>| text[range].parse::<u64>().ok();
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
     if !(1970..=9999).contains(&year)

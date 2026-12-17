@@ -550,8 +550,10 @@ impl<T: LocalApi + Clone> Api<T> {
                     .databases
                     .get(&me)
                     .is_some_and(|mine| !mine.is_empty());
-                let text = "this Node declares Databases, but doesn't run its local CouchDB, so it neither holds nor serves them; run the daemon with --databases (services.heighliner.databases.enable on NixOS)";
-                (Vec::new(), declares.then(|| text.to_owned()))
+                let text = format!(
+                    "this Node declares Databases, but doesn't run its local CouchDB, so it neither holds nor serves them; {ENABLE_DATABASES}"
+                );
+                (Vec::new(), declares.then_some(text))
             }
         };
         Status {
@@ -1179,6 +1181,10 @@ impl<T: LocalApi + Clone> Api<T> {
         self.applied()
     }
 }
+
+/// How to have a Node run its local CouchDB.
+pub(super) const ENABLE_DATABASES: &str =
+    "run the daemon with --databases (services.heighliner.databases.enable on NixOS)";
 
 /// The Database `name` names: by UUID, or by a local name, on `on` if that
 /// Node has it, or else that only one Database has on any Node. A UUID is

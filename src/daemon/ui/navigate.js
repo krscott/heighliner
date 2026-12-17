@@ -154,7 +154,14 @@ async function visit(url, submission, destination) {
       }
       return;
     }
-    commit(response.redirected ? new URL(response.url) : url, destination, page);
+    const landed = response.redirected ? new URL(response.url) : url;
+    // fetch drops a redirect's fragment. Back on the form's page, return to
+    // the section that holds the form, as the redirect does without scripts.
+    const section = submission?.form.closest("section[id]");
+    if (section && landed.pathname === location.pathname && landed.search === location.search) {
+      landed.hash = section.id;
+    }
+    commit(landed, destination, page);
     if (interrupted) report(uncertain);
   } catch {
     if (!signal.aborted) {

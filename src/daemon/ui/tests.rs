@@ -1692,7 +1692,11 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
         .await
         .unwrap()
         .with_tvs(crate::tv::Tvs::plain(peer_dir.path(), tv.addr.port()))
-        .with_remote_input(RemoteInput::Ready(input.clone()));
+        .with_remote_input(RemoteInput::Ready(input.clone()))
+        .with_databases(crate::couchdb::Client::at(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+            crate::couchdb::test_instance::PASSWORD,
+        ));
     let _peer = destination.listen().await.unwrap();
     let mut entry = Daemon::open(fake.clone(), dir.path(), port).await.unwrap();
     let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
@@ -1863,6 +1867,36 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     );
     assert_eq!(destination.db().lock().unwrap().config().items.len(), 1);
     assert!(entry.db().lock().unwrap().config().items.is_empty());
+    assert!(items.contains(r#"action="/via/n-desktop/ui/databases""#));
+    let post = Request::post("/via/n-desktop/ui/databases")
+        .header(header::HOST, &host)
+        .header(header::ORIGIN, format!("https://{host}"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("name=notes"))
+        .unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(connect().await))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let response = sender.send_request(post).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/via/n-desktop/items#databases"
+    );
+    let declares = |daemon: &Daemon<Fake>, node: &str| {
+        let node = crate::model::NodeId::new(node).unwrap();
+        daemon
+            .db()
+            .lock()
+            .unwrap()
+            .config()
+            .databases
+            .contains_key(&node)
+    };
+    assert!(declares(&destination, "n-desktop"));
+    assert!(!declares(&entry, "n-laptop"));
     for path in [
         "/via/n-desktop/node/hello",
         "/via/n-desktop/api/v1/status",
@@ -1916,7 +1950,7 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
 }
 
 #[tokio::test]
-async fn data_shows_databases_only_when_this_node_declares_them() {
+async fn data_shows_databases_only_when_this_node_runs_couchdb() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
     let (_, _, body) = get_page(&daemon, ITEMS).await;
@@ -1941,8 +1975,24 @@ async fn data_shows_databases_only_when_this_node_declares_them() {
         .declare(Timestamp::now(), &declared);
     let (_, _, body) = get_page(&daemon, ITEMS).await;
     assert!(!body.contains("id=\"databases\""), "{body}");
+    assert!(!body.contains(actions::CREATE_DATABASE), "{body}");
     let (_, _, home) = get_page(&daemon, "/").await;
     assert!(home.contains("doesn't run its local CouchDB"), "{home}");
+    // A page left open from before can't declare one either.
+    for (path, form) in [
+        (actions::CREATE_DATABASE, "name=journal".to_owned()),
+        (
+            actions::JOIN_DATABASE,
+            format!("database={}", crate::database::DatabaseId::generate()),
+        ),
+    ] {
+        let (code, _, body) = post_form(&daemon, path, &form, OURS).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.contains("can&#39;t hold Databases") || body.contains("can't hold Databases"),
+            "{body}"
+        );
+    }
     // With it, the page lists them from the last check without asking
     // CouchDB, here one that can't be reached.
     let couchdb = crate::couchdb::Client::at(
@@ -1957,6 +2007,181 @@ async fn data_shows_databases_only_when_this_node_declares_them() {
         "{body}"
     );
     assert!(body.contains(">not checked yet<"), "{body}");
+}
+
+/// This Node's Database Declarations, as (local name, UUID).
+fn declared_here(daemon: &Daemon<Fake>) -> Vec<(String, crate::database::DatabaseId)> {
+    let config = daemon.db().lock().unwrap().config();
+    let me = crate::model::NodeId::new("n-laptop").unwrap();
+    config
+        .databases
+        .get(&me)
+        .into_iter()
+        .flatten()
+        .map(|(name, declaration)| (name.to_string(), declaration.id))
+        .collect()
+}
+
+#[tokio::test]
+async fn databases_are_created_and_joined_on_the_data_page() {
+    use crate::database::{DatabaseDeclaration, DatabaseId, DatabaseName};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(device("laptop", UserId::new(1), "127.0.0.1"));
+    fake.add_device(device("nas", UserId::new(1), "127.0.0.2"));
+    let couchdb = crate::couchdb::Client::at(
+        std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+        crate::couchdb::test_instance::PASSWORD,
+    );
+    let daemon = Daemon::open(fake, dir.path(), 1)
+        .await
+        .unwrap()
+        .with_databases(couchdb);
+    // The first Database can be created; there is none to join.
+    let (_, _, body) = get_page(&daemon, ITEMS).await;
+    assert!(body.contains("This Node declares no Databases."), "{body}");
+    assert!(
+        body.contains(&format!(r#"action="{}""#, actions::CREATE_DATABASE)),
+        "{body}"
+    );
+    assert!(!body.contains(actions::JOIN_DATABASE), "{body}");
+
+    // The NAS declares notes, and another Database as notes-old. A Node
+    // that has left the Fleet declares one only it held.
+    let notes: DatabaseId = "4f0c2b1e-8a3d-4c5e-9f6a-7b8c9d0e1f2a".parse().unwrap();
+    let old: DatabaseId = "9e8d7c6b-5a4f-4e3d-8c2b-1a0f9e8d7c6b".parse().unwrap();
+    let gone: DatabaseId = "1b2c3d4e-5f60-4718-9a2b-3c4d5e6f7081".parse().unwrap();
+    for (node, databases) in [
+        ("n-nas", &[("notes", notes), ("notes-old", old)][..]),
+        ("n-gone", &[("gone", gone)]),
+    ] {
+        let node = crate::model::NodeId::new(node).unwrap();
+        let mut db = ConfigDb::new(node, crate::record::Store::default());
+        let declared = crate::config_file::Declared {
+            databases: databases
+                .iter()
+                .map(|(name, id)| {
+                    let name = DatabaseName::new((*name).to_owned()).unwrap();
+                    (
+                        name,
+                        DatabaseDeclaration {
+                            id: *id,
+                            paused: false,
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        db.declare(Timestamp::now(), &declared);
+        daemon
+            .db()
+            .lock()
+            .unwrap()
+            .merge(db.store(), Timestamp::now());
+    }
+    let (_, _, body) = get_page(&daemon, ITEMS).await;
+    let option =
+        |id: DatabaseId, name: &str| format!(r#"<option value="{id}">{name} · {id}</option>"#);
+    // Each is offered by name and UUID, after a choice that joins none.
+    let choices = format!(
+        r#"<select name="database" required><option value="">Choose one</option>{}{}</select>"#,
+        option(notes, "notes"),
+        option(old, "notes-old"),
+    );
+    assert!(body.contains(&choices), "{choices} in {body}");
+
+    // Only the daemon's own pages can declare one.
+    for path in [actions::CREATE_DATABASE, actions::JOIN_DATABASE] {
+        let form = format!("name=mine&database={notes}");
+        let (code, _, _) = post_form(&daemon, path, &form, Some("http://evil.example")).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(declared_here(&daemon), []);
+
+    // A name that is invalid or another Database's is refused, and
+    // creating never joins.
+    for (name, code, says) in [
+        ("Notes", StatusCode::BAD_REQUEST, "start with a-z"),
+        ("notes", StatusCode::CONFLICT, "already uses the name notes"),
+    ] {
+        let form = format!("name={name}");
+        let (got, _, body) = post_form(&daemon, actions::CREATE_DATABASE, &form, OURS).await;
+        assert_eq!(got, code, "{body}");
+        assert!(body.contains("Couldn't create the Database"), "{body}");
+        assert!(body.contains(says), "{body}");
+        assert!(body.contains(&crumbs(&[(ITEMS, "Data")])), "{body}");
+    }
+    assert_eq!(declared_here(&daemon), []);
+
+    let (code, location, _) =
+        post_form(&daemon, actions::CREATE_DATABASE, "name=+journal+", OURS).await;
+    assert_eq!(
+        (code, location.as_deref()),
+        (StatusCode::SEE_OTHER, Some("/items#databases"))
+    );
+    let journal = match &declared_here(&daemon)[..] {
+        [(name, id)] if name == "journal" && ![notes, old].contains(id) => *id,
+        other => panic!("{other:?}"),
+    };
+
+    // Joining names a Database by UUID only, never by its name.
+    for (database, name, code, says) in [
+        (
+            "notes",
+            "",
+            StatusCode::BAD_REQUEST,
+            "choose a Database to join",
+        ),
+        (
+            "00000000-0000-4000-8000-000000000000",
+            "",
+            StatusCode::NOT_FOUND,
+            "any more; reload the Data page",
+        ),
+        (
+            &notes.to_string(),
+            "journal",
+            StatusCode::CONFLICT,
+            "already uses the name journal",
+        ),
+        (
+            &notes.to_string(),
+            "Bad",
+            StatusCode::BAD_REQUEST,
+            "start with a-z",
+        ),
+    ] {
+        let form = format!("database={database}&name={name}");
+        let (got, _, body) = post_form(&daemon, actions::JOIN_DATABASE, &form, OURS).await;
+        assert_eq!(got, code, "{database}: {body}");
+        assert!(body.contains("Couldn't join the Database"), "{body}");
+        assert!(body.contains(says), "{body}");
+    }
+    assert_eq!(declared_here(&daemon), [("journal".to_owned(), journal)]);
+
+    // Without a local name, it takes the one most Nodes give it.
+    let form = format!("database={notes}&name=");
+    let (code, location, _) = post_form(&daemon, actions::JOIN_DATABASE, &form, OURS).await;
+    assert_eq!(
+        (code, location.as_deref()),
+        (StatusCode::SEE_OTHER, Some("/items#databases"))
+    );
+    assert_eq!(
+        declared_here(&daemon),
+        [("journal".to_owned(), journal), ("notes".to_owned(), notes)]
+    );
+    // A stale page can't declare it twice.
+    let form = format!("database={notes}&name=again");
+    let (code, _, body) = post_form(&daemon, actions::JOIN_DATABASE, &form, OURS).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("already declares database"), "{body}");
+
+    // What this Node declares is no longer offered to join.
+    let (_, _, body) = get_page(&daemon, ITEMS).await;
+    assert!(!body.contains(&option(notes, "notes")), "{body}");
+    assert!(body.contains(&option(old, "notes-old")), "{body}");
+    assert!(!body.contains("This Node declares no Databases."), "{body}");
 }
 
 #[test]

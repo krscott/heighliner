@@ -75,6 +75,11 @@ enum Command {
         /// and 127.0.0.1:15985 free.
         #[arg(long)]
         databases: bool,
+        /// Give Database Client CLIENT an account in the local CouchDB
+        /// that reads and writes the Database this Node declares as
+        /// DATABASE. Needs the systemd credential couchdb-client-CLIENT.
+        #[arg(long, value_name = "CLIENT=DATABASE", requires = "databases")]
+        database_client: Vec<heighliner::database::DatabaseClient>,
         /// Combined PEM key and certificate chain for the HTTPS UI.
         #[arg(long)]
         https_pem: Option<PathBuf>,
@@ -282,6 +287,7 @@ fn main() -> ExitCode {
             syncthing_api_key_file,
             remote_input,
             databases,
+            database_client,
             https_pem,
             https_port,
             backup_port,
@@ -304,7 +310,7 @@ fn main() -> ExitCode {
                 https: https_pem.map(|path| (https_port, path)),
                 backup_port,
                 backup_password_file,
-                databases,
+                databases: databases.then_some(database_client),
             })
             .map_err(|error| error.to_string())
         }),

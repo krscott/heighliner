@@ -445,7 +445,15 @@ in
               cfg.https.port
             ]
             ++ lib.optional cfg.remoteInput.enable "--remote-input"
-            ++ lib.optional cfg.databases.enable "--databases"
+            ++ lib.optionals cfg.databases.enable (
+              [ "--databases" ]
+              ++ lib.concatLists (
+                lib.mapAttrsToList (name: client: [
+                  "--database-client"
+                  "${name}=${client.database}"
+                ]) cfg.databases.clients
+              )
+            )
           )
         );
         # /dev/uinput is the daemon's alone; the user's own sessions don't

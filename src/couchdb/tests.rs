@@ -12,7 +12,7 @@ const ID: &str = "dd7d9254-577f-44a8-a71c-2b25ec016a71";
 fn client() -> Client {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("couchdb-password"), PASSWORD).unwrap();
-    Client::from_directory(dir.path().to_owned()).unwrap()
+    Client::from_directory(dir.path().to_owned(), &[]).unwrap()
 }
 
 fn authorization() -> String {
@@ -82,7 +82,7 @@ fn loads_only_the_module_credential_and_redacts_it() {
             std::fs::write(dir.path().join("couchdb-password"), value).unwrap();
         }
         assert!(matches!(
-            Client::from_directory(dir.path().to_owned()),
+            Client::from_directory(dir.path().to_owned(), &[]),
             Err(Error::Credential)
         ));
     }
@@ -243,15 +243,20 @@ async fn the_replication_account_is_set_up_without_dropping_security_rules() {
     claimed["admins"]["names"] = json!(["alice", REPLICATOR]);
     claimed["heighliner"] = json!({"database": ID});
     let other = "0b9c4f43-2a0e-4c4f-9a39-5d2b4bd3c2a1";
+    let saved_replicator = json!({
+        "_id": "org.couchdb.user:heighliner-replicator",
+        "_rev": "1-a",
+        "name": REPLICATOR,
+        "derived_key": "kept until the password is hashed again",
+        "roles": ["granted-by-hand"],
+        "type": "user",
+    });
     let empty = json!({"doc_count":0,"doc_del_count":0});
     let created = (201, json!({"ok":true}));
     let (client, mut requests) = server(vec![
         (404, Value::Null),
         created.clone(),
-        (
-            200,
-            json!({"_id":"org.couchdb.user:heighliner-replicator","_rev":"1-a"}),
-        ),
+        (200, saved_replicator.clone()),
         created.clone(),
         // A new Database is marked and granted in one write, whatever
         // reached it meanwhile.
@@ -304,23 +309,23 @@ async fn the_replication_account_is_set_up_without_dropping_security_rules() {
         Err(Error::Status(StatusCode::UNAUTHORIZED))
     ));
     let user = "/_users/org.couchdb.user:heighliner-replicator";
-    let mut doc = json!({
+    let created = json!({
         "name": REPLICATOR,
         "password": client.replicator.password,
         "roles": [],
         "type": "user",
     });
-    for rev in [None, Some("1-a")] {
+    let mut reset = saved_replicator;
+    reset["password"] = json!(client.replicator.password);
+    reset["roles"] = json!([]);
+    for doc in [created, reset] {
         assert_eq!(
             requests.recv().await.unwrap(),
             (Method::GET, user.into(), Value::Null)
         );
-        if let Some(rev) = rev {
-            doc["_rev"] = json!(rev);
-        }
         assert_eq!(
             requests.recv().await.unwrap(),
-            (Method::PUT, user.into(), doc.clone())
+            (Method::PUT, user.into(), doc)
         );
     }
     let create = (Method::PUT, "/notes".to_owned(), Value::Null);
@@ -379,5 +384,55 @@ async fn errors_never_echo_response_data() {
 fn rejects_reserved_job_ids() {
     for id in ["", ".", "..", "_all_docs", "_design/other"] {
         assert!(matches!(job_path(id), Err(Error::InvalidJobId)));
+    }
+}
+
+#[test]
+fn loads_each_valid_client_credential_and_redacts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("couchdb-password"), PASSWORD).unwrap();
+    let app = "1111111111111111111111111111111111111111111111111111111111111111";
+    std::fs::write(dir.path().join("couchdb-client-app"), app).unwrap();
+    std::fs::write(dir.path().join("couchdb-client-short"), &app[1..]).unwrap();
+    let clients: Vec<DatabaseClient> = ["app=notes", "short=notes", "missing=notes"]
+        .iter()
+        .map(|client| client.parse().unwrap())
+        .collect();
+    let client = Client::from_directory(dir.path().to_owned(), &clients).unwrap();
+    let [account] = client.accounts() else {
+        panic!("{:?}", client.accounts());
+    };
+    assert_eq!(account.client, clients[0]);
+    assert_eq!(account.user(), "heighliner-client-app");
+    assert_eq!(account.password, app);
+    assert!(!format!("{client:?}").contains(app));
+}
+
+#[tokio::test]
+async fn a_member_role_is_admitted_only_where_its_database_is_held() {
+    let id: DatabaseId = ID.parse().unwrap();
+    let marked = json!({"heighliner": {"database": ID}, "members": {"names": ["bob"]}, "x": 1});
+    let mut admitted = marked.clone();
+    admitted["members"]["roles"] = json!([format!("heighliner-database:notes:{ID}")]);
+    let (client, mut requests) = server(vec![
+        (200, marked),
+        (200, json!({"ok": true})),
+        (200, admitted.clone()),
+        (200, json!({"heighliner": {"database": "0b9c4f43-2a0e-4c4f-9a39-5d2b4bd3c2a1"}, "members": {"roles": ["_admin"]}})),
+        (200, json!({"members": {"roles": ["_admin"]}})),
+        (200, json!({"heighliner": {"database": ID}, "members": {"names": [], "roles": []}})),
+        (404, Value::Null),
+    ])
+    .await;
+    let db = DatabaseName::new("notes").unwrap();
+    for _ in 0..6 {
+        client.admit(&db, id).await.unwrap();
+    }
+    let get = (Method::GET, "/notes/_security".to_owned(), Value::Null);
+    assert_eq!(requests.recv().await.unwrap(), get);
+    let put = (Method::PUT, "/notes/_security".to_owned(), admitted);
+    assert_eq!(requests.recv().await.unwrap(), put);
+    for _ in 0..5 {
+        assert_eq!(requests.recv().await.unwrap(), get);
     }
 }

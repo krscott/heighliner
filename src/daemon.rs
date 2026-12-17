@@ -26,6 +26,7 @@ use crate::bluetooth::{Bluetooth, Bluez};
 use crate::config::{BACKUP_KIND, Config, ConfigDb};
 use crate::config_file::{self, ConfigFile, Declared};
 use crate::couchdb;
+use crate::database::DatabaseClient;
 use crate::discovery;
 use crate::hlc::{Hlc, Timestamp};
 use crate::input::RemoteInput;
@@ -1324,8 +1325,9 @@ pub struct Options {
     /// this Node takes no snapshots of its Backups.
     pub backup_password_file: Option<PathBuf>,
     /// Whether to replicate Databases through the local CouchDB, whose
-    /// credential systemd supplies.
-    pub databases: bool,
+    /// credential systemd supplies, and the Database Clients to give
+    /// accounts there, whose credentials systemd supplies too.
+    pub databases: Option<Vec<DatabaseClient>>,
 }
 
 /// How the daemon reaches the Syncthing instance it drives.
@@ -1362,8 +1364,8 @@ pub async fn run(options: Options) -> Result<(), Error> {
         source,
     })?;
     daemon = daemon.with_backups(backups);
-    if options.databases {
-        let couchdb = couchdb::Client::from_systemd().map_err(Error::Databases)?;
+    if let Some(clients) = &options.databases {
+        let couchdb = couchdb::Client::from_systemd(clients).map_err(Error::Databases)?;
         daemon = daemon.with_databases(couchdb);
     }
     if !daemon.tailnet.me().caches_network_maps {
@@ -1468,6 +1470,21 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(60));
             }
+            // Passwords are set before the first pull round, so one that
+            // changed stops working as soon as it can, and again each
+            // round until every account is up to date.
+            // Returns whether passwords still need setting.
+            let accounts = async |config: &Config, reset: bool| {
+                match clients::reconcile(&couchdb, &me, config, &claimed, reset).await {
+                    Ok(()) => false,
+                    Err(error) => {
+                        tracing::warn!(%error, "can't update the Database Clients' accounts; retrying after the next pull round");
+                        reset
+                    }
+                }
+            };
+            let config = db.lock().unwrap().config();
+            let mut reset = accounts(&config, true).await;
             loop {
                 // First after a pull round, failed or not, so that one
                 // that succeeds restores a lost state directory's records
@@ -1477,6 +1494,7 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 if let Err(error) = placement::reconcile(&couchdb, &me, &config, &claimed).await {
                     tracing::warn!(%error, "can't place Databases in the local CouchDB; retrying after the next pull round");
                 }
+                reset = accounts(&config, reset).await;
             }
         });
     }
@@ -1587,6 +1605,7 @@ async fn open_when_ready(
 
 mod api;
 mod audio;
+mod clients;
 pub use audio::serve_audio;
 mod conflicts;
 mod peripherals;

@@ -95,6 +95,35 @@ name once it's placed. When editing a placed Database's `_security`, keep its
 Nodes. The old Database keeps its documents, including any that hadn't
 replicated yet.
 
+#### Database Clients
+
+A local application reaches a Database through a Database Client, its own
+CouchDB account, which works offline:
+
+```nix
+services.heighliner.databases.clients.notes = {
+  database = "notes";  # the local name this Node's config file declares
+  user = "notes";      # the Unix user the application runs as
+};
+```
+
+Point the application at `http://127.0.0.1:15984/notes` with the account
+`heighliner-client-notes` and the password in
+`/var/lib/heighliner-couchdb-clients/notes`, which only `user` can read. The
+password persists across restarts. Other modules can read these from the
+client's read-only `url`, `username` and `passwordFile` options.
+
+The account reads and writes documents in that Database only. It can't
+change design documents or security rules, or reach other Databases or
+CouchDB's own. Its role, `heighliner-database:<name>:<UUID>`, matches only
+the Database placed under the declared name and UUID, so while the name isn't
+declared, holds another Database, or holds documents heighliner didn't place
+there, the account reaches nothing. Documents stay either way. Giving a client
+another user gives it a new password, and removing a client deletes its
+account. Accounts named `heighliner-client-*` are heighliner's: it deletes any
+that no client configures. A Database whose `_security` lists no members is
+open to every account, so keep its members.
+
 ## Tailscale setup
 
 - Log each Node in to Tailscale as the user who owns the Fleet. A tagged device

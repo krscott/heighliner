@@ -206,4 +206,4 @@ pub(crate) async fn reconcile(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

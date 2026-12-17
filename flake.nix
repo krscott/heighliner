@@ -51,6 +51,7 @@
               };
           in
           {
+            database-clients = vmTest ./nix/tests/database-clients.nix;
             databases = vmTest ./nix/tests/databases.nix;
             egress = vmTest ./nix/tests/egress.nix;
             fleet = vmTest ./nix/tests/fleet.nix;

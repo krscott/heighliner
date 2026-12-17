@@ -12,28 +12,31 @@ use crate::config::Problem;
 use crate::database::DatabaseDeclaration;
 use crate::record::RecordKey;
 
-const PASSWORD: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub(crate) const PASSWORD: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const OTHER_PASSWORD: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-const U: &str = "dd7d9254-577f-44a8-a71c-2b25ec016a71";
-const V: &str = "0b9c4f43-2a0e-4c4f-9a39-5d2b4bd3c2a1";
+pub(crate) const U: &str = "dd7d9254-577f-44a8-a71c-2b25ec016a71";
+pub(crate) const V: &str = "0b9c4f43-2a0e-4c4f-9a39-5d2b4bd3c2a1";
 const W: &str = "5f0e7c8a-61d6-4b8e-9f53-0a4c1d2e3b4f";
 
 /// A CouchDB that keeps Databases, their security objects and document
 /// counts, and replication documents with revisions.
 #[derive(Default)]
-struct Couch {
+pub(crate) struct Couch {
     databases: BTreeMap<String, (Value, u64)>,
     jobs: BTreeMap<String, (u64, Value)>,
+    /// Accounts, with revisions, whose password is kept as `hash:<password>`.
+    pub(crate) users: BTreeMap<String, (u64, Value)>,
     /// Every write, as method and path.
     writes: Vec<String>,
     down: bool,
     /// A Database whose requests fail.
-    broken: Option<String>,
+    pub(crate) broken: Option<String>,
     /// What `_scheduler/docs` says of each job it knows.
     scheduler: BTreeMap<String, Value>,
 }
 
-type Shared = Arc<Mutex<Couch>>;
+pub(crate) type Shared = Arc<Mutex<Couch>>;
 
 fn answer(couch: &mut Couch, method: &Method, path: &str, body: Value) -> (StatusCode, Value) {
     let broken = couch.broken.as_ref().map(|db| format!("/{db}"));
@@ -59,6 +62,45 @@ fn answer(couch: &mut Couch, method: &Method, path: &str, body: Value) -> (Statu
                 None => not_found,
             }
         }
+        (Method::GET, ["_users", "_all_docs"]) => {
+            let rows: Vec<_> = couch.users.keys().map(|id| json!({"id": id})).collect();
+            (StatusCode::OK, json!({ "rows": rows }))
+        }
+        (Method::GET, ["_users", id]) => match couch.users.get(*id) {
+            Some((rev, doc)) => {
+                let mut doc = doc.clone();
+                doc["_id"] = json!(id);
+                doc["_rev"] = json!(format!("{rev}-u"));
+                (StatusCode::OK, doc)
+            }
+            None => not_found,
+        },
+        (Method::PUT, ["_users", id]) => {
+            let current = couch.users.get(*id).map(|(rev, _)| *rev);
+            let mut doc = body;
+            let doc_object = doc.as_object_mut().unwrap();
+            doc_object.remove("_id");
+            let given = doc_object.remove("_rev");
+            if given != current.map(|rev| json!(format!("{rev}-u"))) {
+                return conflict;
+            }
+            if let Some(password) = doc_object.remove("password") {
+                let hash = format!("hash:{}", password.as_str().unwrap());
+                doc_object.insert("derived_key".into(), json!(hash));
+            }
+            couch
+                .users
+                .insert(id.to_string(), (current.unwrap_or(0) + 1, doc));
+            ok
+        }
+        (Method::DELETE, ["_users", id]) => match couch.users.get(*id) {
+            Some((rev, _)) if query == format!("rev={rev}-u") => {
+                couch.users.remove(*id);
+                ok
+            }
+            Some(_) => conflict,
+            None => not_found,
+        },
         (Method::GET, ["_replicator", "_all_docs"]) => {
             let rows: Vec<_> = couch.jobs.keys().map(|id| json!({"id": id})).collect();
             (StatusCode::OK, json!({ "rows": rows }))
@@ -142,22 +184,22 @@ async fn couch() -> (SocketAddrV4, Shared) {
     (addr, couch)
 }
 
-fn node(id: &str) -> NodeId {
+pub(crate) fn node(id: &str) -> NodeId {
     NodeId::new(id).unwrap()
 }
 
-fn name(name: &str) -> DatabaseName {
+pub(crate) fn name(name: &str) -> DatabaseName {
     DatabaseName::new(name).unwrap()
 }
 
-fn uuid(id: &str) -> DatabaseId {
+pub(crate) fn uuid(id: &str) -> DatabaseId {
     id.parse().unwrap()
 }
 
 /// A Node's declarations, as `(name, id, paused)`.
-type Declared<'a> = &'a [(&'a str, &'a str, bool)];
+pub(crate) type Declared<'a> = &'a [(&'a str, &'a str, bool)];
 
-fn config(declared: &[(&str, Declared)]) -> Config {
+pub(crate) fn config(declared: &[(&str, Declared)]) -> Config {
     let mut config = Config::default();
     for (on, declarations) in declared {
         let declarations = declarations
@@ -178,7 +220,7 @@ fn config(declared: &[(&str, Declared)]) -> Config {
     config
 }
 
-fn unreadable(config: &mut Config, on: &str) {
+pub(crate) fn unreadable(config: &mut Config, on: &str) {
     config.databases.remove(&node(on));
     config.problems.push(Problem::Unreadable {
         key: RecordKey {
@@ -189,15 +231,15 @@ fn unreadable(config: &mut Config, on: &str) {
     });
 }
 
-struct Placement {
+pub(crate) struct Placement {
     addr: SocketAddrV4,
-    client: Client,
-    couch: Shared,
-    claimed: Mutex<Claimed>,
+    pub(crate) client: Client,
+    pub(crate) couch: Shared,
+    pub(crate) claimed: Mutex<Claimed>,
 }
 
 impl Placement {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let (addr, couch) = couch().await;
         Self {
             addr,
@@ -207,7 +249,7 @@ impl Placement {
         }
     }
 
-    async fn reconcile(&self, config: &Config) -> Result<(), Error> {
+    pub(crate) async fn reconcile(&self, config: &Config) -> Result<(), Error> {
         reconcile(&self.client, &node("a"), config, &self.claimed).await
     }
 
@@ -226,7 +268,7 @@ impl Placement {
         (format!("http://{}/{target}", self.addr), source)
     }
 
-    fn take_writes(&self) -> Vec<String> {
+    pub(crate) fn take_writes(&self) -> Vec<String> {
         std::mem::take(&mut self.couch.lock().unwrap().writes)
     }
 
@@ -234,11 +276,11 @@ impl Placement {
         self.claimed.lock().unwrap().clone()
     }
 
-    fn security(&self, db: &str) -> Value {
+    pub(crate) fn security(&self, db: &str) -> Value {
         self.couch.lock().unwrap().databases[db].0.clone()
     }
 
-    fn add_database(&self, db: &str, security: Value, docs: u64) {
+    pub(crate) fn add_database(&self, db: &str, security: Value, docs: u64) {
         let mut couch = self.couch.lock().unwrap();
         couch.databases.insert(db.into(), (security, docs));
     }

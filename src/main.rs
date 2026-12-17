@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use std::num::NonZeroU32;
 
 use heighliner::daemon::{self, DEFAULT_PORT};
+use heighliner::database::{ClientName, DatabaseClient};
 use heighliner::tailscale::{self, DEFAULT_SOCKET};
 use heighliner::tv::{Action, Button, TvName};
 use heighliner::{api, cli, config_file};
@@ -75,6 +76,11 @@ enum Command {
         /// and 127.0.0.1:15985 free.
         #[arg(long)]
         databases: bool,
+        /// Give Database Client CLIENT an account in the local CouchDB
+        /// that reads and writes the Database this Node declares as
+        /// DATABASE. Needs the systemd credential couchdb-client-CLIENT.
+        #[arg(long, value_name = "CLIENT=DATABASE", requires = "databases")]
+        database_client: Vec<DatabaseClient>,
         /// Combined PEM key and certificate chain for the HTTPS UI.
         #[arg(long)]
         https_pem: Option<PathBuf>,
@@ -343,11 +349,15 @@ fn main() -> ExitCode {
             syncthing_api_key_file,
             remote_input,
             databases,
+            database_client,
             https_pem,
             https_port,
             backup_port,
             backup_password_file,
         } => daemon_config_file(config_file).and_then(|config_file| {
+            if let Some(name) = repeated_client(&database_client) {
+                return Err(format!("--database-client names {name} more than once"));
+            }
             run_daemon(daemon::Options {
                 config_file,
                 state_dir,
@@ -365,7 +375,7 @@ fn main() -> ExitCode {
                 https: https_pem.map(|path| (https_port, path)),
                 backup_port,
                 backup_password_file,
-                databases,
+                databases: databases.then_some(database_client),
             })
             .map_err(|error| error.to_string())
         }),
@@ -658,6 +668,15 @@ fn open_browser(url: &str) -> bool {
         .arg(url)
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// A Database Client named more than once, which would get one account.
+fn repeated_client(clients: &[DatabaseClient]) -> Option<&ClientName> {
+    let mut seen = std::collections::BTreeSet::new();
+    clients
+        .iter()
+        .map(|c| &c.name)
+        .find(|name| !seen.insert(*name))
 }
 
 /// The config file the daemon was given, or else the default one, whose

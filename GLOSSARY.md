@@ -56,6 +56,11 @@ A **Node**'s choice to hold a **Database** under a given name and whether to
 pause replication while keeping local writes available.
 _Type_: `DatabaseDeclaration`
 
+**Database Client**:
+A local application's own account in a **Node**'s CouchDB, which reads and
+writes the one **Database** that Node declares under a given name.
+_Type_: `DatabaseClient`, `ClientName`
+
 ## Replication state
 
 **Replica State**:

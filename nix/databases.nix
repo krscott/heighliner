@@ -14,13 +14,18 @@ let
   runtime = "/run/heighliner-couchdb";
   credential = "heighliner-couchdb-password";
   password = "/var/lib/${credential}/password";
+  clientSecrets = "/var/lib/heighliner-couchdb-clients";
+  clientsDir = "/run/heighliner-couchdb-clients";
   reserved = [
     state
     runtime
     (dirOf password)
+    clientSecrets
+    clientsDir
     # DynamicUser stores state under private, and /var/run links to /run.
     "/var/lib/private/heighliner-couchdb"
     "/var/run/heighliner-couchdb"
+    "/var/run/heighliner-couchdb-clients"
   ];
   isReserved = path: lib.any (dir: lib.path.hasPrefix (/. + dir) (/. + toString path)) reserved;
 
@@ -48,7 +53,15 @@ let
     bind_address = 127.0.0.1
     port = ${toString port}
     require_valid_user = true
+
+    ; Every password is random, so locking an account after failed logins
+    ; would only let any local user lock out heighliner's.
+    [chttpd_auth_lockout]
+    mode = off
   '';
+
+  clients = cfg.databases.clients;
+  localName = "[a-z][a-z0-9_-]{0,127}";
 
   withPassword = {
     requires = [ "${credential}.service" ];
@@ -57,13 +70,101 @@ let
   };
 in
 {
-  options.services.heighliner.databases.enable = lib.mkEnableOption ''
-    a private single-node CouchDB for Heighliner on 127.0.0.1:${toString port},
-    and the daemon's replication forwarder on 127.0.0.1:${toString (port + 1)}
-  '';
+  options.services.heighliner.databases = {
+    enable = lib.mkEnableOption ''
+      a private single-node CouchDB for Heighliner on 127.0.0.1:${toString port},
+      and the daemon's replication forwarder on 127.0.0.1:${toString (port + 1)}
+    '';
 
-  config = lib.mkIf (cfg.enable && cfg.databases.enable) {
-    assertions = lib.optionals other.enable [
+    clients = lib.mkOption {
+      default = { };
+      example = lib.literalExpression ''
+        {
+          notes-app = {
+            database = "notes";
+            user = "notes-app";
+          };
+        }
+      '';
+      description = ''
+        Database Clients: each gives a local application its own account in
+        Heighliner's CouchDB, which reads and writes one Database. The
+        account reaches it only while this Node's config file declares it
+        under `database`, and only where the local name holds the declared
+        UUID. It can't change design documents or security rules, and
+        reaches no other Database. Removing a client deletes its account;
+        giving it another user gives it a new password.
+      '';
+      type = lib.types.attrsOf (
+        lib.types.submodule (
+          { name, config, ... }:
+          {
+            options = {
+              database = lib.mkOption {
+                type = lib.types.strMatching localName;
+                example = "notes";
+                description = "The local name of the Database, as this Node's config file declares it.";
+              };
+              user = lib.mkOption {
+                type = lib.types.str;
+                example = "notes-app";
+                description = "The local user, defined in users.users, who alone can read the password file.";
+              };
+              url = lib.mkOption {
+                type = lib.types.str;
+                readOnly = true;
+                default = "http://127.0.0.1:${toString port}/${config.database}";
+                defaultText = lib.literalExpression ''"http://127.0.0.1:${toString port}/''${database}"'';
+                description = "The Database's URL, for the client.";
+              };
+              username = lib.mkOption {
+                type = lib.types.str;
+                readOnly = true;
+                default = "heighliner-client-${name}";
+                defaultText = lib.literalExpression ''"heighliner-client-<name>"'';
+                description = "The client's CouchDB account name.";
+              };
+              passwordFile = lib.mkOption {
+                type = lib.types.str;
+                readOnly = true;
+                default = "${clientsDir}/${name}";
+                defaultText = lib.literalExpression ''"${clientsDir}/<name>"'';
+                description = ''
+                  The file holding the account's password, 64 hexadecimal
+                  digits with no newline, which only `user` can read. The
+                  password stays the same across restarts.
+                  heighliner-couchdb-clients.service writes the file, so
+                  order the application after it.
+                '';
+              };
+            };
+          }
+        )
+      );
+    };
+  };
+
+  # Clients without databases.enable fail its assertion, not go unused.
+  config = lib.mkIf (cfg.enable && (cfg.databases.enable || clients != { })) {
+    assertions = [
+      {
+        assertion = cfg.databases.enable;
+        message = "services.heighliner.databases.clients needs services.heighliner.databases.enable.";
+      }
+    ]
+    ++ lib.concatLists (
+      lib.mapAttrsToList (name: client: [
+        {
+          assertion = builtins.match localName name != null;
+          message = "services.heighliner.databases.clients.${name}: start the name with a-z and use only a-z, 0-9, _ and - (128 characters at most).";
+        }
+        {
+          assertion = lib.any (user: user.name == client.user) (lib.attrValues config.users.users);
+          message = "services.heighliner.databases.clients.${name}.user names ${client.user}, who isn't in users.users.";
+        }
+      ]) clients
+    )
+    ++ lib.optionals other.enable [
       {
         # The daemon forwards replication on the next port.
         assertion =
@@ -107,7 +208,71 @@ in
       '';
     };
 
-    systemd.services.heighliner = withPassword;
+    # Only root can change either directory, so a client can't swap a
+    # file for a link, and only root can write the passwords the daemon
+    # loads. A secret's name holds its user, so another user gets another
+    # password, and the previous one can't keep using it.
+    systemd.services.heighliner-couchdb-clients = {
+      description = "Provision Heighliner's Database Client passwords";
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        StateDirectory = "heighliner-couchdb-clients";
+        StateDirectoryMode = "0700";
+        RuntimeDirectory = "heighliner-couchdb-clients";
+        RuntimeDirectoryMode = "0711";
+        # Applications keep their password files while this unit restarts,
+        # as on a switch, and the script removes stale ones.
+        RuntimeDirectoryPreserve = "yes";
+        UMask = "0077";
+      };
+      script = ''
+        set -euo pipefail
+        shopt -s nullglob
+        declare -A users=(${
+          lib.concatStrings (
+            lib.mapAttrsToList (
+              name: client: " [${lib.escapeShellArg name}]=${lib.escapeShellArg client.user}"
+            ) clients
+          )
+        } )
+        declare -A secrets=()
+        for client in "''${!users[@]}"; do
+          secrets[$client.''${users[$client]}]=1
+        done
+        cd "$STATE_DIRECTORY"
+        for file in *; do
+          [[ -v secrets[$file] ]] || rm -f -- "$file"
+        done
+        cd "$RUNTIME_DIRECTORY"
+        for file in *; do
+          [[ -v users[$file] ]] || rm -f -- "$file"
+        done
+        for client in "''${!users[@]}"; do
+          user=''${users[$client]}
+          secret=$STATE_DIRECTORY/$client.$user
+          if [[ ! -f $secret || $(stat -c %s "$secret") != 64 || ! $(<"$secret") =~ ^[0-9a-f]{64}$ ]]; then
+            ${lib.getExe pkgs.openssl} rand -hex 32 | tr -d '\n' >"$secret.new"
+            mv -fT -- "$secret.new" "$secret"
+          fi
+          cp -- "$secret" "$client.new"
+          chmod 0400 -- "$client.new"
+          chown -- "$user:root" "$client.new"
+          mv -fT -- "$client.new" "$client"
+        done
+      '';
+    };
+
+    systemd.services.heighliner = lib.mkMerge [
+      withPassword
+      {
+        requires = [ "heighliner-couchdb-clients.service" ];
+        after = [ "heighliner-couchdb-clients.service" ];
+        serviceConfig.LoadCredential = lib.mapAttrsToList (
+          name: client: "couchdb-client-${name}:${clientSecrets}/${name}.${client.user}"
+        ) clients;
+      }
+    ];
 
     # The NixOS CouchDB module owns the machine's general-purpose instance.
     systemd.services.heighliner-couchdb = lib.mkMerge [

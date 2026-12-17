@@ -222,4 +222,4 @@ pub(crate) async fn reconcile(
 pub(crate) mod health;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -57,8 +57,9 @@ firewall ports and works offline.
 
 The module generates a local password for the `heighliner` administrator
 and supplies it to both services as the systemd credential `couchdb-password`.
-Treat the Heighliner service user as a database administrator. This option
-is off by default.
+Treat the Heighliner service user as a database administrator. Every
+password is random, so CouchDB doesn't lock accounts after failed logins.
+This option is off by default.
 
 CouchDB pulls a Database from another Node through the daemons, never
 directly. A pull job's source is the daemon's forwarder at
@@ -108,6 +109,42 @@ since the pull began and retries a document only once it changes again, so such
 a pull isn't shown caught up again; the local CouchDB's log names each document
 it couldn't write. Status shows no document bodies, and heighliner resolves no
 conflicts: an application picks the winner and deletes the other revisions.
+
+#### Database Clients
+
+A Database Client gives a local application its own CouchDB account, which
+reads and writes one Database and works offline:
+
+```nix
+services.heighliner.databases.clients.notes-app = {
+  database = "notes";  # the local name this Node's config file declares
+  user = "notes-app";  # the Unix user the application runs as
+};
+```
+
+Point the application at `http://127.0.0.1:15984/notes` with the account
+`heighliner-client-notes-app` and the password in
+`/run/heighliner-couchdb-clients/notes-app`, which only `user` can read. Other
+modules can read these from the client's read-only `url`, `username` and
+`passwordFile` options. The password stays the same across restarts.
+`heighliner-couchdb-clients.service` writes the file, so order the application
+after it, and let it retry while CouchDB or the account isn't ready yet, as
+after boot or a change of `user`.
+
+The account reads and writes documents in that Database only. It can't
+change design documents or security rules, or reach other Databases or
+CouchDB's `_users` and `_replicator`. Like any CouchDB account, it can start
+replications through `_replicate`, which run with its own rights. Its role,
+`heighliner-database:<name>:<UUID>`, matches only the Database placed under the
+declared name and UUID, so while the name isn't declared, holds another
+Database, or holds documents heighliner didn't place there, the account
+reaches nothing. Documents stay either way. Giving a client another user gives
+it a new password, and removing a client deletes its account, once the daemon
+is running. That stops new requests; one already open, such as a continuous
+`_changes` feed, runs until it closes or CouchDB restarts. Accounts named
+`heighliner-client-*` are heighliner's: it deletes any that no client
+configures. A Database whose `_security` lists no members is open to every
+account, so keep its members.
 
 ## Tailscale setup
 

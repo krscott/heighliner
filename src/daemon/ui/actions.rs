@@ -19,13 +19,12 @@ use serde::Deserialize;
 
 use super::{CONFLICTS, DATABASES, ITEMS, PERIPHERALS, item_href, outcome_page};
 use crate::api::{
-    self, AddDatabase, AddReplica, CreateDatabase, DeclaredDatabase, Done, PeripheralAction,
-    Resolve, Track,
+    self, AddDatabase, AddReplica, CreateDatabase, Done, PeripheralAction, Resolve, Track,
 };
 use crate::daemon::api::{Api, Refusal};
 use crate::database::DatabaseId;
 use crate::http::percent_encode;
-use crate::model::ItemId;
+use crate::model::{ItemId, NodeId};
 use crate::tailscale::LocalApi;
 
 pub(super) const TRACK: &str = "/ui/track";
@@ -35,6 +34,14 @@ pub(super) const FORGET: &str = "/ui/forget";
 pub(super) const PERIPHERAL: &str = "/ui/peripherals";
 pub(super) const CREATE_DATABASE: &str = "/ui/databases";
 pub(super) const JOIN_DATABASE: &str = "/ui/databases/join";
+
+pub(super) fn database_paused(database: DatabaseId) -> String {
+    format!("/ui/databases/{database}/paused")
+}
+
+pub(super) fn remove_database(database: DatabaseId) -> String {
+    format!("/ui/databases/{database}/remove")
+}
 
 pub(super) fn item_paused(item: ItemId) -> String {
     format!("/ui/items/{item}/paused")
@@ -76,6 +83,11 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
         .route(PERIPHERAL, post(peripheral::<T>))
         .route(CREATE_DATABASE, post(create_database::<T>))
         .route(JOIN_DATABASE, post(join_database::<T>))
+        .route("/ui/databases/{database}/paused", post(pause_database::<T>))
+        .route(
+            "/ui/databases/{database}/remove",
+            post(remove_database_here::<T>),
+        )
         .layer(middleware::from_fn(same_origin))
         .with_state(api)
 }
@@ -228,7 +240,7 @@ async fn create_database<T: LocalApi + Clone>(
         api.create_database(create).await
     }
     .await;
-    declared(&api, "create the Database", created).await
+    to_databases(&api, "create the Database", created).await
 }
 
 #[derive(Deserialize)]
@@ -272,11 +284,11 @@ async fn join_database<T: LocalApi + Clone>(
             })
     }
     .await;
-    declared(&api, "join the Database", joined).await
+    to_databases(&api, "join the Database", joined).await
 }
 
-/// Refuses to declare a Database from a page left open after this Node
-/// stopped running its local CouchDB, which the page no longer offers.
+/// Refuses to declare or edit a Database from a page left open after this
+/// Node stopped running its local CouchDB, which the page no longer offers.
 fn holds_databases<T>(api: &Api<T>) -> Result<(), Refusal> {
     match api.database_health {
         Some(_) => Ok(()),
@@ -290,12 +302,70 @@ fn holds_databases<T>(api: &Api<T>) -> Result<(), Refusal> {
     }
 }
 
-/// Goes to the Data page's Databases once one is declared, or shows why
-/// `what` failed.
-async fn declared<T: LocalApi + Clone>(
+/// Pauses or resumes this Node's replication of a Database it declares,
+/// named by UUID. Local writes go on while it is paused.
+async fn pause_database<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Path(database): Path<String>,
+    form: Result<Form<PauseForm>, FormRejection>,
+) -> Response {
+    let result = async {
+        let (id, me) = declared_here(&api, &database)?;
+        let paused = fields(form)?.paused;
+        api.pause_database(&id.to_string(), me.as_str(), paused)
+            .await
+    }
+    .await;
+    to_databases(&api, "pause or resume the Database", result).await
+}
+
+/// Removes this Node's declaration of a Database, named by UUID. Its
+/// documents stay.
+async fn remove_database_here<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Path(database): Path<String>,
+) -> Response {
+    let result = async {
+        let (id, me) = declared_here(&api, &database)?;
+        api.remove_database(&id.to_string(), me.as_str()).await
+    }
+    .await;
+    to_databases(&api, "remove the Database", result).await
+}
+
+/// The Database `database` names by UUID only, with this Node, which must
+/// declare it. A page left open may name one this Node no longer declares,
+/// whose local name may since hold another.
+fn declared_here<T>(api: &Api<T>, database: &str) -> Result<(DatabaseId, NodeId), Refusal> {
+    holds_databases(api)?;
+    let id: DatabaseId = database.parse().map_err(|_| {
+        Refusal(
+            StatusCode::BAD_REQUEST,
+            format!("{database} isn't a Database's UUID"),
+        )
+    })?;
+    let db = api.db.lock().unwrap();
+    let me = db.node().clone();
+    let declares = db
+        .config()
+        .databases
+        .get(&me)
+        .is_some_and(|declared| declared.values().any(|declaration| declaration.id == id));
+    if !declares {
+        return Err(Refusal(
+            StatusCode::CONFLICT,
+            format!("this Node no longer declares database {id}; reload the Data page"),
+        ));
+    }
+    Ok((id, me))
+}
+
+/// Goes to the Data page's Databases once a Declaration is edited, or
+/// shows why `what` failed.
+async fn to_databases<T: LocalApi + Clone, R>(
     api: &Api<T>,
     what: &str,
-    result: Result<DeclaredDatabase, Refusal>,
+    result: Result<R, Refusal>,
 ) -> Response {
     match result {
         Ok(_) => Redirect::to(&super::local(DATABASES)).into_response(),

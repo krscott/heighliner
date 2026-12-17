@@ -666,8 +666,13 @@ fn document_conflicts(conflicts: Option<&DocumentConflicts>) -> Markup {
 }
 
 /// A Database this Node declares: how its local name holds it, each pull
-/// into it and its conflicts, as last checked.
-fn database_card(now: Timestamp, status: &Status, database: &DatabaseStatus) -> Markup {
+/// into it and its conflicts, as last checked, then `actions`.
+fn database_card(
+    now: Timestamp,
+    status: &Status,
+    database: &DatabaseStatus,
+    actions: Markup,
+) -> Markup {
     html! {
         li.card {
             p.title {
@@ -707,6 +712,65 @@ fn database_card(now: Timestamp, status: &Status, database: &DatabaseStatus) -> 
                     (document_conflicts(checked.conflicts.as_ref()))
                     p.note { "Checked " (time_ago(now, checked.at)) }
                 }
+            }
+            (actions)
+        }
+    }
+}
+
+/// Pausing, resuming and removing `database` on this Node, `here`, which
+/// the forms name by UUID. `shared` is whether a Node still in the Fleet
+/// declares it too, so it could be joined again once removed.
+fn database_actions(
+    status: &Status,
+    here: &str,
+    database: &DatabaseStatus,
+    shared: bool,
+) -> Markup {
+    let name = database.name.as_str();
+    let paused = if database.paused { "false" } else { "true" };
+    let pause = if database.paused {
+        "Resume replication"
+    } else {
+        "Pause replication"
+    };
+    // A Backup names Databases by their local names on its own Node.
+    let backups: Vec<&BackupStatus> = status
+        .backups
+        .iter()
+        .filter(|backup| {
+            backup.node == status.node && backup.databases.iter().any(|named| named == name)
+        })
+        .collect();
+    html! {
+        @if database.paused {
+            p.note { "Replication is paused here. Local applications still read and write it." }
+        }
+        div.actions {
+            (button(&actions::database_paused(database.id), &[("paused", paused)], pause))
+            details.confirm {
+                summary.danger { "Remove" }
+                p.note {
+                    (here) " stops replicating it. Its documents stay in " code { (name) } " on " (here)
+                    ", which can hold only this Database again."
+                }
+                @for backup in &backups {
+                    p.callout {
+                        "Backup " (backup.name) " on " (here) " dumps " (name)
+                        ". Once it's removed, every run of " (backup.name)
+                        " fails, its paths included, until " (name) " is taken out of its "
+                        code { "databases" } " in " (here) "'s config file."
+                    }
+                }
+                @if !shared {
+                    p.note {
+                        "No other Node in the Fleet declares it, so the Data page can't join it again. Keep its UUID, "
+                        code { (database.id) } ". Once no Node declares it, "
+                        code { "heighliner db create " (name) " " (here) " --id " (database.id) }
+                        " declares it again."
+                    }
+                }
+                (button(&actions::remove_database(database.id), &[], &format!("Remove {name} from {here}")))
             }
         }
     }
@@ -918,9 +982,10 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let status = &status;
     let now = Timestamp::now();
     // Only a Node that runs its local CouchDB holds its Databases.
-    let joinable = api.database_health.is_some().then(|| {
+    let databases = api.database_health.is_some().then(|| {
         let config = api.db.lock().unwrap().config();
-        joinable(&config, status)
+        let elsewhere = declared_elsewhere(&config, status);
+        (joinable(&config, status, &elsewhere), elsewhere)
     });
     let main = html! {
         h1 { "Data" }
@@ -964,7 +1029,7 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                 }
             }
         }
-        @if let Some(joinable) = &joinable {
+        @if let Some((joinable, elsewhere)) = &databases {
             @let here = node_name(status, &status.node);
             section #databases {
                 h2 { "Databases on " (here) }
@@ -973,7 +1038,10 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                 }
                 (database_forms(&here, joinable))
                 ul.cards {
-                    @for database in &status.databases { (database_card(now, status, database)) }
+                    @for database in &status.databases {
+                        @let actions = database_actions(status, &here, database, elsewhere.contains(&database.id));
+                        (database_card(now, status, database, actions))
+                    }
                 }
             }
         }
@@ -982,23 +1050,34 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     page(status, &api.here(), place, "Data", StatusCode::OK, main)
 }
 
-/// The Databases the Node answering `status` can join: those a Node still
-/// in the Fleet declares and it doesn't, each with the name most Nodes
-/// give it.
-fn joinable(config: &Config, status: &Status) -> BTreeSet<(DatabaseName, DatabaseId)> {
+/// The Databases that Nodes still in the Fleet, other than the one
+/// answering `status`, declare.
+fn declared_elsewhere(config: &Config, status: &Status) -> BTreeSet<DatabaseId> {
+    config
+        .databases
+        .iter()
+        .filter(|(node, _)| **node != status.node && !status.departed(node))
+        .flat_map(|(_, declared)| declared.values().map(|declaration| declaration.id))
+        .collect()
+}
+
+/// The Databases the Node answering `status` can join: those `elsewhere`
+/// that it doesn't declare, each with the name most Nodes give it.
+fn joinable(
+    config: &Config,
+    status: &Status,
+    elsewhere: &BTreeSet<DatabaseId>,
+) -> BTreeSet<(DatabaseName, DatabaseId)> {
     let mine: BTreeSet<DatabaseId> = config
         .databases
         .get(&status.node)
         .into_iter()
         .flat_map(|declared| declared.values().map(|declaration| declaration.id))
         .collect();
-    config
-        .databases
+    elsewhere
         .iter()
-        .filter(|(node, _)| !status.departed(node))
-        .flat_map(|(_, declared)| declared.values().map(|declaration| declaration.id))
         .filter(|id| !mine.contains(id))
-        .filter_map(|id| Some((config.database_name(id)?.clone(), id)))
+        .filter_map(|&id| Some((config.database_name(id)?.clone(), id)))
         .collect()
 }
 

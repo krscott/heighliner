@@ -115,14 +115,18 @@ pub(crate) async fn reconcile(
         let reason = match wanted.get(pull) {
             None => "it isn't wanted".into(),
             Some(name) if !couchdb.targets(&saved, name) => "it writes elsewhere".into(),
-            // A mark that can't be read keeps the job.
-            Some(name) if !couchdb.holds(name, *id).await.unwrap_or(true) => {
-                format!("{name} is missing or isn't marked as holding it")
-            }
-            Some(_) if restart().await => {
-                "it keeps failing, and CouchDB waits ever longer to retry it".into()
-            }
-            Some(_) => continue,
+            Some(name) => match couchdb.holds(name, *id).await {
+                // A mark that can't be read keeps the job as it is.
+                Err(_) => continue,
+                Ok(false) => {
+                    claimed.lock().unwrap().remove(*name);
+                    format!("{name} is missing or isn't marked as holding it")
+                }
+                Ok(true) if restart().await => {
+                    "it keeps failing, and CouchDB waits ever longer to retry it".into()
+                }
+                Ok(true) => continue,
+            },
         };
         couchdb.remove(&saved).await?;
         tracing::info!("stopped pulling Database {id} from {source}, since {reason}");

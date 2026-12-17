@@ -19,7 +19,7 @@ use openssl::pkey::PKey;
 use openssl::sign::Signer;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
 
 use crate::database::{DatabaseId, DatabaseName};
@@ -402,8 +402,8 @@ impl Client {
             }
             security => (false, security?),
         };
-        let mark = Mark::of(&security);
         let security_object = security.as_object_mut().ok_or(Error::InvalidResponse)?;
+        let mark = Mark::of(security_object);
         let mut changed = false;
         match mark {
             Mark::Holds(held) if held == id => {}
@@ -442,7 +442,8 @@ impl Client {
     /// missing one isn't.
     pub async fn holds(&self, name: &DatabaseName, id: DatabaseId) -> Result<bool, Error> {
         match self.get(&format!("/{name}/_security")).await {
-            Ok(security) => Ok(Mark::of(&security) == Mark::Holds(id)),
+            Ok(Value::Object(security)) => Ok(Mark::of(&security) == Mark::Holds(id)),
+            Ok(_) => Err(Error::InvalidResponse),
             Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(false),
             Err(e) => Err(e),
         }
@@ -481,7 +482,7 @@ enum Mark {
 }
 
 impl Mark {
-    fn of(security: &Value) -> Self {
+    fn of(security: &Map<String, Value>) -> Self {
         let Some(mark) = security.get(MARK) else {
             return Self::Absent;
         };

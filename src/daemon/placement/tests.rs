@@ -384,11 +384,8 @@ async fn pausing_renaming_and_removing_move_or_stop_pulls_but_keep_documents() {
         .reconcile(&fleet(&renamed, &active))
         .await
         .unwrap();
-    // Serving stops with the declaration; the round after the pull stops
-    // also forgets the name.
-    for _ in 0..2 {
-        placement.reconcile(&fleet(&[], &active)).await.unwrap();
-    }
+    // Serving stops with the declaration.
+    placement.reconcile(&fleet(&[], &active)).await.unwrap();
     assert!(placement.jobs().is_empty());
     assert!(placement.claimed().is_empty());
     let couch = placement.couch.lock().unwrap();
@@ -505,12 +502,10 @@ async fn one_failing_database_leaves_the_others_placed() {
     // Pausing other stops its pull; notes' pull stays as it was, and so
     // does serving it.
     let paused = [("notes", U, false), ("other", V, true)];
-    for _ in 0..2 {
-        placement
-            .reconcile(&config(&[("a", &declared), ("b", &paused)]))
-            .await
-            .unwrap();
-    }
+    placement
+        .reconcile(&config(&[("a", &declared), ("b", &paused)]))
+        .await
+        .unwrap();
     assert_eq!(
         placement.jobs(),
         BTreeMap::from([(job("b", U), placement.pulls("notes", "b", U))])
@@ -519,10 +514,6 @@ async fn one_failing_database_leaves_the_others_placed() {
     assert_eq!(placement.claimed(), both);
     // Unless notes now holds another Database.
     let reassigned = [("notes", W, false), ("other", V, false)];
-    placement
-        .reconcile(&config(&[("a", &reassigned), ("b", &declared)]))
-        .await
-        .unwrap();
     placement
         .reconcile(&config(&[("a", &reassigned), ("b", &declared)]))
         .await
@@ -586,6 +577,11 @@ async fn a_pull_that_keeps_crashing_is_started_afresh() {
         ]
     );
     assert_eq!(placement.jobs()[&pull], placement.pulls("notes", "b", U));
+    // Nor while its target can't be checked, so it isn't lost.
+    placement.couch.lock().unwrap().broken = Some("notes".into());
+    placement.reconcile(&unknown).await.unwrap();
+    assert_eq!(placement.take_writes(), Vec::<String>::new());
+    placement.couch.lock().unwrap().broken = None;
     // A scheduler that can't be read restarts nothing.
     placement
         .couch

@@ -371,8 +371,8 @@ pub struct DeclaredDatabase {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovedDatabase {
     pub id: DatabaseId,
-    /// Its local name there, as the answering Node last heard it, which
-    /// keeps its documents.
+    /// Its local name there, which keeps its documents, as the answering
+    /// Node last heard; none if it hadn't heard of the declaration.
     pub name: Option<DatabaseName>,
 }
 

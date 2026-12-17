@@ -500,11 +500,12 @@ async fn run_command(
                     .await
                     .map(|removed| {
                         let id = removed.id;
-                        let name = removed
-                            .name
-                            .map_or_else(|| "<name>".to_owned(), |name| name.to_string());
+                        let (under, name) = match removed.name {
+                            Some(name) => (format!(" under {name}"), name.to_string()),
+                            None => (String::new(), "<name>".to_owned()),
+                        };
                         println!(
-                            "Removed database {id} from {shown}; its documents stay under {name}. Once no Node declares it, `heighliner db create {name} {shown} --id {id}` declares it again."
+                            "Removed database {id} from {shown}; its documents stay{under}. Once no Node declares it, `heighliner db create {name} {shown} --id {id}` declares it again."
                         );
                     })
             }

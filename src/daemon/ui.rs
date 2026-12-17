@@ -918,10 +918,10 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let status = &status;
     let now = Timestamp::now();
     // Only a Node that runs its local CouchDB holds its Databases.
-    let joinable = api
-        .database_health
-        .is_some()
-        .then(|| joinable(&api.db.lock().unwrap().config(), status));
+    let joinable = api.database_health.is_some().then(|| {
+        let config = api.db.lock().unwrap().config();
+        joinable(&config, status)
+    });
     let main = html! {
         h1 { "Data" }
         @for alert in bar::alerts(status, &conflicts).iter().filter(|alert| alert.app == Some(App::Data)) {
@@ -985,30 +985,26 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
 /// The Databases the Node answering `status` can join: those a Node still
 /// in the Fleet declares and it doesn't, each with the name most Nodes
 /// give it.
-fn joinable(config: &Config, status: &Status) -> Vec<(DatabaseId, DatabaseName)> {
+fn joinable(config: &Config, status: &Status) -> BTreeSet<(DatabaseName, DatabaseId)> {
     let mine: BTreeSet<DatabaseId> = config
         .databases
         .get(&status.node)
         .into_iter()
         .flat_map(|declared| declared.values().map(|declaration| declaration.id))
         .collect();
-    let mut joinable: Vec<_> = config
+    config
         .databases
         .iter()
         .filter(|(node, _)| !status.departed(node))
         .flat_map(|(_, declared)| declared.values().map(|declaration| declaration.id))
         .filter(|id| !mine.contains(id))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter_map(|id| Some((id, config.database_name(id)?.clone())))
-        .collect();
-    joinable.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
-    joinable
+        .filter_map(|id| Some((config.database_name(id)?.clone(), id)))
+        .collect()
 }
 
 /// Declaring a Database on this Node, `here`: a new one, or one of
 /// `joinable`, which the form names by UUID.
-fn database_forms(here: &str, joinable: &[(DatabaseId, DatabaseName)]) -> Markup {
+fn database_forms(here: &str, joinable: &BTreeSet<(DatabaseName, DatabaseId)>) -> Markup {
     html! {
         details.form {
             summary { "Create a Database" }
@@ -1018,7 +1014,6 @@ fn database_forms(here: &str, joinable: &[(DatabaseId, DatabaseName)]) -> Markup
                     "Local name "
                     input name="name" required autocapitalize="none" spellcheck="false" placeholder="notes";
                 }
-                p.note { "Start with a-z and use only a-z, 0-9, _ and -." }
                 button { "Create" }
             }
         }
@@ -1026,12 +1021,12 @@ fn database_forms(here: &str, joinable: &[(DatabaseId, DatabaseName)]) -> Markup
             details.form {
                 summary { "Join a Database" }
                 form.stack method="post" action=(local(actions::JOIN_DATABASE)) {
-                    p.note { "Declare a Database other Nodes declare on " (here) " too, which then pulls its documents." }
+                    p.note { "Declare on " (here) " a Database other Nodes declare. " (here) " then pulls its documents from them." }
                     label {
                         "Database "
                         select name="database" required {
                             option value="" { "Choose one" }
-                            @for (id, name) in joinable { option value=(id) { (name) " · " (id) } }
+                            @for (name, id) in joinable { option value=(id) { (name) " · " (id) } }
                         }
                     }
                     label {

@@ -216,8 +216,8 @@ Versions and Data Conflicts: removing a Replica or untracking an Item leaves its
 files in place, and `sync` refuses a path that already holds files unless you
 pass `--adopt`.
 
-The web UI does everything the CLI does, except that of `db` it only creates
-and joins Databases on the Node serving it. Open it from any of your
+The web UI does everything the CLI does except `db pause`, `db remove` and
+declaring Databases on other Nodes. Open it from any of your
 devices, including a phone, at `http://<node>.<tailnet>.ts.net:7130/` or the Node's
 Tailscale IP. The short MagicDNS name isn't accepted. Open Apps to find Home,
 Data, Peripherals, KB/M (Remote Input) and TV Remote. Home shows the Nodes
@@ -388,9 +388,9 @@ adopt = true             # optional; may start where files already are
 
 TVs are declared only by hand, each by its name, as `[tvs.den]` above.
 
-Declare a Database with `heighliner db` or by hand. Nodes exchange these
-declarations and remember them while disconnected. Heighliner reports a
-Problem if the same name refers to different UUIDs. See
+Declare a Database with `heighliner db`, the web UI's Data page or by hand.
+Nodes exchange these declarations and remember them while disconnected.
+Heighliner reports a Problem if the same name refers to different UUIDs. See
 [Local CouchDB](#local-couchdb) for replication.
 
 ```toml

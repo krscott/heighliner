@@ -219,6 +219,7 @@ async fn create_database<T: LocalApi + Clone>(
     form: Result<Form<CreateDatabaseForm>, FormRejection>,
 ) -> Response {
     let created = async {
+        holds_databases(&api)?;
         let create = CreateDatabase {
             name: fields(form)?.name.trim().to_owned(),
             node: None,
@@ -245,6 +246,7 @@ async fn join_database<T: LocalApi + Clone>(
     form: Result<Form<JoinDatabaseForm>, FormRejection>,
 ) -> Response {
     let joined = async {
+        holds_databases(&api)?;
         let form = fields(form)?;
         let id: DatabaseId = form.database.parse().map_err(|_| {
             Refusal(
@@ -256,10 +258,33 @@ async fn join_database<T: LocalApi + Clone>(
             node: None,
             name: Some(form.name.trim().to_owned()).filter(|name| !name.is_empty()),
         };
-        api.add_database(&id.to_string(), add).await
+        api.add_database(&id.to_string(), add)
+            .await
+            .map_err(|Refusal(code, message)| match code {
+                // The page offered it, but no Node declares it any more.
+                StatusCode::NOT_FOUND => Refusal(
+                    code,
+                    format!(
+                        "no Node declares database {id} any more; choose another from the Data page"
+                    ),
+                ),
+                _ => Refusal(code, message),
+            })
     }
     .await;
     declared(&api, "join the Database", joined).await
+}
+
+/// Refuses to declare a Database from a page left open after this Node
+/// stopped running its local CouchDB, which the page no longer offers.
+fn holds_databases<T>(api: &Api<T>) -> Result<(), Refusal> {
+    match api.database_health {
+        Some(_) => Ok(()),
+        None => Err(Refusal(
+            StatusCode::CONFLICT,
+            "this Node doesn't run its local CouchDB, so it can't hold Databases; run the daemon with --databases (services.heighliner.databases.enable on NixOS)".to_owned(),
+        )),
+    }
 }
 
 /// Goes to the Data page's Databases once one is declared, or shows why

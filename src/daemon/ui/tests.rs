@@ -1950,7 +1950,7 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
 }
 
 #[tokio::test]
-async fn data_shows_databases_only_when_this_node_declares_them() {
+async fn data_shows_databases_only_when_this_node_runs_couchdb() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
     let (_, _, body) = get_page(&daemon, ITEMS).await;
@@ -1978,6 +1978,21 @@ async fn data_shows_databases_only_when_this_node_declares_them() {
     assert!(!body.contains(actions::CREATE_DATABASE), "{body}");
     let (_, _, home) = get_page(&daemon, "/").await;
     assert!(home.contains("doesn't run its local CouchDB"), "{home}");
+    // A page left open from before can't declare one either.
+    for (path, form) in [
+        (actions::CREATE_DATABASE, "name=journal".to_owned()),
+        (
+            actions::JOIN_DATABASE,
+            format!("database={}", crate::database::DatabaseId::generate()),
+        ),
+    ] {
+        let (code, _, body) = post_form(&daemon, path, &form, OURS).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.contains("can&#39;t hold Databases") || body.contains("can't hold Databases"),
+            "{body}"
+        );
+    }
     // With it, the page lists them from the last check without asking
     // CouchDB, here one that can't be reached.
     let couchdb = crate::couchdb::Client::at(
@@ -2122,7 +2137,7 @@ async fn databases_are_created_and_joined_on_the_data_page() {
             "00000000-0000-4000-8000-000000000000",
             "",
             StatusCode::NOT_FOUND,
-            "no Node declares database",
+            "any more; choose another from the Data page",
         ),
         (
             &notes.to_string(),

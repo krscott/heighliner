@@ -417,36 +417,54 @@ async fn reads_only_a_whole_dump() {
         assert_eq!(check(&dump[..cut]), Err(error.into()));
     }
 
-    let mut without_leaf = lines.clone();
-    without_leaf.remove(1);
-    let mut miscounted = lines.clone();
-    miscounted[3] = r#"{"end":true,"revisions":3}"#;
-    let mut garbled = lines.clone();
-    let garbled_leaf = lines[1].replacen(':', "", 1);
-    garbled[1] = &garbled_leaf;
-    // A line that is JSON, but not a revision: no history.
-    let mut leaf: Value = serde_json::from_str(lines[1]).unwrap();
-    leaf.as_object_mut().unwrap().remove("_revisions");
-    let historyless = leaf.to_string();
-    let mut not_revision = lines.clone();
-    not_revision[1] = &historyless;
-    let mut not_ended = lines.clone();
-    not_ended[3] = r#"{"end":false,"revisions":2}"#;
+    // The dump with line `n` replaced by `line`, or left out for none.
+    let with = |n: usize, line: Option<&str>| {
+        let mut lines = lines.clone();
+        match line {
+            Some(line) => lines[n] = line,
+            None => drop(lines.remove(n)),
+        }
+        joined(&lines)
+    };
+    let leaf = |edit: fn(&mut Value)| {
+        let mut leaf: Value = serde_json::from_str(lines[1]).unwrap();
+        edit(&mut leaf);
+        leaf.to_string()
+    };
+    let garbled = lines[1].replacen(':', "", 1);
+    let historyless = leaf(|leaf| drop(leaf.as_object_mut().unwrap().remove("_revisions")));
+    let null_history = leaf(|leaf| leaf["_revisions"] = Value::Null);
+    let zero_start = leaf(|leaf| leaf["_revisions"]["start"] = json!(0));
+    let not_revision = "line 2 isn't a document revision";
     let corrupt = [
         (
-            without_leaf,
+            with(1, None),
             "its end counts 2 revisions, but 1 come before it",
         ),
         (
-            miscounted,
+            with(3, Some(r#"{"end":true,"revisions":3}"#)),
             "its end counts 3 revisions, but 2 come before it",
         ),
-        (garbled, "line 2 isn't JSON"),
-        (not_revision, "line 2 isn't a document revision"),
-        (not_ended, "line 4 isn't a document revision"),
+        (with(1, Some(&garbled)), "line 2 isn't JSON"),
+        (with(1, Some(&historyless)), not_revision),
+        (with(1, Some(&null_history)), not_revision),
+        (with(1, Some(&zero_start)), not_revision),
+        // serde would take an array of a struct's values for the struct.
+        (
+            with(1, Some(r#"["a","1-a",{"start":1,"ids":["a"]}]"#)),
+            not_revision,
+        ),
+        (
+            with(3, Some(r#"{"end":false,"revisions":2}"#)),
+            "line 4 isn't a document revision",
+        ),
+        (
+            with(3, Some("[true,2]")),
+            "line 4 isn't a document revision",
+        ),
     ];
-    for (lines, error) in corrupt {
-        assert_eq!(check(joined(&lines).as_bytes()), Err(error.into()));
+    for (dump, error) in corrupt {
+        assert_eq!(check(dump.as_bytes()), Err(error.into()));
     }
     let followed = [format!("{text}{}\n", lines[1]), format!("{text}\n")];
     for followed in followed {
@@ -456,28 +474,22 @@ async fn reads_only_a_whole_dump() {
         );
     }
 
-    let header = |header: &str| {
-        let mut lines = lines.clone();
-        lines[0] = header;
-        check(joined(&lines).as_bytes())
-    };
+    // A header's errors don't say what it holds either.
+    let invalid = "line 1 doesn't give just the Database's UUID, a valid local name and a positive revs_limit";
     let headers = [
-        (lines[1], "line 1 isn't a heighliner-couchdb-dump/1 header".to_owned()),
+        (lines[1], "line 1 isn't a heighliner-couchdb-dump/1 header"),
+        ("[]", "line 1 isn't a heighliner-couchdb-dump/1 header"),
         (
-            r#"{"format":"heighliner-couchdb-dump/2"}"#,
-            "line 1 is in heighliner-couchdb-dump/2, which this version can't read".to_owned(),
+            r#"{"format":"heighliner-couchdb-dump/hunter2"}"#,
+            "line 1 is in a format other than heighliner-couchdb-dump/1, which this version can't read",
         ),
-        (
-            &lines[0].replace("1000", "0"),
-            "line 1 is a heighliner-couchdb-dump/1 header, but invalid value: integer `0`, expected a nonzero u64".to_owned(),
-        ),
-        (
-            &lines[0].replace(NOTES, "nope"),
-            "line 1 is a heighliner-couchdb-dump/1 header, but invalid database ID \"nope\": must be a UUID".to_owned(),
-        ),
+        (&lines[0].replace("1000", "0"), invalid),
+        (&lines[0].replace(NOTES, "hunter2"), invalid),
+        (&lines[0].replace(r#""notes""#, r#""Hunter2""#), invalid),
+        (&lines[0].replace('}', r#","hunter2":1}"#), invalid),
     ];
-    for (line, error) in headers {
-        assert_eq!(header(line), Err(error));
+    for (header, error) in headers {
+        assert_eq!(check(with(0, Some(header)).as_bytes()), Err(error.into()));
     }
 }
 

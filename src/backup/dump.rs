@@ -1,8 +1,8 @@
 //! Dumps of a Backup's Databases from the local CouchDB, which its
 //! snapshots take: CouchDB's own files are private to it, and hold every
-//! Database, its replication jobs and its accounts, and the [`Reader`] that
-//! checks one as it reads it back. The README's Backups section gives the
-//! dump format and what a dump holds.
+//! Database, its replication jobs and its accounts. A [`Reader`] checks a
+//! dump as it reads it back. The README's Backups section gives the dump
+//! format and what a dump holds.
 
 use std::collections::HashSet;
 use std::io::{BufRead, Read};
@@ -199,9 +199,11 @@ impl Out<'_> {
     }
 }
 
-/// The longest line a dump has: a revision is at most what one response
-/// from CouchDB holds.
-const LINE: usize = crate::http::MAX_BODY;
+/// The longest line a dump has. The writer's are no longer than one
+/// response from CouchDB, and dumps already taken have to stay readable, so
+/// this is never made shorter.
+const LINE: usize = 64 * 1024 * 1024;
+const _: () = assert!(crate::http::MAX_BODY <= LINE);
 
 /// What a dump's first line says, after its format.
 #[derive(Debug, PartialEq, Deserialize)]
@@ -220,7 +222,16 @@ pub struct Header {
 struct Revision {
     _id: String,
     _rev: String,
-    _revisions: IgnoredAny,
+    _revisions: History,
+}
+
+/// A revision's history.
+#[derive(Deserialize)]
+struct History {
+    #[serde(rename = "start")]
+    _start: NonZeroU64,
+    #[serde(rename = "ids")]
+    _ids: Vec<IgnoredAny>,
 }
 
 /// A dump's last line. A revision always has an `_id`, so isn't one.
@@ -234,13 +245,11 @@ struct End {
 /// Reads a dump's revisions, each as the raw JSON it holds, after its
 /// header. It fails at the first line that isn't as the format says, or if
 /// the dump was cut short, its end doesn't count the revisions before it,
-/// or anything follows its end. Its errors name lines, never what a
-/// document holds. A line at a time is held, at most [`LINE`] long.
+/// or anything follows its end. Its errors name lines, never what one
+/// holds. A line at a time is held, at most 64 MiB long.
 pub struct Reader<R> {
     pub header: Header,
     input: R,
-    /// The number of the last line read.
-    line: u64,
     revisions: u64,
     done: bool,
 }
@@ -253,7 +262,6 @@ impl<R: BufRead> Reader<R> {
         Ok(Self {
             header,
             input,
-            line: 1,
             revisions: 0,
             done: false,
         })
@@ -261,15 +269,15 @@ impl<R: BufRead> Reader<R> {
 
     /// The next revision, or none once the end is read.
     fn revision(&mut self) -> Result<Option<Box<RawValue>>, String> {
-        let number = self.line + 1;
+        // After the header and each revision so far.
+        let number = self.revisions + 2;
         let line = read_line(&mut self.input, number)?.ok_or_else(|| {
             format!("it was cut short: line {number} should be a revision or its end")
         })?;
-        self.line = number;
-        if let Ok(End {
+        if let Some(End {
             end: true,
             revisions,
-        }) = serde_json::from_str(&line)
+        }) = object(&line)
         {
             if revisions != self.revisions {
                 return Err(format!(
@@ -286,8 +294,8 @@ impl<R: BufRead> Reader<R> {
         }
         let revision =
             RawValue::from_string(line).map_err(|_| format!("line {number} isn't JSON"))?;
-        serde_json::from_str::<Revision>(revision.get())
-            .map_err(|_| format!("line {number} isn't a document revision"))?;
+        object::<Revision>(revision.get())
+            .ok_or_else(|| format!("line {number} isn't a document revision"))?;
         self.revisions += 1;
         Ok(Some(revision))
     }
@@ -327,21 +335,33 @@ fn read_line(input: &mut impl BufRead, number: u64) -> Result<Option<String>, St
     }
 }
 
-/// The header a dump's first line, `line`, holds.
+/// `T`, if `json` is an object that holds one: serde would also take the
+/// array of its fields' values.
+fn object<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {
+    match json.trim_start().starts_with('{') {
+        true => serde_json::from_str(json).ok(),
+        false => None,
+    }
+}
+
+/// The header a dump's first line, `line`, holds. Its errors don't say
+/// what the line holds, which may be anything.
 fn header(line: &str) -> Result<Header, String> {
-    let other = || format!("isn't a {FORMAT} header");
     let mut header: serde_json::Map<String, Value> =
-        serde_json::from_str(line).map_err(|_| other())?;
-    let family = FORMAT.trim_end_matches(|c: char| c.is_ascii_digit());
+        object(line).ok_or_else(|| format!("isn't a {FORMAT} header"))?;
     match header.remove("format") {
         Some(Value::String(format)) if format == FORMAT => {}
-        Some(Value::String(format)) if format.starts_with(family) => {
-            return Err(format!("is in {format}, which this version can't read"));
+        Some(Value::String(_)) => {
+            return Err(format!(
+                "is in a format other than {FORMAT}, which this version can't read"
+            ));
         }
-        _ => return Err(other()),
+        _ => return Err(format!("isn't a {FORMAT} header")),
     }
-    serde_json::from_value(Value::Object(header))
-        .map_err(|error| format!("is a {FORMAT} header, but {error}"))
+    serde_json::from_value(Value::Object(header)).map_err(|_| {
+        "doesn't give just the Database's UUID, a valid local name and a positive revs_limit"
+            .to_owned()
+    })
 }
 
 #[cfg(test)]

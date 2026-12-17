@@ -310,7 +310,7 @@ async fn pause_database<T: LocalApi + Clone>(
     form: Result<Form<PauseForm>, FormRejection>,
 ) -> Response {
     let result = async {
-        let (id, me) = declared_here(&api, &database)?;
+        let (id, me) = on_this_node(&api, &database)?;
         let paused = fields(form)?.paused;
         api.pause_database(&id.to_string(), me.as_str(), paused)
             .await
@@ -326,17 +326,16 @@ async fn remove_database_here<T: LocalApi + Clone>(
     Path(database): Path<String>,
 ) -> Response {
     let result = async {
-        let (id, me) = declared_here(&api, &database)?;
+        let (id, me) = on_this_node(&api, &database)?;
         api.remove_database(&id.to_string(), me.as_str()).await
     }
     .await;
     to_databases(&api, "remove the Database", result).await
 }
 
-/// The Database `database` names by UUID only, with this Node, which must
-/// declare it. A page left open may name one this Node no longer declares,
-/// whose local name may since hold another.
-fn declared_here<T>(api: &Api<T>, database: &str) -> Result<(DatabaseId, NodeId), Refusal> {
+/// The Database `database` names, by UUID only, and this Node. The API
+/// refuses a UUID this Node doesn't declare, as a page left open may send.
+fn on_this_node<T>(api: &Api<T>, database: &str) -> Result<(DatabaseId, NodeId), Refusal> {
     holds_databases(api)?;
     let id: DatabaseId = database.parse().map_err(|_| {
         Refusal(
@@ -344,20 +343,7 @@ fn declared_here<T>(api: &Api<T>, database: &str) -> Result<(DatabaseId, NodeId)
             format!("{database} isn't a Database's UUID"),
         )
     })?;
-    let db = api.db.lock().unwrap();
-    let me = db.node().clone();
-    let declares = db
-        .config()
-        .databases
-        .get(&me)
-        .is_some_and(|declared| declared.values().any(|declaration| declaration.id == id));
-    if !declares {
-        return Err(Refusal(
-            StatusCode::CONFLICT,
-            format!("this Node no longer declares database {id}; reload the Data page"),
-        ));
-    }
-    Ok((id, me))
+    Ok((id, api.db.lock().unwrap().node().clone()))
 }
 
 /// Goes to the Data page's Databases once a Declaration is edited, or

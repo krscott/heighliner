@@ -225,7 +225,7 @@ MagicDNS name isn't accepted. Open Apps to find Home, Data, Peripherals, KB/M
 (Remote Input) and TV Remote. Home shows the Nodes and anything needing your
 attention. Data lists Items, Backups, the Node's Databases and Data Conflicts.
 The Data page lets you create, join, pause, resume or remove a Database on the
-Node serving it. Use `heighliner db` to edit other Nodes' declarations.
+Node serving it. Use `heighliner db` for the other Database operations.
 
 To install Heighliner on a phone, choose a Node that stays online. Enable
 [MagicDNS and HTTPS certificates](https://tailscale.com/docs/how-to/set-up-https-certificates)

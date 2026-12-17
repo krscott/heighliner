@@ -2023,17 +2023,7 @@ async fn data_shows_databases_only_when_this_node_runs_couchdb() {
         );
     }
     assert_eq!(declared_here(&daemon), [("notes".to_owned(), notes)]);
-    assert!(
-        !daemon
-            .db()
-            .lock()
-            .unwrap()
-            .config()
-            .databases
-            .values()
-            .flat_map(|d| d.values())
-            .any(|d| d.paused)
-    );
+    assert_eq!(paused_on(&daemon, "n-laptop", notes), Some(false));
     // With it, the page lists them from the last check without asking
     // CouchDB, here one that can't be reached.
     let couchdb = crate::couchdb::Client::at(
@@ -2358,12 +2348,12 @@ async fn databases_are_paused_and_removed_here_by_uuid() {
         (
             "notes".to_owned(),
             StatusCode::BAD_REQUEST,
-            "isn't a Database's UUID",
+            "isn't a Database's UUID".to_owned(),
         ),
         (
             tasks.to_string(),
             StatusCode::CONFLICT,
-            "reload the Data page",
+            format!("doesn't declare database {tasks}"),
         ),
     ] {
         for path in [
@@ -2372,7 +2362,7 @@ async fn databases_are_paused_and_removed_here_by_uuid() {
         ] {
             let (got, _, body) = post_form(&daemon, &path, "paused=true", OURS).await;
             assert_eq!(got, code, "{path}: {body}");
-            assert!(body.contains(says), "{body}");
+            assert!(body.contains(&says), "{body}");
             assert!(body.contains(&crumbs(&[(ITEMS, "Data")])), "{body}");
         }
     }
@@ -2402,13 +2392,13 @@ async fn databases_are_paused_and_removed_here_by_uuid() {
         (actions::remove_database(journal), "remove"),
     ] {
         let (code, _, body) = post_form(&daemon, &path, "paused=true", OURS).await;
-        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+        assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
         assert!(
             body.contains(&format!("Couldn't {what} the Database")),
             "{body}"
         );
         assert!(
-            body.contains(&format!("no longer declares database {journal}")),
+            body.contains(&format!("no Node declares database {journal}")),
             "{body}"
         );
     }

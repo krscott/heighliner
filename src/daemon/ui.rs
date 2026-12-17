@@ -728,11 +728,10 @@ fn database_actions(
     shared: bool,
 ) -> Markup {
     let name = database.name.as_str();
-    let paused = if database.paused { "false" } else { "true" };
-    let pause = if database.paused {
-        "Resume replication"
+    let (paused, label) = if database.paused {
+        ("false", "Resume replication")
     } else {
-        "Pause replication"
+        ("true", "Pause replication")
     };
     // A Backup names Databases by their local names on its own Node.
     let backups: Vec<&BackupStatus> = status
@@ -747,12 +746,12 @@ fn database_actions(
             p.note { "Replication is paused here. Local applications still read and write it." }
         }
         div.actions {
-            (button(&actions::database_paused(database.id), &[("paused", paused)], pause))
+            (button(&actions::database_paused(database.id), &[("paused", paused)], label))
             details.confirm {
                 summary.danger { "Remove" }
                 p.note {
-                    (here) " stops replicating it. Its documents stay in " code { (name) } " on " (here)
-                    ", which can hold only this Database again."
+                    (here) " stops replicating it. Nothing is deleted: whatever " code { (name) }
+                    " holds on " (here) " stays there."
                 }
                 @for backup in &backups {
                     p.callout {

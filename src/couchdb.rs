@@ -54,7 +54,8 @@ pub(crate) fn member_role_prefix(name: &DatabaseName) -> String {
 pub enum Roles {
     Exactly(Vec<String>),
     /// Only the roles it has that start with this, while which of them
-    /// it should have is unknown. A missing account isn't created.
+    /// it should have is unknown, and none if its password changes. A
+    /// missing account isn't created.
     Within(String),
 }
 
@@ -490,8 +491,12 @@ impl Client {
             }
             Err(e) => return Err(e),
         };
+        let reset = !self.authenticates(name, password).await?;
         let roles = match roles {
             Roles::Exactly(roles) => roles,
+            // A new password goes to a new holder, such as another Unix
+            // user, which mustn't inherit the old holder's roles.
+            Roles::Within(_) if reset => vec![],
             Roles::Within(prefix) => {
                 let held = user
                     .get("roles")
@@ -508,7 +513,7 @@ impl Client {
         if changed {
             user.insert("roles".into(), json!(roles));
         }
-        if !self.authenticates(name, password).await? {
+        if reset {
             user.insert("password".into(), json!(password));
             changed = true;
         }

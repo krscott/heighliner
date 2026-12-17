@@ -494,14 +494,17 @@ async fn run_command(
                     .await
             }
             DbCommand::Remove { database, node } => {
-                let shown = node.as_deref().unwrap_or(client.name()).to_owned();
+                let shown = node.as_deref().unwrap_or(client.name());
                 client
                     .remove_database(&database, node.as_deref().unwrap_or(&me))
                     .await
                     .map(|removed| {
                         let id = removed.id;
+                        let name = removed
+                            .name
+                            .map_or_else(|| "<name>".to_owned(), |name| name.to_string());
                         println!(
-                            "Removed database {id} from {shown}; its documents stay. Once no Node declares it, `heighliner db create <name> --id {id}` declares it again."
+                            "Removed database {id} from {shown}; its documents stay under {name}. Once no Node declares it, `heighliner db create {name} {shown} --id {id}` declares it again."
                         );
                     })
             }

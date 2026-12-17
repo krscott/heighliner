@@ -354,10 +354,12 @@ other Nodes declare by its UUID, so the same name elsewhere never joins
 unrelated data. Commands name a Database by UUID, or by a local name: the
 named Node's, or one only one Database has on any Node. They refuse a local
 name another Node uses for another Database, or one that reads as a UUID.
-`db remove` prints the UUID. After removing a Database's last declaration,
-`db create <name> --id <UUID>` declares it again; under the local name it had,
-a Node uses the documents it kept. A Node that has left the tailnet keeps its declarations
-until it's forgotten.
+`db remove` prints the UUID. On that Node, the local name keeps the removed
+Database's documents, so it can hold only that Database again. After
+removing a Database's last declaration, `db create <name> --id <UUID>`
+declares it again; under the local name it had, a Node uses the documents it
+kept. A Node that has left the tailnet keeps its declarations until it's
+forgotten.
 
 An Item's name, excludes and retention come from its Replicas, and its
 direction from their roles: one-way with one `source` and the rest `mirror`,

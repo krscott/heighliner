@@ -371,6 +371,9 @@ pub struct DeclaredDatabase {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovedDatabase {
     pub id: DatabaseId,
+    /// Its local name there, as the answering Node last heard it, which
+    /// keeps its documents.
+    pub name: Option<DatabaseName>,
 }
 
 /// Pauses or resumes an Item or a Replica, or a Database's replication.

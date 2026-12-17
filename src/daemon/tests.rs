@@ -2106,7 +2106,7 @@ async fn databases_join_by_uuid_under_any_name_and_survive_their_last_declaratio
         let refused = refused.unwrap_err();
         assert_eq!(refused.0, StatusCode::NOT_FOUND, "{}", refused.1);
         assert!(
-            refused.1.contains("create it with its UUID"),
+            refused.1.contains("create it with that UUID"),
             "{}",
             refused.1
         );

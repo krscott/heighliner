@@ -1331,7 +1331,7 @@ impl<T: LocalApi + Clone> Api<T> {
         self.edit_databases(|config| {
             let id = self::database(config, database, None).map_err(|Refusal(status, error)| {
                 let hint = if by_id {
-                    "; to declare it again once no Node does, create it with its UUID"
+                    "; check the UUID, or, if its last declaration was removed, create it with that UUID"
                 } else {
                     ""
                 };
@@ -1396,24 +1396,30 @@ impl<T: LocalApi + Clone> Api<T> {
         database: &str,
         node: &str,
     ) -> Result<RemovedDatabase, Refusal> {
-        let id = self
+        let (id, name) = self
             .edit_declaration(database, node, DatabaseChange::Remove)
             .await?;
-        Ok(RemovedDatabase { id })
+        Ok(RemovedDatabase { id, name })
     }
 
     /// Makes `change` to a Node's declaration of a Database, and answers
-    /// with the Database's UUID.
+    /// with the Database's UUID and its local name there, if known.
     async fn edit_declaration(
         &self,
         database: &str,
         node: &str,
         change: DatabaseChange,
-    ) -> Result<DatabaseId, Refusal> {
+    ) -> Result<(DatabaseId, Option<DatabaseName>), Refusal> {
         let node = self.node(Some(node), false).await?;
         self.edit_databases(|config| {
             let id = self::database(config, database, Some(&node))?;
-            Ok((vec![(node, id, change)], id))
+            let name = config.databases.get(&node).and_then(|declared| {
+                declared
+                    .iter()
+                    .find(|(_, declaration)| declaration.id == id)
+                    .map(|(name, _)| name.clone())
+            });
+            Ok((vec![(node, id, change)], (id, name)))
         })
         .await
     }

@@ -54,24 +54,6 @@ fn parse_job_id(job: &str) -> Option<(NodeId, DatabaseId)> {
     (job_id(&source, id) == job).then_some((source, id))
 }
 
-/// The Nodes an unpaused declaration of Database `id` pulls from, given the
-/// pulls `owned` by jobs now.
-fn sources(
-    me: &NodeId,
-    config: &Config,
-    id: DatabaseId,
-    owned: &BTreeSet<(NodeId, DatabaseId)>,
-) -> BTreeSet<NodeId> {
-    let active = config.databases.keys();
-    let active = active.filter(|node| *node != me && config.active_database(node, id).is_some());
-    // Unknown isn't removed: keep pulling as before.
-    let unreadable = owned
-        .iter()
-        .filter(|(node, db)| *db == id && config.has_unreadable_databases(node))
-        .map(|(node, _)| node);
-    active.chain(unreadable).cloned().collect()
-}
-
 /// What each of this Node's local names held when a round last checked.
 pub(crate) type Placed = BTreeMap<DatabaseName, Placement>;
 
@@ -102,8 +84,17 @@ pub(crate) async fn reconcile(
         .collect();
     let mut wanted = BTreeMap::new();
     for (name, declared) in mine.iter().filter(|(_, declared)| !declared.paused) {
-        for source in sources(me, config, declared.id, &owned) {
-            wanted.insert((source, declared.id), name);
+        let id = declared.id;
+        let sources = config.databases.keys();
+        let sources =
+            sources.filter(|node| *node != me && config.active_database(node, id).is_some());
+        // Unknown isn't removed: keep pulling as before.
+        let unreadable = owned
+            .iter()
+            .filter(|(node, db)| *db == id && config.has_unreadable_databases(node))
+            .map(|(node, _)| node);
+        for source in sources.chain(unreadable) {
+            wanted.insert((source.clone(), id), name);
         }
     }
 

@@ -96,6 +96,12 @@ impl Status {
             .iter()
             .any(|node| node.node == *id && node.offline && !node.departed)
     }
+
+    pub(crate) fn departed(&self, id: &NodeId) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.node == *id && node.departed)
+    }
 }
 
 /// One of the Fleet's problems: a sentence, and what it is about.
@@ -169,19 +175,22 @@ impl DestinationStatus {
     }
 }
 
-/// A Database the Node answering declares, as its local CouchDB showed it
-/// at `checked_at`. Nothing here says the Database is Fully Replicated:
-/// a pull that is caught up has only what its source has.
+/// A Database the Node answering declares. Nothing here says it is Fully
+/// Replicated: a pull that is caught up has only what its source had.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseStatus {
     pub name: DatabaseName,
     pub id: DatabaseId,
     /// Whether this Node pauses its replication.
     pub paused: bool,
-    /// When the local CouchDB was last read for it; None if it hasn't
-    /// been since it was declared under this name, and then the rest is
-    /// unknown.
-    pub checked_at: Option<Timestamp>,
+    /// What the local CouchDB last showed of it; None if it hasn't been
+    /// read since it was declared under this name, so nothing is known.
+    pub checked: Option<DatabaseCheck>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseCheck {
+    pub at: Timestamp,
     pub placement: Placement,
     /// One for each other Node that declares it, or that a job still
     /// pulls it from.
@@ -193,7 +202,7 @@ pub struct DatabaseStatus {
 
 /// Whether a local name holds the Database declared under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "placement", rename_all = "kebab-case")]
+#[serde(tag = "state", rename_all = "kebab-case")]
 pub enum Placement {
     /// Marked as holding it, so it is pulled into and served.
     Placed,
@@ -227,15 +236,17 @@ pub enum PullState {
     Missing,
     /// Saved, but CouchDB hasn't started it, or has no progress to report.
     Starting,
-    /// Running. `pending` counts the source's changes it hasn't read, if
-    /// CouchDB knows. `write_failures` counts documents it read but
-    /// couldn't write, which it doesn't retry.
+    /// Running without errors since it last failed, if ever. `pending`
+    /// counts the source's changes it hasn't read, if CouchDB knows.
+    /// `write_failures` counts documents it read but couldn't write since
+    /// the job last started, which it doesn't retry until they change.
     Running {
         pending: Option<u64>,
         write_failures: u64,
     },
-    /// It keeps failing, as while the source can't be reached, and CouchDB
-    /// retries it later each time; `errors` in a row.
+    /// It failed `errors` times in a row, as while the source can't be
+    /// reached, and CouchDB retries it, waiting longer each time. It counts
+    /// as failing until it has run without error for a while.
     Retrying { errors: u64 },
     /// CouchDB stopped it for good. Placement saves it again.
     Stopped,
@@ -245,8 +256,9 @@ pub enum PullState {
 }
 
 impl PullState {
-    /// Whether it had read everything its source had, and written all of
-    /// it, when it was read.
+    /// Whether, when it was read, it had nothing left to read from its
+    /// source and no write failures since the job last started. CouchDB
+    /// updates the count it has left to read only every so often.
     pub fn caught_up(self) -> bool {
         self == Self::Running {
             pending: Some(0),
@@ -256,7 +268,8 @@ impl PullState {
 }
 
 /// How many of a Database's documents have unresolved conflicts, and the
-/// first of them by ID. Resolving them is up to the applications.
+/// first of them by ID. These are documents, not Data Conflicts, and
+/// resolving them is up to the applications.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentConflicts {
     pub count: usize,

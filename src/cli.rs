@@ -575,20 +575,26 @@ pub fn format_status(status: &Status) -> String {
 fn format_databases(status: &Status, out: &mut String) {
     use api::{Placement, PullState};
 
+    /// Of the conflicted documents the API lists, how many to show.
+    const SHOWN: usize = 10;
+    let count = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     if !status.databases.is_empty() {
         out.push_str("Databases:\n");
     }
     for database in &status.databases {
-        let mut flags = String::new();
-        if database.paused {
-            flags.push_str(", paused");
-        }
-        match database.checked_at {
-            Some(at) => flags.push_str(&format!(", as of {at}")),
-            None => flags.push_str(", not checked yet"),
-        }
-        out.push_str(&format!("  {} ({}{flags})\n", database.name, database.id));
-        match database.placement {
+        let paused = if database.paused { ", paused" } else { "" };
+        let Some(checked) = &database.checked else {
+            out.push_str(&format!(
+                "  {} ({}{paused}, not checked yet)\n",
+                database.name, database.id
+            ));
+            continue;
+        };
+        out.push_str(&format!(
+            "  {} ({}{paused}, as of {})\n",
+            database.name, database.id, checked.at
+        ));
+        match checked.placement {
             Placement::Placed => {}
             Placement::HoldsOther { id } => out.push_str(&format!(
                 "    not placed: {} holds Database {id}\n",
@@ -598,12 +604,9 @@ fn format_databases(status: &Status, out: &mut String) {
                 "    not placed: {} holds documents heighliner didn't place there\n",
                 database.name
             )),
-            Placement::Unknown if database.checked_at.is_some() => {
-                out.push_str("    placement unknown\n");
-            }
-            Placement::Unknown => {}
+            Placement::Unknown => out.push_str("    placement unknown\n"),
         }
-        for pull in &database.pulls {
+        for pull in &checked.pulls {
             let source = pull.source_name.as_deref().unwrap_or(pull.source.as_str());
             let mut state = match pull.state {
                 state if state.caught_up() => "caught up".to_owned(),
@@ -612,54 +615,75 @@ fn format_databases(status: &Status, out: &mut String) {
                     write_failures,
                 } => {
                     let mut state = match pending {
-                        Some(pending) => format!("running, {pending} changes to read"),
+                        Some(pending) => {
+                            format!("running, {} to read", count(pending, "change", "changes"))
+                        }
                         None => "running, progress unknown".to_owned(),
                     };
                     if write_failures > 0 {
-                        state
-                            .push_str(&format!("; {write_failures} documents couldn't be written"));
+                        let failed = count(write_failures, "document", "documents");
+                        state.push_str(&format!("; {failed} couldn't be written"));
                     }
                     state
                 }
                 PullState::Paused => "paused".to_owned(),
                 PullState::Missing => "no job".to_owned(),
                 PullState::Starting => "starting".to_owned(),
-                PullState::Retrying { errors } => format!("failing, {errors} errors in a row"),
+                PullState::Retrying { errors } => {
+                    format!("failing, {} in a row", count(errors, "error", "errors"))
+                }
                 PullState::Stopped => "stopped by CouchDB".to_owned(),
                 PullState::Unknown => "unknown".to_owned(),
             };
-            if status.offline(&pull.source) {
+            if status.departed(&pull.source) {
+                state.push_str(", source departed");
+            } else if status.offline(&pull.source) {
                 state.push_str(", source offline");
             }
             out.push_str(&format!("    from {source}: {state}\n"));
         }
-        match &database.conflicts {
-            None if database.checked_at.is_some() => out.push_str("    conflicts unknown\n"),
-            None => {}
-            Some(conflicts) if conflicts.count == 0 => {}
-            Some(conflicts) => {
-                // IDs come from any Node's writes; keep them to one line.
-                let ids: Vec<String> = conflicts
-                    .documents
-                    .iter()
-                    .map(|doc| match doc.id.chars().any(char::is_control) {
-                        true => format!("{:?}", doc.id),
-                        false => doc.id.clone(),
-                    })
-                    .collect();
-                let more = conflicts.count - ids.len();
-                let more = if more > 0 {
-                    format!(" and {more} more")
-                } else {
-                    String::new()
-                };
-                out.push_str(&format!(
-                    "    {} documents with conflicts: {}{more}\n",
-                    conflicts.count,
-                    ids.join(", ")
-                ));
-            }
+        let Some(conflicts) = &checked.conflicts else {
+            out.push_str("    conflicts unknown\n");
+            continue;
+        };
+        if conflicts.count == 0 {
+            continue;
         }
+        let total = u64::try_from(conflicts.count).unwrap_or(u64::MAX);
+        out.push_str(&format!(
+            "    {} with conflicts:\n",
+            count(total, "document", "documents")
+        ));
+        for doc in conflicts.documents.iter().take(SHOWN) {
+            out.push_str(&format!(
+                "      {} ({} revisions, since {})\n",
+                quoted(&doc.id),
+                doc.revisions,
+                doc.first_seen
+            ));
+        }
+        let more = conflicts
+            .count
+            .saturating_sub(conflicts.documents.len().min(SHOWN));
+        if more > 0 {
+            out.push_str(&format!("      and {more} more\n"));
+        }
+    }
+}
+
+/// `text` from any Node's writes, quoted unless it is plain, so that it
+/// can't break or reorder the line it is printed in.
+fn quoted(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text.chars().all(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !matches!(c, '"' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        });
+    if plain {
+        text.to_owned()
+    } else {
+        format!("{text:?}")
     }
 }
 

@@ -429,8 +429,8 @@ Problems:
 #[test]
 fn status_shows_each_database_its_pulls_and_conflicts() {
     use crate::api::{
-        ConflictedDocument, DatabaseStatus, DocumentConflicts, NodeStatus, Placement, PullState,
-        PullStatus,
+        ConflictedDocument, DatabaseCheck, DatabaseStatus, DocumentConflicts, NodeStatus,
+        Placement, PullState, PullStatus,
     };
 
     let at = crate::hlc::Timestamp::from_millis(0);
@@ -441,17 +441,20 @@ fn status_shows_each_database_its_pulls_and_conflicts() {
         source_name: Some(source.trim_start_matches("n-").into()),
         state,
     };
-    let database = |name: &str, id: &str| DatabaseStatus {
-        name: crate::database::DatabaseName::new(name).unwrap(),
-        id: id.parse().unwrap(),
-        paused: false,
-        checked_at: Some(at),
-        placement: Placement::Placed,
+    let check = |placement| DatabaseCheck {
+        at,
+        placement,
         pulls: Vec::new(),
         conflicts: Some(DocumentConflicts {
             count: 0,
             documents: Vec::new(),
         }),
+    };
+    let database = |name: &str, checked| DatabaseStatus {
+        name: crate::database::DatabaseName::new(name).unwrap(),
+        id: id.parse().unwrap(),
+        paused: false,
+        checked,
     };
     let document = |id: &str| ConflictedDocument {
         id: id.into(),
@@ -462,55 +465,64 @@ fn status_shows_each_database_its_pulls_and_conflicts() {
         pending,
         write_failures,
     };
+    let node = |id: &str, offline, departed| NodeStatus {
+        node: NodeId::new(id).unwrap(),
+        name: Some(id.trim_start_matches("n-").into()),
+        ip: None,
+        departed,
+        offline,
+        reach: Reach::Unreachable { read_at: None },
+    };
+    let mut documents = vec![
+        document("a"),
+        document("b\n\u{1b}[2J"),
+        document("c\u{202e}d"),
+    ];
+    documents.extend((0..9).map(|i| document(&format!("more-{i}"))));
     let status = Status {
         node: NodeId::new("n-a").unwrap(),
-        nodes: vec![NodeStatus {
-            node: NodeId::new("n-b").unwrap(),
-            name: Some("b".into()),
-            ip: None,
-            departed: false,
-            offline: true,
-            reach: Reach::Unreachable { read_at: None },
-        }],
+        nodes: vec![node("n-b", true, false), node("n-k", false, true)],
         items: Vec::new(),
         backups: Vec::new(),
         databases: vec![
-            DatabaseStatus {
-                pulls: vec![
-                    pull("n-b", PullState::Retrying { errors: 4 }),
-                    pull("n-c", running(Some(0), 0)),
-                    pull("n-d", running(Some(7), 2)),
-                    pull("n-e", running(None, 0)),
-                    pull("n-f", PullState::Paused),
-                    pull("n-g", PullState::Missing),
-                    pull("n-h", PullState::Starting),
-                    pull("n-i", PullState::Stopped),
-                    pull("n-j", PullState::Unknown),
-                ],
-                conflicts: Some(DocumentConflicts {
-                    count: 3,
-                    documents: vec![document("a"), document("b\n\u{1b}[2J")],
+            database(
+                "notes",
+                Some(DatabaseCheck {
+                    pulls: vec![
+                        pull("n-b", PullState::Retrying { errors: 4 }),
+                        pull("n-c", running(Some(0), 0)),
+                        pull("n-d", running(Some(7), 2)),
+                        pull("n-e", running(None, 0)),
+                        pull("n-f", PullState::Paused),
+                        pull("n-g", PullState::Missing),
+                        pull("n-h", PullState::Starting),
+                        pull("n-i", PullState::Stopped),
+                        pull("n-j", PullState::Unknown),
+                        pull("n-k", PullState::Retrying { errors: 1 }),
+                        pull("n-l", running(Some(1), 1)),
+                    ],
+                    conflicts: Some(DocumentConflicts {
+                        count: 140,
+                        documents,
+                    }),
+                    ..check(Placement::Placed)
                 }),
-                ..database("notes", id)
-            },
+            ),
             DatabaseStatus {
                 paused: true,
-                placement: Placement::HoldsOther {
-                    id: other.parse().unwrap(),
-                },
-                conflicts: None,
-                ..database("taken", id)
+                ..database(
+                    "taken",
+                    Some(DatabaseCheck {
+                        conflicts: None,
+                        ..check(Placement::HoldsOther {
+                            id: other.parse().unwrap(),
+                        })
+                    }),
+                )
             },
-            DatabaseStatus {
-                placement: Placement::Unmarked,
-                ..database("foreign", id)
-            },
-            DatabaseStatus {
-                checked_at: None,
-                placement: Placement::Unknown,
-                conflicts: None,
-                ..database("new", id)
-            },
+            database("foreign", Some(check(Placement::Unmarked))),
+            database("lost", Some(check(Placement::Unknown))),
+            database("new", None),
         ],
         problems: Vec::new(),
     };
@@ -527,18 +539,42 @@ Databases:
     from h: starting
     from i: stopped by CouchDB
     from j: unknown
-    3 documents with conflicts: a, "b\n\u{{1b}}[2J" and 1 more
+    from k: failing, 1 error in a row, source departed
+    from l: running, 1 change to read; 1 document couldn't be written
+    140 documents with conflicts:
+      a (2 revisions, since 1970-01-01T00:00:00Z)
+      "b\n\u{{1b}}[2J" (2 revisions, since 1970-01-01T00:00:00Z)
+      "c\u{{202e}}d" (2 revisions, since 1970-01-01T00:00:00Z)
+      more-0 (2 revisions, since 1970-01-01T00:00:00Z)
+      more-1 (2 revisions, since 1970-01-01T00:00:00Z)
+      more-2 (2 revisions, since 1970-01-01T00:00:00Z)
+      more-3 (2 revisions, since 1970-01-01T00:00:00Z)
+      more-4 (2 revisions, since 1970-01-01T00:00:00Z)
+      more-5 (2 revisions, since 1970-01-01T00:00:00Z)
+      more-6 (2 revisions, since 1970-01-01T00:00:00Z)
+      and 130 more
   taken ({id}, paused, as of 1970-01-01T00:00:00Z)
     not placed: taken holds Database {other}
     conflicts unknown
   foreign ({id}, as of 1970-01-01T00:00:00Z)
     not placed: foreign holds documents heighliner didn't place there
+  lost ({id}, as of 1970-01-01T00:00:00Z)
+    placement unknown
   new ({id}, not checked yet)
 Nodes:
   b: offline
+  k: never reached, departed
 "#
     );
     assert_eq!(format_status(&status), expected);
+
+    // A count below what is listed, as from a faulty daemon, isn't trusted.
+    let mut odd = status;
+    let notes = odd.databases[0].checked.as_mut().unwrap();
+    notes.conflicts.as_mut().unwrap().count = 1;
+    let text = format_status(&odd);
+    assert!(text.contains("    1 document with conflicts:\n"), "{text}");
+    assert!(!text.contains("more\n"), "{text}");
 }
 
 #[test]
@@ -553,7 +589,7 @@ fn status_from_other_versions_still_reads() {
         serde_json::from_str(r#"{"source":"n-b","source_name":null,"state":"reshaped","x":1}"#)
             .unwrap();
     assert_eq!(newer.state, PullState::Unknown);
-    let placement: Placement = serde_json::from_str(r#"{"placement":"moved"}"#).unwrap();
+    let placement: Placement = serde_json::from_str(r#"{"state":"moved"}"#).unwrap();
     assert_eq!(placement, Placement::Unknown);
     let running = PullStatus {
         source: NodeId::new("n-b").unwrap(),

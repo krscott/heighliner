@@ -125,24 +125,24 @@ pub struct SchedulerStatus {
     /// None until the scheduler has processed the document.
     pub state: Option<State>,
     pub error_count: u64,
-    /// None until a running job reports progress. A failing job's error
-    /// text is skipped: it can quote either endpoint.
+    /// None unless it reports progress, as a running job does once it
+    /// has some. A failing job's error text isn't read: it can quote
+    /// either endpoint.
     #[serde(default, deserialize_with = "progress")]
     pub info: Option<Progress>,
 }
 
-/// Progress in any shape this client doesn't know reads as none.
+/// Anything other than progress, such as an error, reads as none.
 fn progress<'de, D: serde::Deserializer<'de>>(info: D) -> Result<Option<Progress>, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(info)?).unwrap_or(None))
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct Progress {
     /// None while CouchDB doesn't know.
-    #[serde(default)]
     pub changes_pending: Option<u64>,
-    /// Since the job started, which doesn't retry them.
-    #[serde(default)]
+    /// Since the job last started. CouchDB doesn't retry them until they
+    /// change again.
     pub doc_write_failures: u64,
 }
 
@@ -496,9 +496,9 @@ impl Client {
 
     /// The IDs of Database `name`'s documents with unresolved conflicts,
     /// each with how many leaf revisions conflict, the winner included.
-    /// Neither listing returns other documents' bodies, nor any to the
-    /// caller. Mango leaves design documents out, so they are read on their
-    /// own.
+    /// Mango returns only those fields. It leaves design documents out, so
+    /// they are read whole, and all but those fields dropped. No body
+    /// reaches the caller.
     pub async fn conflicts(&self, name: &DatabaseName) -> Result<BTreeMap<String, usize>, Error> {
         #[derive(Deserialize)]
         struct Doc {
@@ -534,7 +534,7 @@ impl Client {
                 "fields": ["_id", "_conflicts"],
                 "limit": PAGE,
             });
-            if let Some(bookmark) = bookmark {
+            if let Some(bookmark) = &bookmark {
                 query["bookmark"] = json!(bookmark);
             }
             let body = self
@@ -543,9 +543,14 @@ impl Client {
             let page: Found = serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)?;
             let full = page.docs.len() == PAGE;
             page.docs.into_iter().for_each(&mut add);
+            if !full {
+                break;
+            }
+            // A full page without a new bookmark would end the listing
+            // short, or never end it.
             match page.bookmark {
-                Some(next) if full => bookmark = Some(next),
-                _ => break,
+                Some(next) if bookmark.as_ref() != Some(&next) => bookmark = Some(next),
+                _ => return Err(Error::InvalidResponse),
             }
         }
         let design: Rows = self

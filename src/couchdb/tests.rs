@@ -381,3 +381,89 @@ fn rejects_reserved_job_ids() {
         assert!(matches!(job_path(id), Err(Error::InvalidJobId)));
     }
 }
+
+#[test]
+fn only_progress_reads_as_progress() {
+    let info = |info: Value| {
+        let status = json!({"state": "running", "error_count": 0, "info": info});
+        serde_json::from_value::<SchedulerStatus>(status)
+            .unwrap()
+            .info
+    };
+    for other in [
+        Value::Null,
+        json!({}),
+        json!({"error": "unauthorized"}),
+        json!({"changes_pending": 0}),
+        json!("text"),
+    ] {
+        assert!(info(other.clone()).is_none(), "{other}");
+    }
+    let progress = info(json!({"changes_pending": null, "doc_write_failures": 2, "docs_read": 3}));
+    let progress = progress.unwrap();
+    assert_eq!(
+        (progress.changes_pending, progress.doc_write_failures),
+        (None, 2)
+    );
+    let status = json!({"state": "pending", "error_count": 0});
+    let status: SchedulerStatus = serde_json::from_value(status).unwrap();
+    assert!(status.info.is_none());
+}
+
+#[tokio::test]
+async fn conflicts_are_listed_by_page_with_design_documents_and_no_bodies() {
+    let page = |from: usize, count: usize| -> Vec<Value> {
+        (from..from + count)
+            .map(|i| json!({"_id": format!("doc-{i:04}"), "_conflicts": ["2-a"]}))
+            .collect()
+    };
+    let (client, mut requests) = server(vec![
+        (200, json!({"docs": page(0, 1000), "bookmark": "one"})),
+        (200, json!({"docs": page(1000, 2), "bookmark": "two"})),
+        (
+            200,
+            json!({"rows": [
+                {"id": "_design/app", "doc": {"_id": "_design/app", "views": {}, "_conflicts": ["2-b", "2-c"]}},
+                {"id": "_design/plain", "doc": {"_id": "_design/plain", "views": {}}},
+            ]}),
+        ),
+        (200, json!({"docs": page(0, 1000), "bookmark": "stuck"})),
+        (200, json!({"docs": page(0, 1000), "bookmark": "stuck"})),
+    ])
+    .await;
+    let db = DatabaseName::new("notes").unwrap();
+    let found = client.conflicts(&db).await.unwrap();
+    assert_eq!(found.len(), 1003);
+    assert_eq!(found["doc-1001"], 2);
+    assert_eq!(found["_design/app"], 3);
+    assert!(!found.contains_key("_design/plain"));
+    // A bookmark that doesn't move would never end.
+    assert!(matches!(
+        client.conflicts(&db).await,
+        Err(Error::InvalidResponse)
+    ));
+    let query = |bookmark: Option<&str>| {
+        let mut query = json!({
+            "selector": {"_conflicts": {"$exists": true}},
+            "conflicts": true,
+            "fields": ["_id", "_conflicts"],
+            "limit": 1000,
+        });
+        if let Some(bookmark) = bookmark {
+            query["bookmark"] = json!(bookmark);
+        }
+        (Method::POST, "/notes/_find".to_owned(), query)
+    };
+    assert_eq!(requests.recv().await.unwrap(), query(None));
+    assert_eq!(requests.recv().await.unwrap(), query(Some("one")));
+    assert_eq!(
+        requests.recv().await.unwrap(),
+        (
+            Method::GET,
+            "/notes/_design_docs?include_docs=true&conflicts=true".into(),
+            Value::Null
+        )
+    );
+    assert_eq!(requests.recv().await.unwrap(), query(None));
+    assert_eq!(requests.recv().await.unwrap(), query(Some("stuck")));
+}

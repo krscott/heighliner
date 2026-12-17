@@ -55,6 +55,9 @@ rustPlatform.buildRustPackage {
     syncthing
     systemd
   ];
+  # CouchDB's replicator needs the system's CA certificates, which the build
+  # sandbox lacks, so its tests run only in the dev shell.
+  checkFlags = [ "--skip=daemon::placement::health::tests::against_couchdb::" ];
 
   meta = {
     license = lib.licenses.gpl3Plus;

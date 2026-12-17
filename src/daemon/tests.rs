@@ -1111,9 +1111,7 @@ async fn status_lists_declared_databases_only_with_the_local_couchdb() {
         panic!("{:?}", status.databases)
     };
     assert_eq!(database.name.as_str(), "notes");
-    assert_eq!(database.checked_at, None);
-    assert_eq!(database.placement, crate::api::Placement::Unknown);
-    assert_eq!(database.conflicts, None);
+    assert_eq!(database.checked, None);
 }
 
 #[tokio::test]

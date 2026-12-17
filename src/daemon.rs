@@ -291,7 +291,7 @@ pub struct Daemon<T> {
     claimed: Arc<Mutex<placement::Claimed>>,
     /// What the local CouchDB last said of this Node's Databases, if it
     /// replicates them.
-    database_health: Option<Arc<Mutex<placement::health::Health>>>,
+    database_health: Arc<Mutex<placement::health::Health>>,
 }
 
 /// The state file, which the daemon and its API's edits save to.
@@ -634,7 +634,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             tvs: Arc::new(Tvs::open(state_dir)),
             couchdb: None,
             claimed: Arc::default(),
-            database_health: None,
+            database_health: Arc::default(),
         })
     }
 
@@ -673,7 +673,6 @@ impl<T: LocalApi + Clone> Daemon<T> {
     /// Makes the daemon carry pulls between `couchdb` and other Nodes'.
     pub fn with_databases(mut self, couchdb: couchdb::Client) -> Self {
         self.couchdb = Some(couchdb);
-        self.database_health = Some(Arc::default());
         self
     }
 
@@ -745,7 +744,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             remote_input: self.remote_input.clone(),
             backups: self.backups.clone(),
             tvs: self.tvs.clone(),
-            database_health: self.database_health.clone(),
+            database_health: self.couchdb.as_ref().map(|_| self.database_health.clone()),
         }
     }
 
@@ -1466,8 +1465,22 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
             }
         });
         let (db, claimed, placing) = (daemon.db.clone(), daemon.claimed.clone(), placing.clone());
-        let health = daemon.database_health.clone().unwrap_or_default();
         let me = daemon.tailnet.me().id.clone();
+        // The latest round's view, checked apart from placement, so a slow
+        // check never holds up the next round. Rounds it misses are skipped.
+        let (placed, mut checking) = watch::channel(None);
+        let (health, checker, check_as) =
+            (daemon.database_health.clone(), couchdb.clone(), me.clone());
+        tasks.spawn(async move {
+            while checking.changed().await.is_ok() {
+                let round: Option<Arc<(Config, placement::Placed)>> =
+                    checking.borrow_and_update().clone();
+                if let Some(round) = round {
+                    let (config, placed) = &*round;
+                    placement::health::check(&checker, &check_as, config, placed, &health).await;
+                }
+            }
+        });
         tasks.spawn(async move {
             let mut delay = Duration::from_secs(1);
             while let Err(error) = couchdb.ensure_replicator().await {
@@ -1481,12 +1494,12 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 // before they could look removed.
                 placing.notified().await;
                 let config = db.lock().unwrap().config();
-                let placed = placement::reconcile(&couchdb, &me, &config, &claimed).await;
-                let placed = placed.unwrap_or_else(|error| {
+                let round = placement::reconcile(&couchdb, &me, &config, &claimed).await;
+                let round = round.unwrap_or_else(|error| {
                     tracing::warn!(%error, "can't place Databases in the local CouchDB; retrying after the next pull round");
                     placement::Placed::new()
                 });
-                placement::health::check(&couchdb, &me, &config, &placed, &health).await;
+                placed.send_replace(Some(Arc::new((config, round))));
             }
         });
     }

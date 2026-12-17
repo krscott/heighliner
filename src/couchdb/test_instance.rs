@@ -54,6 +54,8 @@ impl CouchDb {
             data = data.display(),
         );
         fs::write(dir.path().join("local.ini"), ini).unwrap();
+        let log_path = dir.path().join("log");
+        let log = fs::File::create(&log_path).unwrap();
         let child = Command::new(&bin)
             .env("COUCHDB_ARGS_FILE", dir.path().join("vm.args"))
             .env(
@@ -69,8 +71,8 @@ impl CouchDb {
             // CouchDB runs Erlang and JavaScript helpers; a process group
             // of their own lets Drop stop them all.
             .process_group(0)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
             .spawn()
             .unwrap();
         let client = Client::at(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), PASSWORD);
@@ -80,12 +82,18 @@ impl CouchDb {
             client,
         };
         for _ in 0..300 {
-            if couchdb.request(Method::GET, "/_users", None).await.is_ok() {
+            // CouchDB creates its system databases after it starts serving.
+            let users = couchdb.request(Method::GET, "/_users", None).await;
+            let jobs = couchdb.request(Method::GET, "/_replicator", None).await;
+            if users.is_ok() && jobs.is_ok() {
                 return couchdb;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("CouchDB didn't start");
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        let tail: Vec<&str> = log.lines().rev().take(40).collect();
+        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        panic!("CouchDB didn't start:\n{}", tail.join("\n"));
     }
 
     /// An administrator's request, as an application would make it.

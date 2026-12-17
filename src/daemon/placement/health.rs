@@ -1,20 +1,22 @@
 //! What the local CouchDB says of the Databases this Node declares: where
 //! each is placed, each pull's state in CouchDB's scheduler, and its
 //! documents with unresolved conflicts. It is read after each placement
-//! round and kept, so that status never waits for CouchDB.
+//! round, apart from it, and kept, so that neither placement nor status
+//! waits for it.
 //!
 //! Whatever can't be read is reported unknown, never as healthy. Nothing
-//! here reads a document's body into the result, resolves a conflict or
-//! writes to CouchDB.
+//! here returns a document's body, resolves a conflict or writes to
+//! CouchDB.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use serde_json::Value;
 
-use super::{Placed, job_id, parse_job_id, sources};
+use super::{Placed, job_id, parse_job_id};
 use crate::api::{
-    ConflictedDocument, DatabaseStatus, DocumentConflicts, Placement, PullState, PullStatus,
+    ConflictedDocument, DatabaseCheck, DatabaseStatus, DocumentConflicts, Placement, PullState,
+    PullStatus,
 };
 use crate::config::Config;
 use crate::couchdb::{Client, SchedulerStatus, State};
@@ -24,7 +26,11 @@ use crate::model::NodeId;
 
 /// The latest check of each local name.
 #[derive(Default)]
-pub(crate) struct Health(BTreeMap<DatabaseName, Checked>);
+pub(crate) struct Health {
+    checked: BTreeMap<DatabaseName, Checked>,
+    /// Why the latest check couldn't list the replication jobs.
+    error: Option<String>,
+}
 
 struct Checked {
     id: DatabaseId,
@@ -58,25 +64,33 @@ impl Health {
             return Vec::new();
         };
         let status = |(name, declared): (&DatabaseName, &DatabaseDeclaration)| {
-            let checked = self.0.get(name).filter(|checked| checked.id == declared.id);
+            let checked = self
+                .checked
+                .get(name)
+                .filter(|checked| checked.id == declared.id);
+            let pull = |(source, state): &(NodeId, PullState)| PullStatus {
+                source: source.clone(),
+                source_name: name_of(source),
+                state: *state,
+            };
             DatabaseStatus {
                 name: name.clone(),
                 id: declared.id,
                 paused: declared.paused,
-                checked_at: checked.map(|checked| checked.at),
-                placement: checked.map_or(Placement::Unknown, |checked| checked.placement),
-                pulls: checked.map_or_else(Vec::new, |checked| {
-                    let pull = |(source, state): &(NodeId, PullState)| PullStatus {
-                        source: source.clone(),
-                        source_name: name_of(source),
-                        state: *state,
-                    };
-                    checked.pulls.iter().map(pull).collect()
+                checked: checked.map(|checked| DatabaseCheck {
+                    at: checked.at,
+                    placement: checked.placement,
+                    pulls: checked.pulls.iter().map(pull).collect(),
+                    conflicts: checked.conflicts.report(),
                 }),
-                conflicts: checked.and_then(|checked| checked.conflicts.report()),
             }
         };
         mine.iter().map(status).collect()
+    }
+
+    /// Why the local CouchDB couldn't be read, if it couldn't.
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 }
 
@@ -111,18 +125,17 @@ pub(crate) async fn check(
         return;
     };
     // None if the jobs can't be listed, so whether each exists is unknown.
-    let owned: Option<BTreeSet<_>> = couchdb.document_ids().await.ok().map(|ids| {
-        let owned = ids.iter().filter_map(|job| parse_job_id(job));
-        owned.collect()
-    });
+    let (owned, error): (Option<BTreeSet<_>>, _) = match couchdb.document_ids().await {
+        Ok(ids) => (
+            Some(ids.iter().filter_map(|job| parse_job_id(job)).collect()),
+            None,
+        ),
+        Err(error) => (None, Some(error.to_string())),
+    };
     let mut checked = BTreeMap::new();
     for (name, declared) in mine {
         let id = declared.id;
         let placement = placed.get(name).copied().unwrap_or(Placement::Unknown);
-        let wanted = match &owned {
-            Some(owned) if !declared.paused => sources(me, config, id, owned),
-            _ => BTreeSet::new(),
-        };
         let declaring = config.databases.iter().filter(|(node, declarations)| {
             *node != me && declarations.values().any(|declared| declared.id == id)
         });
@@ -136,7 +149,8 @@ pub(crate) async fn check(
             let state = match &owned {
                 None => PullState::Unknown,
                 Some(owned) if !owned.contains(&(source.clone(), id)) => {
-                    if wanted.contains(source) {
+                    // Placement wants a job for each such source.
+                    if !declared.paused && config.active_database(source, id).is_some() {
                         PullState::Missing
                     } else {
                         PullState::Paused
@@ -149,7 +163,7 @@ pub(crate) async fn check(
             };
             pulls.push((source.clone(), state));
         }
-        let previous = health.lock().unwrap().0.get(name).map(|checked| {
+        let previous = health.lock().unwrap().checked.get(name).map(|checked| {
             let scan = &checked.conflicts;
             (checked.id == id).then(|| scan.clone())
         });
@@ -173,7 +187,7 @@ pub(crate) async fn check(
             },
         );
     }
-    *health.lock().unwrap() = Health(checked);
+    *health.lock().unwrap() = Health { checked, error };
 }
 
 /// Lists Database `name`'s conflicts again, unless it is unchanged since
@@ -210,20 +224,21 @@ async fn scan(couchdb: &Client, name: &DatabaseName, previous: Scan) -> Scan {
 }
 
 /// A saved job's state. `None` if the scheduler doesn't know it yet.
-/// Running alone doesn't mean caught up: only progress says so.
+/// Running alone doesn't mean caught up: only progress says so, and a job
+/// running again after failing keeps the progress from before.
 fn pull_state(status: Option<SchedulerStatus>) -> PullState {
     let Some(status) = status else {
         return PullState::Starting;
     };
+    let errors = status.error_count;
     match (status.state, status.info) {
+        (Some(State::Crashing | State::Error), _) => PullState::Retrying { errors },
+        (Some(State::Running), _) if errors > 0 => PullState::Retrying { errors },
         (None | Some(State::Initializing | State::Pending), _) => PullState::Starting,
         (Some(State::Running), None) => PullState::Starting,
         (Some(State::Running), Some(progress)) => PullState::Running {
             pending: progress.changes_pending,
             write_failures: progress.doc_write_failures,
-        },
-        (Some(State::Crashing | State::Error), _) => PullState::Retrying {
-            errors: status.error_count,
         },
         (Some(State::Completed | State::Failed), _) => PullState::Stopped,
     }

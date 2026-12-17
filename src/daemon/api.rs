@@ -516,14 +516,20 @@ impl<T: LocalApi + Clone> Api<T> {
             &devices,
             Timestamp::now(),
         );
-        let (databases, without_couchdb) = match &self.database_health {
-            Some(health) => (health.lock().unwrap().status(&me, &config, name_of), None),
+        let (databases, couchdb_problem) = match &self.database_health {
+            Some(health) => {
+                let health = health.lock().unwrap();
+                let error = health.error().map(|error| {
+                    format!("can't read this Node's local CouchDB, so its Databases' state is unknown: {error}")
+                });
+                (health.status(&me, &config, name_of), error)
+            }
             None => {
                 let declares = config
                     .databases
                     .get(&me)
                     .is_some_and(|mine| !mine.is_empty());
-                let text = "this Node declares Databases, but doesn't run its local CouchDB, so it neither holds nor serves them; enable services.heighliner.databases";
+                let text = "this Node declares Databases, but doesn't run its local CouchDB, so it neither holds nor serves them; run the daemon with --databases (services.heighliner.databases.enable on NixOS)";
                 (Vec::new(), declares.then(|| text.to_owned()))
             }
         };
@@ -535,7 +541,7 @@ impl<T: LocalApi + Clone> Api<T> {
             databases,
             problems: file_error
                 .into_iter()
-                .chain(without_couchdb)
+                .chain(couchdb_problem)
                 .map(|text| api::Problem {
                     text,
                     about: Subject::Fleet,

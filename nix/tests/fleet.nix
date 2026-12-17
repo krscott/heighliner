@@ -118,7 +118,7 @@ pkgs.testers.runNixOSTest {
     };
   };
 
-  # fleet.py names by placeholder the commands it runs by store path.
+  # fleet.py writes @stdbuf@ and @evtest@ where it needs these commands' store paths.
   testScript =
     builtins.replaceStrings
       [

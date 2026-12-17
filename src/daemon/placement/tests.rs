@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::http::{Method, StatusCode, Uri};
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -168,6 +169,27 @@ fn answer(couch: &mut Couch, method: &Method, path: &str, body: Value) -> (Statu
     }
 }
 
+/// Who `headers` authenticate as, against the accounts' passwords.
+fn session(couch: &Couch, headers: &HeaderMap) -> (StatusCode, Value) {
+    let basic = headers[AUTHORIZATION]
+        .to_str()
+        .unwrap()
+        .strip_prefix("Basic ");
+    let decoded = openssl::base64::decode_block(basic.unwrap()).unwrap();
+    let (name, password) = std::str::from_utf8(&decoded)
+        .unwrap()
+        .split_once(':')
+        .unwrap();
+    let id = format!("org.couchdb.user:{name}");
+    match couch.users.get(&id) {
+        Some((_, user)) if user["derived_key"] == json!(format!("hash:{password}")) => (
+            StatusCode::OK,
+            json!({"ok": true, "userCtx": {"name": name, "roles": user["roles"]}}),
+        ),
+        _ => (StatusCode::UNAUTHORIZED, Value::Null),
+    }
+}
+
 async fn couch() -> (SocketAddrV4, Shared) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
@@ -175,11 +197,18 @@ async fn couch() -> (SocketAddrV4, Shared) {
     };
     let couch = Shared::default();
     let state = couch.clone();
-    let app = Router::new().fallback(move |method: Method, uri: Uri, body: Bytes| {
-        let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let (status, reply) = answer(&mut state.lock().unwrap(), &method, &uri.to_string(), body);
-        async move { (status, axum::Json(reply)) }
-    });
+    let app = Router::new().fallback(
+        move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+            let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let mut couch = state.lock().unwrap();
+            let (status, reply) = if uri.path() == "/_session" {
+                session(&couch, &headers)
+            } else {
+                answer(&mut couch, &method, &uri.to_string(), body)
+            };
+            async move { (status, axum::Json(reply)) }
+        },
+    );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (addr, couch)
 }

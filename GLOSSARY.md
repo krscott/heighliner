@@ -57,8 +57,8 @@ pause replication while keeping local writes available.
 _Type_: `DatabaseDeclaration`
 
 **Database Client**:
-A local application's account in a **Node**'s CouchDB, which reads and writes
-the one **Database** that Node declares under a given name.
+A local application's own account in a **Node**'s CouchDB, which reads and
+writes the one **Database** that Node declares under a given name.
 _Type_: `DatabaseClient`, `ClientName`
 
 ## Replication state

@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use std::num::NonZeroU32;
 
 use heighliner::daemon::{self, DEFAULT_PORT};
+use heighliner::database::{ClientName, DatabaseClient};
 use heighliner::tailscale::{self, DEFAULT_SOCKET};
 use heighliner::tv::{Action, Button, TvName};
 use heighliner::{api, cli, config_file};
@@ -79,7 +80,7 @@ enum Command {
         /// that reads and writes the Database this Node declares as
         /// DATABASE. Needs the systemd credential couchdb-client-CLIENT.
         #[arg(long, value_name = "CLIENT=DATABASE", requires = "databases")]
-        database_client: Vec<heighliner::database::DatabaseClient>,
+        database_client: Vec<DatabaseClient>,
         /// Combined PEM key and certificate chain for the HTTPS UI.
         #[arg(long)]
         https_pem: Option<PathBuf>,
@@ -293,6 +294,9 @@ fn main() -> ExitCode {
             backup_port,
             backup_password_file,
         } => daemon_config_file(config_file).and_then(|config_file| {
+            if let Some(name) = repeated_client(&database_client) {
+                return Err(format!("--database-client names {name} more than once"));
+            }
             run_daemon(daemon::Options {
                 config_file,
                 state_dir,
@@ -559,6 +563,15 @@ fn open_browser(url: &str) -> bool {
         .arg(url)
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// A Database Client named more than once, which would get one account.
+fn repeated_client(clients: &[DatabaseClient]) -> Option<&ClientName> {
+    let mut seen = std::collections::BTreeSet::new();
+    clients
+        .iter()
+        .map(|c| &c.name)
+        .find(|name| !seen.insert(*name))
 }
 
 /// The config file the daemon was given, or else the default one, whose

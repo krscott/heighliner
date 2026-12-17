@@ -94,8 +94,8 @@ impl fmt::Display for ClientName {
     }
 }
 
-/// A local application's access to whichever Database this Node declares
-/// under `database`.
+/// A Database Client: a local application's own CouchDB account, which
+/// reads and writes whichever Database this Node declares under `database`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatabaseClient {
     pub name: ClientName,

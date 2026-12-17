@@ -37,10 +37,10 @@ pub const FORWARDER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 15985
 pub const REPLICATOR: &str = "heighliner-replicator";
 
 /// What each Database Client's local CouchDB account name starts with.
-pub const CLIENT_PREFIX: &str = "heighliner-client-";
+const CLIENT_PREFIX: &str = "heighliner-client-";
 
 /// The member role that reaches Database `id` only where it's held as `name`.
-pub fn member_role(name: &DatabaseName, id: DatabaseId) -> String {
+pub(crate) fn member_role(name: &DatabaseName, id: DatabaseId) -> String {
     format!("heighliner-database:{name}:{id}")
 }
 
@@ -220,7 +220,7 @@ fn generated(password: &str) -> bool {
 }
 
 /// The systemd credential that holds Database Client `name`'s password.
-pub fn client_credential(name: &ClientName) -> String {
+fn client_credential(name: &ClientName) -> String {
     format!("couchdb-client-{name}")
 }
 
@@ -314,6 +314,17 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> Result<Bytes, Error> {
+        self.request_as(self.authorization.clone(), method, path, body)
+            .await
+    }
+
+    async fn request_as(
+        &self,
+        authorization: HeaderValue,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Bytes, Error> {
         let exchange = async {
             let stream = TcpStream::connect(self.address)
                 .await
@@ -321,7 +332,7 @@ impl Client {
             let request = Request::builder()
                 .method(method)
                 .uri(path)
-                .header(AUTHORIZATION, self.authorization.clone())
+                .header(AUTHORIZATION, authorization)
                 .header(CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from(
                     body.map_or_else(String::new, |v| v.to_string()),
@@ -430,35 +441,36 @@ impl Client {
         Ok(saved_as)
     }
 
-    /// Creates the replication account, or resets its password and roles.
+    /// Creates the replication account, or gives it its password and no
+    /// roles.
     pub async fn ensure_replicator(&self) -> Result<(), Error> {
         let password = &self.replicator.password;
-        self.ensure_user(REPLICATOR, password, true, Some(Vec::new()))
+        self.ensure_user(REPLICATOR, password, Some(Vec::new()))
             .await
             .map(drop)
     }
 
-    /// Creates `account` with `roles`, or gives it `roles`, keeping its
-    /// roles when they're unknown. Its password is set on creation, or
-    /// when `reset`. Returns whether anything was written.
+    /// Creates `account` with `roles`, or gives it its password and
+    /// `roles`, keeping its roles when they're unknown. Returns whether
+    /// anything was written.
     pub async fn ensure_account(
         &self,
         account: &Account,
-        reset: bool,
         roles: Option<Vec<String>>,
     ) -> Result<bool, Error> {
-        self.ensure_user(&account.user(), &account.password, reset, roles)
+        self.ensure_user(&account.user(), &account.password, roles)
             .await
     }
 
+    /// Sets the password only if it no longer works, since setting it
+    /// again ends the account's sessions.
     async fn ensure_user(
         &self,
         name: &str,
         password: &str,
-        reset: bool,
         roles: Option<Vec<String>>,
     ) -> Result<bool, Error> {
-        let path = format!("/_users/org.couchdb.user:{name}");
+        let path = user_path(name);
         let mut user = match self.get::<Value>(&path).await {
             // Kept whole, its password hash included.
             Ok(Value::Object(user)) => user,
@@ -472,12 +484,13 @@ impl Client {
             }
             Err(e) => return Err(e),
         };
-        let mut changed = reset;
-        if reset {
-            user.insert("password".into(), json!(password));
-        }
+        let mut changed = false;
         if let Some(roles) = roles.filter(|roles| user.get("roles") != Some(&json!(roles))) {
             user.insert("roles".into(), json!(roles));
+            changed = true;
+        }
+        if !self.authenticates(name, password).await? {
+            user.insert("password".into(), json!(password));
             changed = true;
         }
         if changed {
@@ -485,6 +498,33 @@ impl Client {
                 .await?;
         }
         Ok(changed)
+    }
+
+    /// Whether CouchDB accepts `password` for account `name`. It caches
+    /// what it verified, so asking again costs little.
+    async fn authenticates(&self, name: &str, password: &str) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct Session {
+            #[serde(rename = "userCtx")]
+            user: UserContext,
+        }
+        #[derive(Deserialize)]
+        struct UserContext {
+            name: Option<String>,
+        }
+        let as_user = basic(name, password)?;
+        match self
+            .request_as(as_user, Method::GET, "/_session", None)
+            .await
+        {
+            Ok(body) => {
+                let session: Session =
+                    serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)?;
+                Ok(session.user.name.as_deref() == Some(name))
+            }
+            Err(Error::Status(StatusCode::UNAUTHORIZED)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// The names of the Database Clients' accounts, whether or not any is
@@ -513,7 +553,7 @@ impl Client {
         struct User {
             _rev: String,
         }
-        let path = format!("/_users/org.couchdb.user:{}", http::percent_encode(name));
+        let path = user_path(name);
         let user: User = match self.get(&path).await {
             Ok(user) => user,
             Err(Error::Status(StatusCode::NOT_FOUND)) => return Ok(()),
@@ -675,6 +715,10 @@ impl Mark {
         held.and_then(|held| held.parse().ok())
             .map_or(Self::Foreign, Self::Holds)
     }
+}
+
+fn user_path(name: &str) -> String {
+    format!("/_users/org.couchdb.user:{}", http::percent_encode(name))
 }
 
 fn job_path(id: &str) -> Result<String, Error> {

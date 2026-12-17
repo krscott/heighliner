@@ -14,15 +14,18 @@ let
   runtime = "/run/heighliner-couchdb";
   credential = "heighliner-couchdb-password";
   password = "/var/lib/${credential}/password";
-  clientsDir = "/var/lib/heighliner-couchdb-clients";
+  clientSecrets = "/var/lib/heighliner-couchdb-clients";
+  clientsDir = "/run/heighliner-couchdb-clients";
   reserved = [
     state
     runtime
     (dirOf password)
+    clientSecrets
     clientsDir
     # DynamicUser stores state under private, and /var/run links to /run.
     "/var/lib/private/heighliner-couchdb"
     "/var/run/heighliner-couchdb"
+    "/var/run/heighliner-couchdb-clients"
   ];
   isReserved = path: lib.any (dir: lib.path.hasPrefix (/. + dir) (/. + toString path)) reserved;
 
@@ -79,13 +82,13 @@ in
         }
       '';
       description = ''
-        Database Clients: local applications that each read and write one
-        Database in Heighliner's CouchDB, through an account of their own.
-        The account reaches the Database only while this Node's config file
-        declares it under `database`, and only where the local name holds
-        the declared UUID. It can't change design documents or security
-        rules, and reaches no other Database. Removing a client deletes its
-        account; giving it another user gives it a new password.
+        Database Clients: each gives a local application its own account in
+        Heighliner's CouchDB, which reads and writes one Database. The
+        account reaches it only while this Node's config file declares it
+        under `database`, and only where the local name holds the declared
+        UUID. It can't change design documents or security rules, and
+        reaches no other Database. Removing a client deletes its account;
+        giving it another user gives it a new password.
       '';
       type = lib.types.attrsOf (
         lib.types.submodule (
@@ -123,7 +126,10 @@ in
                 defaultText = lib.literalExpression ''"${clientsDir}/<name>"'';
                 description = ''
                   The file holding the account's password, 64 hexadecimal
-                  digits with no newline. It persists across restarts.
+                  digits with no newline, which only `user` can read. The
+                  password stays the same across restarts.
+                  heighliner-couchdb-clients.service writes the file, so
+                  order the application after it.
                 '';
               };
             };
@@ -148,7 +154,7 @@ in
           message = "services.heighliner.databases.clients.${name}: start the name with a-z and use only a-z, 0-9, _ and - (128 characters at most).";
         }
         {
-          assertion = config.users.users ? ${client.user};
+          assertion = lib.any (user: user.name == client.user) (lib.attrValues config.users.users);
           message = "services.heighliner.databases.clients.${name}.user names ${client.user}, who isn't in users.users.";
         }
       ]) clients
@@ -197,21 +203,24 @@ in
       '';
     };
 
-    # Each password file belongs to its client's user. Only root can
-    # change the directory, so a client can't swap its file for a link.
+    # Only root can change either directory, so a client can't swap a
+    # file for a link, and only root can write the passwords the daemon
+    # loads. A secret's name holds its user, so another user gets another
+    # password, and the previous one can't keep using it.
     systemd.services.heighliner-couchdb-clients = {
       description = "Provision Heighliner's Database Client passwords";
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
         StateDirectory = "heighliner-couchdb-clients";
-        StateDirectoryMode = "0711";
+        StateDirectoryMode = "0700";
+        RuntimeDirectory = "heighliner-couchdb-clients";
+        RuntimeDirectoryMode = "0711";
         UMask = "0077";
       };
       script = ''
         set -euo pipefail
         shopt -s nullglob
-        cd "$STATE_DIRECTORY"
         declare -A users=(${
           lib.concatStrings (
             lib.mapAttrsToList (
@@ -219,20 +228,29 @@ in
             ) clients
           )
         } )
+        declare -A secrets=()
+        for client in "''${!users[@]}"; do
+          secrets[$client.''${users[$client]}]=1
+        done
+        cd "$STATE_DIRECTORY"
+        for file in *; do
+          [[ -v secrets[$file] ]] || rm -f -- "$file"
+        done
+        cd "$RUNTIME_DIRECTORY"
         for file in *; do
           [[ -v users[$file] ]] || rm -f -- "$file"
         done
         for client in "''${!users[@]}"; do
           user=''${users[$client]}
-          # Another user gets another password, so the last can't keep it.
-          if [[ -L $client || ! -f $client || $(stat -c %U "$client") != "$user" ||
-            $(stat -c %s "$client") != 64 || ! $(<"$client") =~ ^[0-9a-f]{64}$ ]]; then
-            rm -f -- "$client"
-            ${lib.getExe pkgs.openssl} rand -hex 32 | tr -d '\n' >"$client.new"
-            chown -- "$user" "$client.new"
-            mv -- "$client.new" "$client"
+          secret=$STATE_DIRECTORY/$client.$user
+          if [[ ! -f $secret || $(stat -c %s "$secret") != 64 || ! $(<"$secret") =~ ^[0-9a-f]{64}$ ]]; then
+            ${lib.getExe pkgs.openssl} rand -hex 32 | tr -d '\n' >"$secret.new"
+            mv -fT -- "$secret.new" "$secret"
           fi
-          chmod 0400 -- "$client"
+          cp -- "$secret" "$client.new"
+          chmod 0400 -- "$client.new"
+          chown -- "$user:root" "$client.new"
+          mv -fT -- "$client.new" "$client"
         done
       '';
     };
@@ -243,10 +261,8 @@ in
         requires = [ "heighliner-couchdb-clients.service" ];
         after = [ "heighliner-couchdb-clients.service" ];
         serviceConfig.LoadCredential = lib.mapAttrsToList (
-          name: client: "couchdb-client-${name}:${client.passwordFile}"
+          name: client: "couchdb-client-${name}:${clientSecrets}/${name}.${client.user}"
         ) clients;
-        # The daemon sets the passwords it loads at start.
-        restartTriggers = [ (builtins.toJSON (lib.mapAttrs (_: client: client.user) clients)) ];
       }
     ];
 

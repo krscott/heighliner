@@ -34,7 +34,10 @@ async fn server(
     let app = Router::new().fallback(
         move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
             let send = send.clone();
-            assert_eq!(headers[AUTHORIZATION], authorization());
+            // Checking an account's password authenticates as it.
+            if uri.path() != "/_session" {
+                assert_eq!(headers[AUTHORIZATION], authorization());
+            }
             assert_eq!(headers["host"], host);
             assert_eq!(headers[CONTENT_TYPE], "application/json");
             let (status, reply) = responses.lock().unwrap().pop_front().unwrap();
@@ -257,6 +260,7 @@ async fn the_replication_account_is_set_up_without_dropping_security_rules() {
         (404, Value::Null),
         created.clone(),
         (200, saved_replicator.clone()),
+        (401, Value::Null),
         created.clone(),
         // A new Database is marked and granted in one write, whatever
         // reached it meanwhile.
@@ -318,11 +322,15 @@ async fn the_replication_account_is_set_up_without_dropping_security_rules() {
     let mut reset = saved_replicator;
     reset["password"] = json!(client.replicator.password);
     reset["roles"] = json!([]);
-    for doc in [created, reset] {
+    let session = (Method::GET, "/_session".to_owned(), Value::Null);
+    for (doc, check) in [(created, None), (reset, Some(session))] {
         assert_eq!(
             requests.recv().await.unwrap(),
             (Method::GET, user.into(), Value::Null)
         );
+        if let Some(check) = check {
+            assert_eq!(requests.recv().await.unwrap(), check);
+        }
         assert_eq!(
             requests.recv().await.unwrap(),
             (Method::PUT, user.into(), doc)

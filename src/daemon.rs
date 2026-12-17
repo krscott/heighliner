@@ -1470,21 +1470,11 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(60));
             }
-            // Passwords are set before the first pull round, so one that
-            // changed stops working as soon as it can, and again each
-            // round until every account is up to date.
-            // Returns whether passwords still need setting.
-            let accounts = async |config: &Config, reset: bool| {
-                match clients::reconcile(&couchdb, &me, config, &claimed, reset).await {
-                    Ok(()) => false,
-                    Err(error) => {
-                        tracing::warn!(%error, "can't update the Database Clients' accounts; retrying after the next pull round");
-                        reset
-                    }
-                }
-            };
-            let config = db.lock().unwrap().config();
-            let mut reset = accounts(&config, true).await;
+            // Before the first pull round, so a removed client or an old
+            // password stops working as soon as it can.
+            if let Err(error) = clients::reconcile(&couchdb, &me, None, &claimed).await {
+                tracing::warn!(%error, "can't update the Database Clients' accounts; retrying after the next pull round");
+            }
             loop {
                 // First after a pull round, failed or not, so that one
                 // that succeeds restores a lost state directory's records
@@ -1494,7 +1484,9 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 if let Err(error) = placement::reconcile(&couchdb, &me, &config, &claimed).await {
                     tracing::warn!(%error, "can't place Databases in the local CouchDB; retrying after the next pull round");
                 }
-                reset = accounts(&config, reset).await;
+                if let Err(error) = clients::reconcile(&couchdb, &me, Some(&config), &claimed).await {
+                    tracing::warn!(%error, "can't update the Database Clients' accounts; retrying after the next pull round");
+                }
             }
         });
     }

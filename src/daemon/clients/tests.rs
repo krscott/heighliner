@@ -17,15 +17,16 @@ async fn placement(clients: &[(&str, &str)]) -> Placement {
     placement
 }
 
-async fn round(placement: &Placement, config: &Config, reset: bool) -> Result<(), Error> {
-    reconcile(
-        &placement.client,
-        &node("a"),
-        config,
-        &placement.claimed,
-        reset,
-    )
-    .await
+/// A round with `config`, or one before the first pull round with None.
+async fn round(placement: &Placement, config: Option<&Config>) -> Result<(), Error> {
+    reconcile(&placement.client, &node("a"), config, &placement.claimed).await
+}
+
+fn set_password(placement: &Placement, client: &str, password: &str) {
+    let id = format!("org.couchdb.user:heighliner-client-{client}");
+    let mut couch = placement.couch.lock().unwrap();
+    let (_, user) = couch.users.get_mut(&id).unwrap();
+    user["derived_key"] = json!(format!("hash:{password}"));
 }
 
 fn user(placement: &Placement, client: &str) -> Option<Value> {
@@ -55,9 +56,9 @@ async fn clients_reach_only_the_database_declared_and_verified_under_their_name(
     placement.add_database("taken", admin_only.clone(), 1);
     let declared = config(&[("a", &[("notes", U, false), ("taken", V, true)])]);
 
-    // At startup, before any Database is verified, each account gets its
-    // password and the role its declaration names.
-    round(&placement, &declared, true).await.unwrap();
+    // Before any Database is verified, each account gets its password and
+    // the role its declaration names.
+    round(&placement, Some(&declared)).await.unwrap();
     let app = user(&placement, "app").unwrap();
     assert_eq!(app["derived_key"], json!(format!("hash:{APP}")));
     assert_eq!(app["type"], json!("user"));
@@ -74,7 +75,7 @@ async fn clients_reach_only_the_database_declared_and_verified_under_their_name(
 
     placement.reconcile(&declared).await.unwrap();
     placement.take_writes();
-    round(&placement, &declared, false).await.unwrap();
+    round(&placement, Some(&declared)).await.unwrap();
     let path = |db| format!("PUT /{db}/_security");
     assert_eq!(placement.take_writes(), [path("notes")]);
     assert_eq!(
@@ -84,15 +85,21 @@ async fn clients_reach_only_the_database_declared_and_verified_under_their_name(
     // The collision admits no one.
     assert_eq!(placement.security("taken"), admin_only);
 
-    // Converged: later rounds only read, and leave passwords alone.
-    for _ in 0..2 {
+    // Converged: later rounds, and restarts, only read, so sessions last.
+    for config in [Some(&declared), None, Some(&declared)] {
         placement.reconcile(&declared).await.unwrap();
-        round(&placement, &declared, false).await.unwrap();
+        round(&placement, config).await.unwrap();
         assert_eq!(placement.take_writes(), Vec::<String>::new());
     }
-    // A restart sets them again.
-    round(&placement, &declared, true).await.unwrap();
-    assert_eq!(placement.take_writes().len(), 3);
+    // A password that stopped working, as a new one would, is set again.
+    set_password(&placement, "app", "changed");
+    round(&placement, None).await.unwrap();
+    let account = "PUT /_users/org.couchdb.user:heighliner-client-app";
+    assert_eq!(placement.take_writes(), [account]);
+    assert_eq!(
+        user(&placement, "app").unwrap()["derived_key"],
+        json!(format!("hash:{APP}"))
+    );
 }
 
 #[tokio::test]
@@ -101,26 +108,28 @@ async fn changed_declarations_and_clients_revoke_access_but_keep_documents() {
     let role = |id| json!([format!("heighliner-database:notes:{id}")]);
     let declared = config(&[("a", &[("notes", U, false)])]);
     placement.reconcile(&declared).await.unwrap();
-    round(&placement, &declared, true).await.unwrap();
-    round(&placement, &declared, false).await.unwrap();
+    round(&placement, Some(&declared)).await.unwrap();
     assert_eq!(roles(&placement, "app"), role(U));
     let admitted = placement.security("notes");
 
-    // Unknown declarations keep the account as it is.
-    let mut unknown = declared.clone();
+    // Unknown declarations, or none yet at startup, as after losing the
+    // state directory, keep the account as it is.
+    let mut unknown = config(&[]);
     unreadable(&mut unknown, "a");
-    round(&placement, &unknown, true).await.unwrap();
-    assert_eq!(roles(&placement, "app"), role(U));
+    for config in [Some(&unknown), None] {
+        round(&placement, config).await.unwrap();
+        assert_eq!(roles(&placement, "app"), role(U));
+    }
 
     // Paused: still writable locally.
     let paused = config(&[("a", &[("notes", U, true)])]);
-    round(&placement, &paused, false).await.unwrap();
+    round(&placement, Some(&paused)).await.unwrap();
     assert_eq!(roles(&placement, "app"), role(U));
 
     // Renamed or removed: the account reaches nothing.
     for undeclared in [config(&[("a", &[("renamed", U, false)])]), config(&[])] {
         placement.reconcile(&undeclared).await.unwrap();
-        round(&placement, &undeclared, false).await.unwrap();
+        round(&placement, Some(&undeclared)).await.unwrap();
         assert_eq!(roles(&placement, "app"), json!([]));
     }
 
@@ -128,7 +137,7 @@ async fn changed_declarations_and_clients_revoke_access_but_keep_documents() {
     // holding the first never admits it.
     let other = config(&[("a", &[("notes", V, false)])]);
     placement.reconcile(&other).await.unwrap();
-    round(&placement, &other, false).await.unwrap();
+    round(&placement, Some(&other)).await.unwrap();
     assert_eq!(roles(&placement, "app"), role(V));
     assert_eq!(placement.security("notes"), admitted);
     assert!(
@@ -154,7 +163,7 @@ async fn changed_declarations_and_clients_revoke_access_but_keep_documents() {
     }
     let mut removed = placement;
     removed.client = Client::at(removed.client.replicator().couchdb(), PASSWORD);
-    round(&removed, &declared, false).await.unwrap();
+    round(&removed, None).await.unwrap();
     assert!(user(&removed, "app").is_none());
     let users = removed
         .couch
@@ -179,12 +188,12 @@ async fn deleted_accounts_are_recreated_and_open_databases_stay_open() {
     let declared = config(&[("a", &[("notes", U, false)])]);
     placement.add_database("notes", json!({"heighliner": {"database": U}}), 0);
     placement.reconcile(&declared).await.unwrap();
-    round(&placement, &declared, false).await.unwrap();
+    round(&placement, Some(&declared)).await.unwrap();
     // It lists no members, so every account reaches it already.
     assert_eq!(placement.security("notes")["members"], Value::Null);
     let id = "org.couchdb.user:heighliner-client-app";
     placement.couch.lock().unwrap().users.remove(id);
-    round(&placement, &declared, false).await.unwrap();
+    round(&placement, Some(&declared)).await.unwrap();
     assert_eq!(
         user(&placement, "app").unwrap()["derived_key"],
         json!(format!("hash:{APP}"))
@@ -196,7 +205,7 @@ async fn deleted_accounts_are_recreated_and_open_databases_stay_open() {
 }
 
 #[tokio::test]
-async fn a_failed_account_does_not_hold_up_the_others() {
+async fn a_failed_admission_does_not_hold_up_accounts() {
     let placement = placement(&[("app=notes", APP), ("other=broken", IDLE)]).await;
     let declared = config(&[("a", &[("notes", U, false), ("broken", V, false)])]);
     placement.reconcile(&declared).await.unwrap();
@@ -206,10 +215,13 @@ async fn a_failed_account_does_not_hold_up_the_others() {
         .lock()
         .unwrap()
         .insert(name("broken"), uuid(V));
-    assert!(round(&placement, &declared, true).await.is_err());
+    assert!(round(&placement, Some(&declared)).await.is_err());
     assert_eq!(
         roles(&placement, "app"),
         json!([format!("heighliner-database:notes:{U}")])
     );
-    assert!(user(&placement, "other").is_none());
+    assert_eq!(
+        roles(&placement, "other"),
+        json!([format!("heighliner-database:broken:{V}")])
+    );
 }

@@ -113,7 +113,8 @@ pkgs.testers.runNixOSTest {
     import shlex
 
     url = "http://127.0.0.1:15984"
-    files = "/var/lib/heighliner-couchdb-clients"
+    files = "/run/heighliner-couchdb-clients"
+    secrets = "/var/lib/heighliner-couchdb-clients"
     uuid = "dd7d9254-577f-44a8-a71c-2b25ec016a71"
 
     start_all()
@@ -175,6 +176,8 @@ pkgs.testers.runNixOSTest {
         for user in ["alice", "bob"]:
             machine.fail(f"runuser -u {user} -- cat {files}/notes")
         machine.fail(f"runuser -u app -- ls {files}")
+        machine.succeed(f"""test "$(stat -c '%U %a' {secrets})" = 'root 700'""")
+        machine.succeed(f"cmp {secrets}/notes.app {files}/notes")
         machine.succeed(f"grep -Eqx '[0-9a-f]{{64}}' {files}/notes")
         machine.succeed(f"test $(stat -c %s {files}/notes) = 64")
 
@@ -216,11 +219,17 @@ pkgs.testers.runNixOSTest {
                 code, _ = machine.execute(f"{command} | grep -Fqf {files}/{client}")
                 assert code == 1, f"{command} shows {client}'s password: {code}"
 
-    with subtest("Credentials and access survive restarts"):
+    with subtest("Credentials and access survive restarts and a client's tampering"):
         before = machine.succeed(f"cat {files}/notes")
+        # The daemon loads root's copy, so this can't keep it from starting.
+        machine.succeed(
+            f"runuser -u app -- sh -c 'chmod u+w {files}/notes && head -c 2M /dev/zero >{files}/notes'"
+        )
+        machine.succeed("systemctl restart heighliner && sleep 3 && systemctl is-active heighliner")
         machine.succeed("systemctl restart heighliner-couchdb-clients heighliner-couchdb heighliner")
         machine.wait_for_unit("heighliner.service")
         assert machine.succeed(f"cat {files}/notes") == before
+        machine.succeed(f"""test "$(stat -c '%U %a' {files}/notes)" = 'app 400'""")
         eventually("app", "notes", "/notes/doc", "200")
 
     with subtest("Removing the declaration revokes access and keeps documents"):
@@ -236,6 +245,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed("/run/current-system/specialisation/changed/bin/switch-to-configuration test")
         machine.wait_for_unit("heighliner.service")
         machine.fail(f"test -e {files}/other")
+        machine.succeed(f"""test "$(ls {secrets})" = notes.bob""")
         machine.succeed(f"""test "$(stat -c '%U %a' {files}/notes)" = 'bob 400'""")
         machine.fail(f"cmp -s /root/notes-password {files}/notes")
         eventually("bob", "notes", "/notes/doc", "200")

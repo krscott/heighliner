@@ -19,7 +19,7 @@ use openssl::pkey::PKey;
 use openssl::sign::Signer;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
 
 use crate::database::{DatabaseId, DatabaseName};
@@ -72,12 +72,38 @@ pub struct Pull {
     pub target: DatabaseName,
 }
 
-/// A snapshot of one replication document. Writes use its original ID and
-/// revision together. On HTTP 409, read it again before deciding what to do.
+/// Where in a Database's `_security` heighliner marks which Database it holds.
+const MARK: &str = "heighliner";
+
+/// Why a local name can't hold a Database.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Collision {
+    /// It holds another Database, which heighliner placed there.
+    Holds(DatabaseId),
+    /// It holds documents, or a mark, that heighliner didn't place there.
+    Unmarked,
+}
+
+/// What [`Client::ensure_pull`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Saved {
+    Unchanged,
+    Written,
+    /// Saved again because CouchDB had marked it failed, which it never
+    /// retries, for example because another job has the same source and
+    /// target.
+    Failed,
+}
+
+/// A snapshot of one replication document: its ID, revision and target.
+/// Removing it uses its original ID and revision together. On HTTP 409,
+/// read it again before deciding what to do.
 #[derive(Deserialize)]
 pub struct Job {
     _id: String,
     _rev: String,
+    #[serde(default)]
+    target: Value,
 }
 
 /// State of one document in CouchDB's replication scheduler.
@@ -247,18 +273,12 @@ impl Client {
         serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)
     }
 
-    pub async fn database_exists(&self, name: &DatabaseName) -> Result<bool, Error> {
-        match self.request(Method::HEAD, &format!("/{name}"), None).await {
-            Ok(_) => Ok(true),
-            Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// PUT is atomic even if another caller creates the Database first.
-    pub async fn ensure_database(&self, name: &DatabaseName) -> Result<(), Error> {
+    /// Returns whether this call created it. PUT is atomic even if another
+    /// caller creates the Database first.
+    async fn ensure_database(&self, name: &DatabaseName) -> Result<bool, Error> {
         match self.request(Method::PUT, &format!("/{name}"), None).await {
-            Ok(_) | Err(Error::Status(StatusCode::PRECONDITION_FAILED)) => Ok(()),
+            Ok(_) => Ok(true),
+            Err(Error::Status(StatusCode::PRECONDITION_FAILED)) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -277,7 +297,6 @@ impl Client {
         Ok(docs.rows.into_iter().map(|row| row.id).collect())
     }
 
-    /// Reads only the ID and revision, leaving the job's credentials alone.
     pub async fn job(&self, id: &str) -> Result<Option<Job>, Error> {
         match self.get::<Job>(&job_path(id)?).await {
             Ok(job) if job._id == id && !job._rev.is_empty() => Ok(Some(job)),
@@ -287,13 +306,22 @@ impl Client {
         }
     }
 
+    fn target_url(&self, name: &DatabaseName) -> String {
+        format!("http://{}/{name}", self.address)
+    }
+
+    /// Whether `job` writes into the local Database `name`.
+    pub fn targets(&self, job: &Job, name: &DatabaseName) -> bool {
+        job.target.get("url").and_then(Value::as_str) == Some(&self.target_url(name))
+    }
+
     fn pull_document(&self, pull: &Pull) -> Value {
         let source = format!(
             "http://{FORWARDER}/{}/{}",
             http::percent_encode(pull.source.as_str()),
             pull.id
         );
-        let target = format!("http://{}/{}", self.address, pull.target);
+        let target = self.target_url(&pull.target);
         json!({
             "source": self.replicator.endpoint(source),
             "target": self.replicator.endpoint(target),
@@ -301,21 +329,33 @@ impl Client {
         })
     }
 
-    pub async fn create(&self, id: &str, pull: &Pull) -> Result<(), Error> {
-        self.write(id, None, pull).await
-    }
-
-    pub async fn update(&self, job: &Job, pull: &Pull) -> Result<(), Error> {
-        self.write(&job._id, Some(&job._rev), pull).await
-    }
-
-    async fn write(&self, id: &str, rev: Option<&str>, pull: &Pull) -> Result<(), Error> {
+    /// Saves job `id` as `pull`, unless it already is. It reads the saved
+    /// job's credentials to compare them, so call it only for jobs the
+    /// caller owns.
+    pub async fn ensure_pull(&self, id: &str, pull: &Pull) -> Result<Saved, Error> {
+        let path = job_path(id)?;
         let mut doc = self.pull_document(pull);
-        if let Some(rev) = rev {
-            doc["_rev"] = json!(rev);
+        let mut saved_as = Saved::Written;
+        match self.get::<Value>(&path).await {
+            Ok(saved) => {
+                // CouchDB adds fields of its own, such as the owner.
+                let same = |field| saved.get(field) == doc.get(field);
+                if saved.get("_replication_state") == Some(&json!("failed")) {
+                    saved_as = Saved::Failed;
+                } else if ["source", "target", "continuous"].into_iter().all(same) {
+                    return Ok(Saved::Unchanged);
+                }
+                let rev = saved.get("_rev").and_then(Value::as_str);
+                doc["_rev"] = json!(
+                    rev.filter(|rev| !rev.is_empty())
+                        .ok_or(Error::InvalidResponse)?
+                );
+            }
+            Err(Error::Status(StatusCode::NOT_FOUND)) => {}
+            Err(e) => return Err(e),
         }
-        self.request(Method::PUT, &job_path(id)?, Some(doc)).await?;
-        Ok(())
+        self.request(Method::PUT, &path, Some(doc)).await?;
+        Ok(saved_as)
     }
 
     /// Creates the replication account, or resets its password.
@@ -340,27 +380,73 @@ impl Client {
         Ok(())
     }
 
-    /// Makes the replication account an administrator of `name`, which it
-    /// needs to write design documents, keeping the other security rules.
-    pub async fn grant_replicator(&self, name: &DatabaseName) -> Result<(), Error> {
+    /// Creates Database `name` for `id` if needed, marks it as holding `id`
+    /// if it holds nothing yet, and makes the replication account its
+    /// administrator, which it needs to write design documents, keeping the
+    /// other security rules. The mark lives in `_security`, which neither
+    /// replicates nor crosses the transport.
+    pub async fn claim(
+        &self,
+        name: &DatabaseName,
+        id: DatabaseId,
+    ) -> Result<Result<(), Collision>, Error> {
+        #[derive(Deserialize)]
+        struct Info {
+            doc_count: u64,
+            doc_del_count: u64,
+        }
         let path = format!("/{name}/_security");
-        let mut security: Value = self.get(&path).await?;
-        let names = security
+        let (created, mut security): (_, Value) = match self.get(&path).await {
+            Err(Error::Status(StatusCode::NOT_FOUND)) => {
+                (self.ensure_database(name).await?, self.get(&path).await?)
+            }
+            security => (false, security?),
+        };
+        let security_object = security.as_object_mut().ok_or(Error::InvalidResponse)?;
+        let mark = Mark::of(security_object);
+        let mut changed = false;
+        match mark {
+            Mark::Holds(held) if held == id => {}
+            Mark::Holds(held) => return Ok(Err(Collision::Holds(held))),
+            Mark::Foreign => return Ok(Err(Collision::Unmarked)),
+            Mark::Absent => {
+                // Whatever reached one this call created was written under
+                // its declared name.
+                if !created {
+                    let info: Info = self.get(&format!("/{name}")).await?;
+                    if info.doc_count > 0 || info.doc_del_count > 0 {
+                        return Ok(Err(Collision::Unmarked));
+                    }
+                }
+                security_object.insert(MARK.into(), json!({"database": id.to_string()}));
+                changed = true;
+            }
+        }
+        let names = security_object
+            .entry("admins")
+            .or_insert(json!({}))
             .as_object_mut()
-            .and_then(|security| {
-                security
-                    .entry("admins")
-                    .or_insert(json!({}))
-                    .as_object_mut()
-            })
             .and_then(|admins| admins.entry("names").or_insert(json!([])).as_array_mut())
             .ok_or(Error::InvalidResponse)?;
-        if names.contains(&json!(REPLICATOR)) {
-            return Ok(());
+        if !names.contains(&json!(REPLICATOR)) {
+            names.push(json!(REPLICATOR));
+            changed = true;
         }
-        names.push(json!(REPLICATOR));
-        self.request(Method::PUT, &path, Some(security)).await?;
-        Ok(())
+        if changed {
+            self.request(Method::PUT, &path, Some(security)).await?;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Whether Database `name` exists and is marked as holding `id`. A
+    /// missing one isn't.
+    pub async fn holds(&self, name: &DatabaseName, id: DatabaseId) -> Result<bool, Error> {
+        match self.get(&format!("/{name}/_security")).await {
+            Ok(Value::Object(security)) => Ok(Mark::of(&security) == Mark::Holds(id)),
+            Ok(_) => Err(Error::InvalidResponse),
+            Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Removes only this revision of the job. Neither Database is touched.
@@ -383,6 +469,26 @@ impl Client {
             Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+}
+
+/// What a Database's `_security` says it holds.
+#[derive(PartialEq, Eq)]
+enum Mark {
+    Absent,
+    Holds(DatabaseId),
+    /// A mark heighliner didn't write.
+    Foreign,
+}
+
+impl Mark {
+    fn of(security: &Map<String, Value>) -> Self {
+        let Some(mark) = security.get(MARK) else {
+            return Self::Absent;
+        };
+        let held = mark.get("database").and_then(Value::as_str);
+        held.and_then(|held| held.parse().ok())
+            .map_or(Self::Foreign, Self::Holds)
     }
 }
 

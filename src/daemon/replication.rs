@@ -32,6 +32,7 @@ use tokio::net::TcpStream;
 use crate::auth::Recheck;
 use crate::config::ConfigDb;
 use crate::couchdb::Replicator;
+use crate::daemon::placement::Claimed;
 use crate::database::{DatabaseId, DatabaseName};
 use crate::http::{percent_decode, percent_encode};
 use crate::model::NodeId;
@@ -62,15 +63,18 @@ pub(crate) struct Transport<T> {
     /// The port every Node's daemon serves the Node protocol on.
     pub port: u16,
     pub replicator: Replicator,
+    /// The local names verified to hold the Databases declared under them.
+    pub claimed: Arc<Mutex<Claimed>>,
 }
 
 impl<T: LocalApi> Transport<T> {
     /// This Node's name for Database `id`, if both it and `peer` declare the
-    /// Database without pausing it. Anything else fails closed.
+    /// Database without pausing it, and the name is verified to hold it.
+    /// Anything else fails closed.
     fn local_name(&self, peer: &NodeId, id: DatabaseId) -> Result<DatabaseName, StatusCode> {
         let name = self.participating(peer, id);
         if name.is_none() {
-            tracing::info!(%peer, database = %id, "refused a pull: both Nodes must declare the Database without pausing it");
+            tracing::info!(%peer, database = %id, "refused a pull: both Nodes must declare the Database without pausing it, and this Node must have placed it under its name");
         }
         name.ok_or(StatusCode::FORBIDDEN)
     }
@@ -80,17 +84,9 @@ impl<T: LocalApi> Transport<T> {
             return None;
         }
         let config = self.db.lock().unwrap().config();
-        let active = |node| {
-            config
-                .databases
-                .get(node)?
-                .iter()
-                .find_map(|(name, declared)| {
-                    (declared.id == id && !declared.paused).then(|| name.clone())
-                })
-        };
-        active(peer)?;
-        active(&self.me)
+        config.active_database(peer, id)?;
+        let name = config.active_database(&self.me, id)?;
+        (self.claimed.lock().unwrap().get(name) == Some(&id)).then(|| name.clone())
     }
 }
 

@@ -70,7 +70,30 @@ The daemon derives that account's password from the administrator's and
 sets it at start. Jobs hold the password, so CouchDB's server administrators
 can read it. The account needs administrator rights on each local copy to
 replicate design documents.
-Heighliner doesn't yet create Databases, grant those rights or create jobs.
+
+The daemon places each Database this Node declares, whether or not other
+Nodes are reachable. It creates the local Database, grants the account those
+rights, and marks it in `_security` as holding the Database's UUID. While the
+declaration isn't paused, the daemon keeps a continuous job,
+`heighliner-pull:<UUID>:<source node ID>`, pulling from each other Node that
+declares the Database without pausing it. Pausing or removing a declaration
+removes the jobs that pull the Database into or from that Node, and keeps
+every document. Resuming catches up from the jobs' checkpoints. A job that
+keeps failing, as while its source is offline, is started afresh every 10
+minutes or so, so it doesn't wait hours to retry. Jobs with other IDs are
+left alone, but delete any with the same source and target as one of these,
+which CouchDB refuses to run alongside it.
+
+A pull writes straight into the local name, so a name is used only for the
+Database first placed there. If it's deleted, the daemon creates it again, and
+its pulls refill it from the other Nodes. If a name already holds another
+Database, or documents heighliner didn't place there, the daemon logs an error,
+and that Database isn't replicated on this Node until it's declared under a free
+name. To bring such documents into a Database, replicate them locally into its
+name once it's placed. When editing a placed Database's `_security`, keep its
+`heighliner` key. Renaming a declaration starts a new local copy from the other
+Nodes. The old Database keeps its documents, including any that hadn't
+replicated yet.
 
 ## Tailscale setup
 
@@ -318,9 +341,8 @@ paused = false  # optional, defaults to false
 The key is the stable local CouchDB name. Heighliner allows up to 128 characters.
 Start with a lowercase ASCII letter and use only lowercase ASCII letters,
 digits, `_` and `-`. Choose a non-nil UUID once per Database and use it on
-every participating Node, under just one name per Node. In the
-[planned design](docs/adr/0012-independent-couchdb-instances.md), `paused`
-suspends replication while allowing local writes.
+every participating Node, under just one name per Node. `paused` suspends
+replication while allowing local writes.
 
 An Item's name, excludes and retention come from its Replicas, and its
 direction from their roles: one-way with one `source` and the rest `mirror`,

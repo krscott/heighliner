@@ -328,6 +328,25 @@ impl Config {
         )
     }
 
+    /// `node`'s local name for Database `id`, if it declares the Database
+    /// without pausing it.
+    pub fn active_database(&self, node: &NodeId, id: DatabaseId) -> Option<&DatabaseName> {
+        let declared = self.databases.get(node)?.iter();
+        declared
+            .filter(|(_, declared)| declared.id == id && !declared.paused)
+            .map(|(name, _)| name)
+            .next()
+    }
+
+    /// Whether `node` has Database Declarations that can't be read, so
+    /// which Databases it takes part in is unknown.
+    pub fn has_unreadable_databases(&self, node: &NodeId) -> bool {
+        self.problems.iter().any(|problem| {
+            matches!(problem, Problem::Unreadable { key, .. }
+                if key.kind == DATABASES_KIND && key.id == node.as_str())
+        })
+    }
+
     /// The Items with a Replica on `node` that exists but can't be used,
     /// because its record can't be read.
     pub fn unusable_on(&self, node: &NodeId) -> BTreeSet<ItemId> {

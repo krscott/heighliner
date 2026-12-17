@@ -4,13 +4,29 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::model::InvalidValue;
 
 /// A Database's permanent identity across Nodes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct DatabaseId(Uuid);
+
+impl TryFrom<String> for DatabaseId {
+    type Error = InvalidValue;
+
+    fn try_from(id: String) -> Result<Self, InvalidValue> {
+        id.parse()
+    }
+}
+
+impl From<DatabaseId> for String {
+    fn from(id: DatabaseId) -> Self {
+        id.to_string()
+    }
+}
 
 impl FromStr for DatabaseId {
     type Err = InvalidValue;
@@ -41,8 +57,23 @@ impl fmt::Display for DatabaseId {
 /// The stable name applications use to reach a Database in local CouchDB.
 /// Keep it to one URL path segment and a bare TOML key, leaving room
 /// for CouchDB's suffixes in shard filenames.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct DatabaseName(String);
+
+impl TryFrom<String> for DatabaseName {
+    type Error = InvalidValue;
+
+    fn try_from(name: String) -> Result<Self, InvalidValue> {
+        Self::new(name)
+    }
+}
+
+impl From<DatabaseName> for String {
+    fn from(name: DatabaseName) -> Self {
+        name.0
+    }
+}
 
 impl DatabaseName {
     pub fn new(name: impl Into<String>) -> Result<Self, InvalidValue> {

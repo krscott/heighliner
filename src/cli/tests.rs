@@ -379,6 +379,7 @@ fn status_names_flags_replication_and_nodes() {
                 },
             ],
         }],
+        databases: Vec::new(),
         problems: vec![crate::api::Problem {
             text: "config file can't be used: line 2\n  | x\n  ^".into(),
             about: crate::api::Subject::Fleet,
@@ -423,4 +424,149 @@ Problems:
     assert!(text.contains(
         "waiting for source to come online; last snapshot at 1970-01-01T00:00:00Z; retention failed"
     ));
+}
+
+#[test]
+fn status_shows_each_database_its_pulls_and_conflicts() {
+    use crate::api::{
+        ConflictedDocument, DatabaseStatus, DocumentConflicts, NodeStatus, Placement, PullState,
+        PullStatus,
+    };
+
+    let at = crate::hlc::Timestamp::from_millis(0);
+    let id = "dd7d9254-577f-44a8-a71c-2b25ec016a71";
+    let other = "0b9c4f43-2a0e-4c4f-9a39-5d2b4bd3c2a1";
+    let pull = |source: &str, state| PullStatus {
+        source: NodeId::new(source).unwrap(),
+        source_name: Some(source.trim_start_matches("n-").into()),
+        state,
+    };
+    let database = |name: &str, id: &str| DatabaseStatus {
+        name: crate::database::DatabaseName::new(name).unwrap(),
+        id: id.parse().unwrap(),
+        paused: false,
+        checked_at: Some(at),
+        placement: Placement::Placed,
+        pulls: Vec::new(),
+        conflicts: Some(DocumentConflicts {
+            count: 0,
+            documents: Vec::new(),
+        }),
+    };
+    let document = |id: &str| ConflictedDocument {
+        id: id.into(),
+        revisions: 2,
+        first_seen: at,
+    };
+    let running = |pending, write_failures| PullState::Running {
+        pending,
+        write_failures,
+    };
+    let status = Status {
+        node: NodeId::new("n-a").unwrap(),
+        nodes: vec![NodeStatus {
+            node: NodeId::new("n-b").unwrap(),
+            name: Some("b".into()),
+            ip: None,
+            departed: false,
+            offline: true,
+            reach: Reach::Unreachable { read_at: None },
+        }],
+        items: Vec::new(),
+        backups: Vec::new(),
+        databases: vec![
+            DatabaseStatus {
+                pulls: vec![
+                    pull("n-b", PullState::Retrying { errors: 4 }),
+                    pull("n-c", running(Some(0), 0)),
+                    pull("n-d", running(Some(7), 2)),
+                    pull("n-e", running(None, 0)),
+                    pull("n-f", PullState::Paused),
+                    pull("n-g", PullState::Missing),
+                    pull("n-h", PullState::Starting),
+                    pull("n-i", PullState::Stopped),
+                    pull("n-j", PullState::Unknown),
+                ],
+                conflicts: Some(DocumentConflicts {
+                    count: 3,
+                    documents: vec![document("a"), document("b\n\u{1b}[2J")],
+                }),
+                ..database("notes", id)
+            },
+            DatabaseStatus {
+                paused: true,
+                placement: Placement::HoldsOther {
+                    id: other.parse().unwrap(),
+                },
+                conflicts: None,
+                ..database("taken", id)
+            },
+            DatabaseStatus {
+                placement: Placement::Unmarked,
+                ..database("foreign", id)
+            },
+            DatabaseStatus {
+                checked_at: None,
+                placement: Placement::Unknown,
+                conflicts: None,
+                ..database("new", id)
+            },
+        ],
+        problems: Vec::new(),
+    };
+    let expected = format!(
+        r#"No items are tracked.
+Databases:
+  notes ({id}, as of 1970-01-01T00:00:00Z)
+    from b: failing, 4 errors in a row, source offline
+    from c: caught up
+    from d: running, 7 changes to read; 2 documents couldn't be written
+    from e: running, progress unknown
+    from f: paused
+    from g: no job
+    from h: starting
+    from i: stopped by CouchDB
+    from j: unknown
+    3 documents with conflicts: a, "b\n\u{{1b}}[2J" and 1 more
+  taken ({id}, paused, as of 1970-01-01T00:00:00Z)
+    not placed: taken holds Database {other}
+    conflicts unknown
+  foreign ({id}, as of 1970-01-01T00:00:00Z)
+    not placed: foreign holds documents heighliner didn't place there
+  new ({id}, not checked yet)
+Nodes:
+  b: offline
+"#
+    );
+    assert_eq!(format_status(&status), expected);
+}
+
+#[test]
+fn status_from_other_versions_still_reads() {
+    use crate::api::{Placement, PullState, PullStatus};
+
+    // From a daemon without Databases.
+    let old: Status = serde_json::from_str(r#"{"node":"n-a","items":[],"problems":[]}"#).unwrap();
+    assert!(old.databases.is_empty());
+    // States a newer daemon may add read as unknown.
+    let newer: PullStatus =
+        serde_json::from_str(r#"{"source":"n-b","source_name":null,"state":"reshaped","x":1}"#)
+            .unwrap();
+    assert_eq!(newer.state, PullState::Unknown);
+    let placement: Placement = serde_json::from_str(r#"{"placement":"moved"}"#).unwrap();
+    assert_eq!(placement, Placement::Unknown);
+    let running = PullStatus {
+        source: NodeId::new("n-b").unwrap(),
+        source_name: None,
+        state: PullState::Running {
+            pending: Some(1),
+            write_failures: 0,
+        },
+    };
+    let json = serde_json::to_value(&running).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"source":"n-b","source_name":null,"state":"running","pending":1,"write_failures":0})
+    );
+    assert_eq!(serde_json::from_value::<PullStatus>(json).unwrap(), running);
 }

@@ -533,6 +533,7 @@ pub fn format_status(status: &Status) -> String {
             out.push_str(&format!("    {}: {state}{retention}\n", shown.destination));
         }
     }
+    format_databases(status, &mut out);
     if !status.nodes.is_empty() {
         out.push_str("Nodes:\n");
     }
@@ -567,6 +568,99 @@ pub fn format_status(status: &Status) -> String {
         }
     }
     out
+}
+
+/// The answering Node's Databases: how each is placed, each pull, and the
+/// documents whose conflicts its applications haven't resolved.
+fn format_databases(status: &Status, out: &mut String) {
+    use api::{Placement, PullState};
+
+    if !status.databases.is_empty() {
+        out.push_str("Databases:\n");
+    }
+    for database in &status.databases {
+        let mut flags = String::new();
+        if database.paused {
+            flags.push_str(", paused");
+        }
+        match database.checked_at {
+            Some(at) => flags.push_str(&format!(", as of {at}")),
+            None => flags.push_str(", not checked yet"),
+        }
+        out.push_str(&format!("  {} ({}{flags})\n", database.name, database.id));
+        match database.placement {
+            Placement::Placed => {}
+            Placement::HoldsOther { id } => out.push_str(&format!(
+                "    not placed: {} holds Database {id}\n",
+                database.name
+            )),
+            Placement::Unmarked => out.push_str(&format!(
+                "    not placed: {} holds documents heighliner didn't place there\n",
+                database.name
+            )),
+            Placement::Unknown if database.checked_at.is_some() => {
+                out.push_str("    placement unknown\n");
+            }
+            Placement::Unknown => {}
+        }
+        for pull in &database.pulls {
+            let source = pull.source_name.as_deref().unwrap_or(pull.source.as_str());
+            let mut state = match pull.state {
+                state if state.caught_up() => "caught up".to_owned(),
+                PullState::Running {
+                    pending,
+                    write_failures,
+                } => {
+                    let mut state = match pending {
+                        Some(pending) => format!("running, {pending} changes to read"),
+                        None => "running, progress unknown".to_owned(),
+                    };
+                    if write_failures > 0 {
+                        state
+                            .push_str(&format!("; {write_failures} documents couldn't be written"));
+                    }
+                    state
+                }
+                PullState::Paused => "paused".to_owned(),
+                PullState::Missing => "no job".to_owned(),
+                PullState::Starting => "starting".to_owned(),
+                PullState::Retrying { errors } => format!("failing, {errors} errors in a row"),
+                PullState::Stopped => "stopped by CouchDB".to_owned(),
+                PullState::Unknown => "unknown".to_owned(),
+            };
+            if status.offline(&pull.source) {
+                state.push_str(", source offline");
+            }
+            out.push_str(&format!("    from {source}: {state}\n"));
+        }
+        match &database.conflicts {
+            None if database.checked_at.is_some() => out.push_str("    conflicts unknown\n"),
+            None => {}
+            Some(conflicts) if conflicts.count == 0 => {}
+            Some(conflicts) => {
+                // IDs come from any Node's writes; keep them to one line.
+                let ids: Vec<String> = conflicts
+                    .documents
+                    .iter()
+                    .map(|doc| match doc.id.chars().any(char::is_control) {
+                        true => format!("{:?}", doc.id),
+                        false => doc.id.clone(),
+                    })
+                    .collect();
+                let more = conflicts.count - ids.len();
+                let more = if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "    {} documents with conflicts: {}{more}\n",
+                    conflicts.count,
+                    ids.join(", ")
+                ));
+            }
+        }
+    }
 }
 
 /// The Fleet's Peripherals as text: each one's Nodes and its state there,

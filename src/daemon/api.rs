@@ -23,6 +23,7 @@ use crate::config::{
     BACKUP_KIND, Change, Config, ConfigDb, Edit, EditError, Problem, REPLICA_KIND,
 };
 use crate::config_file;
+use crate::daemon::placement::health::Health;
 use crate::hlc::Timestamp;
 use crate::input::RemoteInput;
 use crate::model::{AbsPath, ExcludePattern, ItemId, NodeId, Replica, ReplicaState, Role};
@@ -55,6 +56,9 @@ pub(super) struct Api<T> {
     /// This Node's part in Backups, if it takes part.
     pub(super) backups: Option<Arc<Backups>>,
     pub(super) tvs: Arc<Tvs>,
+    /// What the local CouchDB last said of this Node's Databases, if it
+    /// replicates them.
+    pub(super) database_health: Option<Arc<Mutex<Health>>>,
 }
 
 impl<T: Clone> Clone for Api<T> {
@@ -75,6 +79,7 @@ impl<T: Clone> Clone for Api<T> {
             remote_input: self.remote_input.clone(),
             backups: self.backups.clone(),
             tvs: self.tvs.clone(),
+            database_health: self.database_health.clone(),
         }
     }
 }
@@ -511,13 +516,26 @@ impl<T: LocalApi + Clone> Api<T> {
             &devices,
             Timestamp::now(),
         );
+        let (databases, without_couchdb) = match &self.database_health {
+            Some(health) => (health.lock().unwrap().status(&me, &config, name_of), None),
+            None => {
+                let declares = config
+                    .databases
+                    .get(&me)
+                    .is_some_and(|mine| !mine.is_empty());
+                let text = "this Node declares Databases, but doesn't run its local CouchDB, so it neither holds nor serves them; enable services.heighliner.databases";
+                (Vec::new(), declares.then(|| text.to_owned()))
+            }
+        };
         Status {
             node: me,
             nodes,
             items,
             backups,
+            databases,
             problems: file_error
                 .into_iter()
+                .chain(without_couchdb)
                 .map(|text| api::Problem {
                     text,
                     about: Subject::Fleet,

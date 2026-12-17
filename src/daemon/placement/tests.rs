@@ -14,8 +14,8 @@ use crate::record::RecordKey;
 
 const PASSWORD: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const OTHER_PASSWORD: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-const U: &str = "dd7d9254-577f-44a8-a71c-2b25ec016a71";
-const V: &str = "0b9c4f43-2a0e-4c4f-9a39-5d2b4bd3c2a1";
+pub(super) const U: &str = "dd7d9254-577f-44a8-a71c-2b25ec016a71";
+pub(super) const V: &str = "0b9c4f43-2a0e-4c4f-9a39-5d2b4bd3c2a1";
 const W: &str = "5f0e7c8a-61d6-4b8e-9f53-0a4c1d2e3b4f";
 
 /// A CouchDB that keeps Databases, their security objects and document
@@ -142,22 +142,22 @@ async fn couch() -> (SocketAddrV4, Shared) {
     (addr, couch)
 }
 
-fn node(id: &str) -> NodeId {
+pub(super) fn node(id: &str) -> NodeId {
     NodeId::new(id).unwrap()
 }
 
-fn name(name: &str) -> DatabaseName {
+pub(super) fn name(name: &str) -> DatabaseName {
     DatabaseName::new(name).unwrap()
 }
 
-fn uuid(id: &str) -> DatabaseId {
+pub(super) fn uuid(id: &str) -> DatabaseId {
     id.parse().unwrap()
 }
 
 /// A Node's declarations, as `(name, id, paused)`.
-type Declared<'a> = &'a [(&'a str, &'a str, bool)];
+pub(super) type Declared<'a> = &'a [(&'a str, &'a str, bool)];
 
-fn config(declared: &[(&str, Declared)]) -> Config {
+pub(super) fn config(declared: &[(&str, Declared)]) -> Config {
     let mut config = Config::default();
     for (on, declarations) in declared {
         let declarations = declarations
@@ -207,7 +207,7 @@ impl Placement {
         }
     }
 
-    async fn reconcile(&self, config: &Config) -> Result<(), Error> {
+    async fn reconcile(&self, config: &Config) -> Result<Placed, Error> {
         reconcile(&self.client, &node("a"), config, &self.claimed).await
     }
 

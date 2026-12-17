@@ -148,6 +148,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         ],
         items: Vec::new(),
         backups: Vec::new(),
+        databases: Vec::new(),
         problems: Vec::new(),
     };
     let item = format!("/items/{ITEM}");
@@ -273,6 +274,7 @@ fn the_bar_names_the_peripherals_connected() {
         nodes: Vec::new(),
         items: Vec::new(),
         backups: Vec::new(),
+        databases: Vec::new(),
         problems: Vec::new(),
     };
     let render = |connected| {
@@ -684,6 +686,7 @@ fn problems_count_against_the_app_they_are_about() {
         nodes: Vec::new(),
         items: Vec::new(),
         backups: Vec::new(),
+        databases: Vec::new(),
         problems: vec![
             problem("config", crate::api::Subject::Fleet),
             problem("item", crate::api::Subject::Item),

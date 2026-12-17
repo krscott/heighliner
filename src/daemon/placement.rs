@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::api::Placement;
 use crate::config::Config;
 use crate::couchdb::{Client, Collision, Error, Pull, Saved, State};
 use crate::database::{DatabaseId, DatabaseName};
@@ -53,6 +54,27 @@ fn parse_job_id(job: &str) -> Option<(NodeId, DatabaseId)> {
     (job_id(&source, id) == job).then_some((source, id))
 }
 
+/// The Nodes an unpaused declaration of Database `id` pulls from, given the
+/// pulls `owned` by jobs now.
+fn sources(
+    me: &NodeId,
+    config: &Config,
+    id: DatabaseId,
+    owned: &BTreeSet<(NodeId, DatabaseId)>,
+) -> BTreeSet<NodeId> {
+    let active = config.databases.keys();
+    let active = active.filter(|node| *node != me && config.active_database(node, id).is_some());
+    // Unknown isn't removed: keep pulling as before.
+    let unreadable = owned
+        .iter()
+        .filter(|(node, db)| *db == id && config.has_unreadable_databases(node))
+        .map(|(node, _)| node);
+    active.chain(unreadable).cloned().collect()
+}
+
+/// What each of this Node's local names held when a round last checked.
+pub(crate) type Placed = BTreeMap<DatabaseName, Placement>;
+
 /// Brings the local CouchDB in line with `config`, and records in `claimed`
 /// the names that may be served. A failed listing, read or removal of a
 /// job while stopping pulls ends the round with no name created. After
@@ -63,12 +85,12 @@ pub(crate) async fn reconcile(
     me: &NodeId,
     config: &Config,
     claimed: &Mutex<Claimed>,
-) -> Result<(), Error> {
+) -> Result<Placed, Error> {
     if config.has_unreadable_databases(me) {
         tracing::warn!(
             "can't read this Node's Database Declarations, so its local CouchDB is left as it is"
         );
-        return Ok(());
+        return Ok(Placed::new());
     }
     let none = BTreeMap::new();
     let mine = config.databases.get(me).unwrap_or(&none);
@@ -80,17 +102,8 @@ pub(crate) async fn reconcile(
         .collect();
     let mut wanted = BTreeMap::new();
     for (name, declared) in mine.iter().filter(|(_, declared)| !declared.paused) {
-        let id = declared.id;
-        let sources = config.databases.keys();
-        let sources =
-            sources.filter(|node| *node != me && config.active_database(node, id).is_some());
-        // Unknown isn't removed: keep pulling as before.
-        let unreadable = owned
-            .iter()
-            .filter(|(node, db)| *db == id && config.has_unreadable_databases(node))
-            .map(|(node, _)| node);
-        for source in sources.chain(unreadable) {
-            wanted.insert((source.clone(), id), name);
+        for source in sources(me, config, declared.id, &owned) {
+            wanted.insert((source, declared.id), name);
         }
     }
 
@@ -149,23 +162,33 @@ pub(crate) async fn reconcile(
 
     let mut verified = Claimed::new();
     let mut unknown = BTreeSet::new();
+    let mut placed = Placed::new();
     for (name, declared) in mine {
         let id = declared.id;
-        match couchdb.claim(name, id).await {
+        let placement = match couchdb.claim(name, id).await {
             Ok(Ok(())) => {
                 verified.insert(name.clone(), id);
+                Placement::Placed
             }
-            Ok(Err(Collision::Holds(held))) => tracing::error!(
-                "the local CouchDB database {name} holds Database {held}, so it can't hold {id}; declare {id} under another name, or delete {name} if its documents aren't needed"
-            ),
-            Ok(Err(Collision::Unmarked)) => tracing::error!(
-                "the local CouchDB database {name} has contents heighliner didn't place there, so it can't hold Database {id}; declare {id} under another name, and copy any documents it needs from {name} with a local replication"
-            ),
+            Ok(Err(Collision::Holds(held))) => {
+                tracing::error!(
+                    "the local CouchDB database {name} holds Database {held}, so it can't hold {id}; declare {id} under another name, or delete {name} if its documents aren't needed"
+                );
+                Placement::HoldsOther { id: held }
+            }
+            Ok(Err(Collision::Unmarked)) => {
+                tracing::error!(
+                    "the local CouchDB database {name} has contents heighliner didn't place there, so it can't hold Database {id}; declare {id} under another name, and copy any documents it needs from {name} with a local replication"
+                );
+                Placement::Unmarked
+            }
             Err(error) => {
                 tracing::warn!(%error, "can't place Database {id} as {name} in the local CouchDB; retrying after the next pull round");
                 unknown.insert(name);
+                Placement::Unknown
             }
-        }
+        };
+        placed.insert(name.clone(), placement);
     }
     {
         // A name that can't be checked now keeps serving as it did.
@@ -202,8 +225,10 @@ pub(crate) async fn reconcile(
             }
         }
     }
-    Ok(())
+    Ok(placed)
 }
+
+pub(crate) mod health;
 
 #[cfg(test)]
 mod tests;

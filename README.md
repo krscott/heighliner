@@ -95,6 +95,18 @@ name once it's placed. When editing a placed Database's `_security`, keep its
 Nodes. The old Database keeps its documents, including any that hadn't
 replicated yet.
 
+`heighliner status` lists the Databases the Node declares, as the daemon
+last read them from its CouchDB after a pull round; add `--on <node>` for
+another Node's. It shows whether each name holds its Database, each pull's
+state in CouchDB's scheduler, and how many documents have unresolved
+conflicts, with their IDs and when the daemon first saw each since it
+started. A pull is caught up only once CouchDB reports it has read every
+change its source had and written them all. Running alone doesn't mean
+that, and nothing marks a Database Fully Replicated. CouchDB doesn't retry a
+document a pull couldn't write until it changes again. Status shows no
+document bodies, and heighliner resolves no conflicts: an application picks
+the winner and deletes the other revisions.
+
 ## Tailscale setup
 
 - Log each Node in to Tailscale as the user who owns the Fleet. A tagged device
@@ -130,7 +142,7 @@ is absolute or starts with `~`, the home of the user heighliner runs as there.
 heighliner track ~/docs                       # Track a directory as an Item
 heighliner sync docs desktop:~/docs           # Add a Replica on another Node
 heighliner sync docs nas:/srv/docs --mirror   # One that only receives
-heighliner status                             # Each Item's Replicas and their state
+heighliner status                             # Each Item's Replicas and their state, and Databases
 heighliner conflicts                          # This Node's Data Conflicts
 heighliner conflicts keep docs <version>      # or swap, to make the other side win
 heighliner pause docs [node]                  # and resume

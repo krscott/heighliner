@@ -16,6 +16,7 @@ use crate::backup::BackupName;
 use crate::backup::retention::RetentionRun;
 use crate::backup::run::DestinationRun;
 use crate::bluetooth::Address;
+use crate::database::{DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
 use crate::model::{AbsPath, Direction, ItemId, NodeId, ReplicaState, Role};
 use crate::tv::{Tv, TvName};
@@ -81,6 +82,10 @@ pub struct Status {
     /// Every Node's Backups.
     #[serde(default)]
     pub backups: Vec<BackupStatus>,
+    /// The Databases the Node answering declares, if it runs its local
+    /// CouchDB.
+    #[serde(default)]
+    pub databases: Vec<DatabaseStatus>,
     /// The Fleet's problems.
     pub problems: Vec<Problem>,
 }
@@ -162,6 +167,114 @@ impl DestinationStatus {
             .as_ref()
             .map_or(offline, |run| run.waiting(offline))
     }
+}
+
+/// A Database the Node answering declares, as its local CouchDB showed it
+/// at `checked_at`. Nothing here says the Database is Fully Replicated:
+/// a pull that is caught up has only what its source has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseStatus {
+    pub name: DatabaseName,
+    pub id: DatabaseId,
+    /// Whether this Node pauses its replication.
+    pub paused: bool,
+    /// When the local CouchDB was last read for it; None if it hasn't
+    /// been since it was declared under this name, and then the rest is
+    /// unknown.
+    pub checked_at: Option<Timestamp>,
+    pub placement: Placement,
+    /// One for each other Node that declares it, or that a job still
+    /// pulls it from.
+    pub pulls: Vec<PullStatus>,
+    /// Its documents with unresolved conflicts; None if they couldn't be
+    /// listed.
+    pub conflicts: Option<DocumentConflicts>,
+}
+
+/// Whether a local name holds the Database declared under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "placement", rename_all = "kebab-case")]
+pub enum Placement {
+    /// Marked as holding it, so it is pulled into and served.
+    Placed,
+    /// The name holds Database `id`, so it can't hold this one.
+    HoldsOther { id: DatabaseId },
+    /// The name holds documents heighliner didn't place there.
+    Unmarked,
+    /// Not checked, or the check failed.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullStatus {
+    pub source: NodeId,
+    /// Its machine name, if the Node is on the tailnet.
+    pub source_name: Option<String>,
+    #[serde(flatten)]
+    pub state: PullState,
+}
+
+/// What the local CouchDB says of the job that pulls a Database from
+/// another Node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum PullState {
+    /// This Node or the source pauses the Database, so there is no job.
+    Paused,
+    /// There is no job, though there should be: placement hasn't saved it
+    /// yet, or the name can't hold the Database.
+    Missing,
+    /// Saved, but CouchDB hasn't started it, or has no progress to report.
+    Starting,
+    /// Running. `pending` counts the source's changes it hasn't read, if
+    /// CouchDB knows. `write_failures` counts documents it read but
+    /// couldn't write, which it doesn't retry.
+    Running {
+        pending: Option<u64>,
+        write_failures: u64,
+    },
+    /// It keeps failing, as while the source can't be reached, and CouchDB
+    /// retries it later each time; `errors` in a row.
+    Retrying { errors: u64 },
+    /// CouchDB stopped it for good. Placement saves it again.
+    Stopped,
+    /// It couldn't be read.
+    #[serde(other)]
+    Unknown,
+}
+
+impl PullState {
+    /// Whether it had read everything its source had, and written all of
+    /// it, when it was read.
+    pub fn caught_up(self) -> bool {
+        self == Self::Running {
+            pending: Some(0),
+            write_failures: 0,
+        }
+    }
+}
+
+/// How many of a Database's documents have unresolved conflicts, and the
+/// first of them by ID. Resolving them is up to the applications.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentConflicts {
+    pub count: usize,
+    /// At most [`DocumentConflicts::LISTED`].
+    pub documents: Vec<ConflictedDocument>,
+}
+
+impl DocumentConflicts {
+    pub const LISTED: usize = 100;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictedDocument {
+    pub id: String,
+    /// How many leaf revisions conflict, the winning one included.
+    pub revisions: usize,
+    /// When this Node's daemon first saw it conflicted since it started.
+    pub first_seen: Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

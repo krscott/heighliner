@@ -136,6 +136,10 @@ heighliner conflicts keep docs <version>      # or swap, to make the other side 
 heighliner pause docs [node]                  # and resume
 heighliner remove-replica docs desktop        # Stop syncing there; files stay
 heighliner untrack docs                       # Stop syncing everywhere; files stay
+heighliner db create brain                    # Declare a new Database here
+heighliner db add brain desktop               # Declare it on desktop too, by its UUID
+heighliner db pause brain [node]              # and resume; local writes go on
+heighliner db remove brain desktop            # Stop replicating there; documents stay
 heighliner peripherals                        # Each Node's Bluetooth Peripherals
 heighliner peripherals handoff headset desk   # Connect it on desk, off the others
 heighliner peripherals pair headset tv        # Pair it with tv; in pairing mode
@@ -312,8 +316,8 @@ config file, TOML at `services.heighliner.configFile`, by default
 `~/.config/heighliner/config.toml` (`$XDG_CONFIG_HOME/heighliner/config.toml`
 when the daemon runs with that set to an absolute path). It's the source of
 truth for them: the daemon rereads it when it changes, and the CLI and web UI
-edit it, on any Node, by asking the Node that owns the Replica to edit its own
-file. Edits keep the file's comments and order.
+edit it, on any Node, by asking the Node that owns the Replica or Database
+Declaration to edit its own file. Edits keep the file's comments and order.
 
 ```toml
 [replicas.0f8fad5b-d9cb-469f-a165-70867728950e]  # the Item's ID
@@ -328,8 +332,8 @@ adopt = true             # optional; may start where files already are
 
 TVs are declared only by hand, each by its name, as `[tvs.den]` above.
 
-You can also declare a Database by hand. Nodes exchange these declarations
-and remember them while disconnected. Heighliner reports a Problem if the
+Declare a Database with `heighliner db` or by hand. Nodes exchange these
+declarations and remember them while disconnected. Heighliner reports a Problem if the
 same name refers to different UUIDs. See [Local CouchDB](#local-couchdb) for replication.
 
 ```toml
@@ -343,6 +347,12 @@ Start with a lowercase ASCII letter and use only lowercase ASCII letters,
 digits, `_` and `-`. Choose a non-nil UUID once per Database and use it on
 every participating Node, under just one name per Node. `paused` suspends
 replication while allowing local writes.
+
+`db create` gives a new Database a fresh UUID. `db add` declares one that
+other Nodes declare by its UUID, so the same name elsewhere never joins
+unrelated data. Commands name a Database by UUID, or by a local name only one
+Database has on any Node. They refuse a local name another Node uses for
+another Database.
 
 An Item's name, excludes and retention come from its Replicas, and its
 direction from their roles: one-way with one `source` and the rest `mirror`,

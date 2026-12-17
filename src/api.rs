@@ -3,8 +3,9 @@
 //!
 //! It is served with the Node protocol on each Node's Tailscale addresses,
 //! so the same ownership check authorizes every request (ADR-0003). Items
-//! are named by ID or, when only one has it, by name, and Nodes by node ID
-//! or machine name. A path is absolute or starts with `~`, the home of
+//! are named by ID or, when only one has it, by name, Databases by UUID
+//! or, when only one has it on any Node, by local name, and Nodes by node
+//! ID or machine name. A path is absolute or starts with `~`, the home of
 //! the daemon's user on the path's Node.
 
 use std::net::IpAddr;
@@ -16,6 +17,7 @@ use crate::backup::BackupName;
 use crate::backup::retention::RetentionRun;
 use crate::backup::run::DestinationRun;
 use crate::bluetooth::Address;
+use crate::database::{DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
 use crate::model::{AbsPath, Direction, ItemId, NodeId, ReplicaState, Role};
 use crate::tv::{Tv, TvName};
@@ -66,6 +68,30 @@ pub fn replicas(item: &str) -> String {
 /// resumes it, DELETE removes it.
 pub fn replica(item: &str, node: &str) -> String {
     format!("{}/{}", replicas(item), crate::http::percent_encode(node))
+}
+
+/// Databases: POST declares a new one on a Node, with a fresh UUID.
+pub const DATABASES: &str = "/api/v1/databases";
+
+/// A Database, by UUID or local name: PATCH pauses or resumes it on every
+/// Node that declares it.
+pub fn database(database: &str) -> String {
+    format!("{DATABASES}/{}", crate::http::percent_encode(database))
+}
+
+/// The Nodes that declare a Database: POST declares it on another.
+pub fn database_nodes(database: &str) -> String {
+    format!("{}/nodes", self::database(database))
+}
+
+/// A Node's declaration of a Database, by node ID or machine name: PATCH
+/// pauses or resumes it, DELETE removes it, keeping the local Database.
+pub fn database_node(database: &str, node: &str) -> String {
+    format!(
+        "{}/{}",
+        database_nodes(database),
+        crate::http::percent_encode(node)
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,7 +336,33 @@ pub struct AddReplica {
     pub adopt: bool,
 }
 
-/// Pauses or resumes an Item or a Replica.
+/// Declares a new Database on a Node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateDatabase {
+    /// Its local name there.
+    pub name: String,
+    /// Its Node; this one if none.
+    pub node: Option<String>,
+}
+
+/// Declares a Database that other Nodes declare on another Node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddDatabase {
+    /// Its Node; this one if none.
+    pub node: Option<String>,
+    /// Its local name there; if none, the name it was asked for by, or
+    /// else the one most Nodes give it.
+    pub name: Option<String>,
+}
+
+/// A Database Declaration just made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredDatabase {
+    pub id: DatabaseId,
+    pub name: DatabaseName,
+}
+
+/// Pauses or resumes an Item or a Replica, or a Database's replication.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetPaused {
     pub paused: bool,

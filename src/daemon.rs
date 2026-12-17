@@ -461,7 +461,7 @@ impl Declarations {
     pub(crate) fn edit(
         &mut self,
         db: &mut ConfigDb,
-        edits: &[(ItemId, crate::config::Change)],
+        edits: &config_file::Edits,
     ) -> Result<(), config_file::Error> {
         let text = self.file.read()?;
         let (Some(text), Some(read)) = (text, &self.read) else {

@@ -340,6 +340,43 @@ impl Client {
         self.call(Method::PATCH, &path, Some(&SetPaused { paused }))
             .await
     }
+
+    pub async fn create_database(
+        &self,
+        create: &api::CreateDatabase,
+    ) -> Result<api::DeclaredDatabase, Error> {
+        self.call(Method::POST, api::DATABASES, Some(create)).await
+    }
+
+    pub async fn add_database(
+        &self,
+        database: &str,
+        add: &api::AddDatabase,
+    ) -> Result<api::DeclaredDatabase, Error> {
+        self.call(Method::POST, &api::database_nodes(database), Some(add))
+            .await
+    }
+
+    /// Pauses or resumes `database` on `node`, or on every Node that
+    /// declares it if none.
+    pub async fn pause_database(
+        &self,
+        database: &str,
+        node: Option<&str>,
+        paused: bool,
+    ) -> Result<(), Error> {
+        let path = match node {
+            Some(node) => api::database_node(database, node),
+            None => api::database(database),
+        };
+        self.call(Method::PATCH, &path, Some(&SetPaused { paused }))
+            .await
+    }
+
+    pub async fn remove_database(&self, database: &str, node: &str) -> Result<(), Error> {
+        let path = api::database_node(database, node);
+        self.call(Method::DELETE, &path, None::<&()>).await
+    }
 }
 
 /// A `[node:]path` argument, split. A path on the daemon's Node, which

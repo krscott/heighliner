@@ -63,7 +63,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::backup::{Backup, BackupName, Count, Destination, Keep};
 use crate::config::Change;
-use crate::database::{self, DatabaseDeclaration, DatabaseName};
+use crate::database::{self, DatabaseChange, DatabaseDeclaration, DatabaseId, DatabaseName};
 use crate::model::{AbsPath, ExcludePattern, ItemId, Replica, Role};
 use crate::tv::{Tv, TvName};
 
@@ -111,6 +111,23 @@ pub struct Declared {
     pub links: Vec<(String, String)>,
 }
 
+/// Edits of what one Node's config file declares, made all or none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Edits {
+    Replicas(Vec<(ItemId, Change)>),
+    Databases(Vec<(DatabaseId, DatabaseChange)>),
+}
+
+impl Edits {
+    /// What they edit, as messages say it.
+    pub fn what(&self) -> &'static str {
+        match self {
+            Self::Replicas(_) => "replicas",
+            Self::Databases(_) => "database declarations",
+        }
+    }
+}
+
 /// Why a config file couldn't be read, written or edited.
 #[derive(Debug)]
 pub enum Error {
@@ -135,6 +152,18 @@ pub enum Error {
     Declared(ItemId),
     /// An edit changes a Replica the file doesn't declare.
     Undeclared(ItemId),
+    /// An edit declares a Database under a name the file already uses.
+    NameTaken {
+        name: DatabaseName,
+        id: DatabaseId,
+    },
+    /// An edit declares a Database the file already declares.
+    DatabaseDeclared {
+        id: DatabaseId,
+        name: DatabaseName,
+    },
+    /// An edit changes a Database the file doesn't declare.
+    DatabaseUndeclared(DatabaseId),
 }
 
 impl fmt::Display for Error {
@@ -158,6 +187,18 @@ impl fmt::Display for Error {
             Self::Undeclared(item) => write!(
                 f,
                 "this Node's config file declares no replica of item {item}"
+            ),
+            Self::NameTaken { name, id } => write!(
+                f,
+                "this Node's config file already declares database {id} as {name}; choose another local name"
+            ),
+            Self::DatabaseDeclared { id, name } => write!(
+                f,
+                "this Node's config file already declares database {id}, as {name}"
+            ),
+            Self::DatabaseUndeclared(id) => write!(
+                f,
+                "this Node's config file doesn't declare database {id}"
             ),
         }
     }
@@ -392,29 +433,31 @@ impl ConfigFile {
 
     /// Writes the declarations recovered from records as a new file.
     pub fn create(&self, declared: &Declared) -> Result<(), Error> {
-        let edits: Vec<(ItemId, Change)> = declared
-            .replicas
-            .iter()
-            .map(|(item, replica)| (*item, Change::Add(replica.clone())))
-            .collect();
+        let edits = Edits::Replicas(
+            declared
+                .replicas
+                .iter()
+                .map(|(item, replica)| (*item, Change::Add(replica.clone())))
+                .collect(),
+        );
         let (text, _) = self.edited(HEADER, &edits, declared)?;
         self.write(&text)
     }
 
     /// Writes the file as `text`, its contents as read, with `edits` made
     /// to it, all or none, and returns what it then declares.
-    pub fn edit(&self, text: &str, edits: &[(ItemId, Change)]) -> Result<Declared, Error> {
+    pub fn edit(&self, text: &str, edits: &Edits) -> Result<Declared, Error> {
         let (text, declared) = self.edited(text, edits, &Declared::default())?;
         self.write(&text)?;
         Ok(declared)
     }
 
-    /// `text` with Replica `edits` and any recovered Databases and Backups, and what it then
-    /// declares.
+    /// `text` with `edits` and any recovered Databases and Backups, and what
+    /// it then declares.
     fn edited(
         &self,
         text: &str,
-        edits: &[(ItemId, Change)],
+        edits: &Edits,
         recovered: &Declared,
     ) -> Result<(String, Declared), Error> {
         let mut declared = self.parse(text)?;
@@ -424,60 +467,15 @@ impl ConfigFile {
                     path: self.path.clone(),
                     error: e.to_string().trim_end().to_owned(),
                 })?;
-        for (item, change) in edits {
-            let key = item.to_string();
-            match change {
-                Change::Add(replica) => {
-                    if declared.replicas.contains_key(item) {
-                        return Err(Error::Declared(*item));
-                    }
-                    let mut table = declaration(replica);
-                    // In a file with no Replicas yet, comments are at its
-                    // end, and stay above the first one, a blank line apart.
-                    if section(&mut doc, "replicas").is_empty() {
-                        let trailing = doc.trailing().as_str().unwrap_or_default().to_owned();
-                        if !trailing.trim().is_empty() {
-                            table
-                                .decor_mut()
-                                .set_prefix(format!("{}\n\n", trailing.trim_end()));
-                            doc.set_trailing("");
-                        }
-                    }
-                    section(&mut doc, "replicas").insert(&key, Item::Table(table));
-                    declared.replicas.insert(*item, replica.clone());
+        match edits {
+            Edits::Replicas(edits) => {
+                for (item, change) in edits {
+                    edit_replica(&mut doc, &mut declared, *item, change)?;
                 }
-                Change::Pause(paused) => {
-                    let replica = declared
-                        .replicas
-                        .get_mut(item)
-                        .ok_or(Error::Undeclared(*item))?;
-                    replica.paused = *paused;
-                    let entry = section(&mut doc, "replicas")
-                        .get_mut(&key)
-                        .and_then(Item::as_table_like_mut)
-                        .ok_or(Error::Undeclared(*item))?;
-                    // Set in place, keeping any comment on it.
-                    match entry.get_mut("paused").and_then(Item::as_value_mut) {
-                        Some(existing) => {
-                            let decor = existing.decor().clone();
-                            *existing = (*paused).into();
-                            *existing.decor_mut() = decor;
-                        }
-                        None if *paused => {
-                            entry.insert("paused", value(true));
-                        }
-                        None => {}
-                    }
-                }
-                Change::Remove => {
-                    declared
-                        .replicas
-                        .remove(item)
-                        .ok_or(Error::Undeclared(*item))?;
-                    let removed = section(&mut doc, "replicas").remove(&key);
-                    if let Some(Item::Table(removed)) = removed {
-                        keep_file_comments(&mut doc, &removed);
-                    }
+            }
+            Edits::Databases(edits) => {
+                for (id, change) in edits {
+                    edit_database(&mut doc, &mut declared, *id, change)?;
                 }
             }
         }
@@ -528,6 +526,137 @@ impl ConfigFile {
     }
 }
 
+/// Makes `change` to the Replica of `item` in `doc`, and to `declared`,
+/// what it declares.
+fn edit_replica(
+    doc: &mut DocumentMut,
+    declared: &mut Declared,
+    item: ItemId,
+    change: &Change,
+) -> Result<(), Error> {
+    let key = item.to_string();
+    match change {
+        Change::Add(replica) => {
+            if declared.replicas.contains_key(&item) {
+                return Err(Error::Declared(item));
+            }
+            append(doc, "replicas", &key, declaration(replica));
+            declared.replicas.insert(item, replica.clone());
+        }
+        Change::Pause(paused) => {
+            let replica = declared
+                .replicas
+                .get_mut(&item)
+                .ok_or(Error::Undeclared(item))?;
+            replica.paused = *paused;
+            let entry = section(doc, "replicas")
+                .get_mut(&key)
+                .and_then(Item::as_table_like_mut)
+                .ok_or(Error::Undeclared(item))?;
+            set_paused(entry, *paused);
+        }
+        Change::Remove => {
+            declared
+                .replicas
+                .remove(&item)
+                .ok_or(Error::Undeclared(item))?;
+            remove(doc, "replicas", &key);
+        }
+    }
+    Ok(())
+}
+
+/// Makes `change` to the declaration of Database `id` in `doc`, and to
+/// `declared`, what it declares.
+fn edit_database(
+    doc: &mut DocumentMut,
+    declared: &mut Declared,
+    id: DatabaseId,
+    change: &DatabaseChange,
+) -> Result<(), Error> {
+    let name = declared
+        .databases
+        .iter()
+        .find(|(_, declaration)| declaration.id == id)
+        .map(|(name, _)| name.clone());
+    match (change, name) {
+        (DatabaseChange::Add(_), Some(name)) => Err(Error::DatabaseDeclared { id, name }),
+        (DatabaseChange::Add(name), None) => {
+            if let Some(other) = declared.databases.get(name) {
+                return Err(Error::NameTaken {
+                    name: name.clone(),
+                    id: other.id,
+                });
+            }
+            let mut table = Table::new();
+            table.insert("id", value(id.to_string()));
+            append(doc, "databases", name.as_str(), table);
+            let paused = false;
+            declared
+                .databases
+                .insert(name.clone(), DatabaseDeclaration { id, paused });
+            Ok(())
+        }
+        (_, None) => Err(Error::DatabaseUndeclared(id)),
+        (DatabaseChange::Pause(paused), Some(name)) => {
+            let entry = section(doc, "databases")
+                .get_mut(name.as_str())
+                .and_then(Item::as_table_like_mut)
+                .ok_or(Error::DatabaseUndeclared(id))?;
+            set_paused(entry, *paused);
+            if let Some(declaration) = declared.databases.get_mut(&name) {
+                declaration.paused = *paused;
+            }
+            Ok(())
+        }
+        (DatabaseChange::Remove, Some(name)) => {
+            declared.databases.remove(&name);
+            remove(doc, "databases", name.as_str());
+            Ok(())
+        }
+    }
+}
+
+/// Adds `table` to `section` as `key`. In a file with nothing in the
+/// section yet, comments at the file's end stay above the new table, a
+/// blank line apart.
+fn append(doc: &mut DocumentMut, name: &str, key: &str, mut table: Table) {
+    if section(doc, name).is_empty() {
+        let trailing = doc.trailing().as_str().unwrap_or_default().to_owned();
+        if !trailing.trim().is_empty() {
+            table
+                .decor_mut()
+                .set_prefix(format!("{}\n\n", trailing.trim_end()));
+            doc.set_trailing("");
+        }
+    }
+    section(doc, name).insert(key, Item::Table(table));
+}
+
+/// Sets `paused` in `entry` in place, keeping any comment on it, and
+/// leaves it out when false and absent.
+fn set_paused(entry: &mut dyn toml_edit::TableLike, paused: bool) {
+    match entry.get_mut("paused").and_then(Item::as_value_mut) {
+        Some(existing) => {
+            let decor = existing.decor().clone();
+            *existing = paused.into();
+            *existing.decor_mut() = decor;
+        }
+        None if paused => {
+            entry.insert("paused", value(true));
+        }
+        None => {}
+    }
+}
+
+/// Removes `key` from `section`, keeping the comments above it that are
+/// about the file.
+fn remove(doc: &mut DocumentMut, name: &str, key: &str) {
+    if let Some(Item::Table(removed)) = section(doc, name).remove(key) {
+        keep_file_comments(doc, name, &removed);
+    }
+}
+
 /// A section of the file, made if missing.
 fn section<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut dyn toml_edit::TableLike {
     let section = doc.entry(name).or_insert_with(|| {
@@ -541,10 +670,11 @@ fn section<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut dyn toml_edit::T
         .expect("the file was read, so the section is a table")
 }
 
-/// Keeps the comments above `removed`, a Replica's table just removed,
-/// that are about the file rather than that Replica: those before its last
-/// blank line. They go above the next table, or to the file's end.
-fn keep_file_comments(doc: &mut DocumentMut, removed: &Table) {
+/// Keeps the comments above `removed`, a table just removed from
+/// `section`, that are about the file rather than that table: those before
+/// its last blank line. They go above the section's next table, or to the
+/// file's end.
+fn keep_file_comments(doc: &mut DocumentMut, name: &str, removed: &Table) {
     let prefix = removed
         .decor()
         .prefix()
@@ -558,7 +688,7 @@ fn keep_file_comments(doc: &mut DocumentMut, removed: &Table) {
         return;
     }
     let after = removed.position().unwrap_or(isize::MIN);
-    let next = section(doc, "replicas")
+    let next = section(doc, name)
         .iter_mut()
         .filter_map(|(_, item)| item.as_table_mut())
         .filter(|table| table.position().is_none_or(|position| position > after))

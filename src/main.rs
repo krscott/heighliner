@@ -142,6 +142,12 @@ enum Command {
         /// A replica's Node, to resume only it.
         node: Option<String>,
     },
+    /// Declare, pause, resume or remove the Databases Nodes replicate
+    /// through their local CouchDB.
+    Db {
+        #[command(subcommand)]
+        action: DbCommand,
+    },
     /// Show the items and their replicas, with this Node's replicas'
     /// states and the other Nodes' as last read.
     Status,
@@ -180,6 +186,51 @@ enum Command {
         /// Confirm removal of all its declarations.
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DbCommand {
+    /// Declare a new Database, with a fresh UUID.
+    Create {
+        /// Its local CouchDB name, which no Node may use for another
+        /// Database.
+        name: String,
+        /// Its Node; this one if none.
+        node: Option<String>,
+    },
+    /// Declare a Database another Node declares on a Node, by its UUID.
+    Add {
+        /// Its UUID, or a local name only one Database has.
+        database: String,
+        /// The Node; this one if none.
+        node: Option<String>,
+        /// Its local name there; the name given, or else the one most
+        /// Nodes give it, if none.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Pause a Database's replication, everywhere or on one Node. Local
+    /// writes go on.
+    Pause {
+        /// Its UUID, or a local name only one Database has.
+        database: String,
+        /// A Node, to pause only there.
+        node: Option<String>,
+    },
+    /// Resume a Database's replication, everywhere or on one Node.
+    Resume {
+        /// Its UUID, or a local name only one Database has.
+        database: String,
+        /// A Node, to resume only there.
+        node: Option<String>,
+    },
+    /// Remove a Node's declaration of a Database. Its documents stay.
+    Remove {
+        /// Its UUID, or a local name only one Database has.
+        database: String,
+        /// The Node; this one if none.
+        node: Option<String>,
     },
 }
 
@@ -406,6 +457,39 @@ async fn run_command(
             item,
             node: Some(node),
         } => client.pause_replica(&item, &node, false).await,
+        Command::Db { action } => match action {
+            DbCommand::Create { name, node } => client
+                .create_database(&api::CreateDatabase { name, node })
+                .await
+                .map(|declared| {
+                    println!("Declared database {} as {}.", declared.id, declared.name);
+                }),
+            DbCommand::Add {
+                database,
+                node,
+                name,
+            } => client
+                .add_database(&database, &api::AddDatabase { node, name })
+                .await
+                .map(|declared| {
+                    println!("Declared database {} as {}.", declared.id, declared.name);
+                }),
+            DbCommand::Pause { database, node } => {
+                client
+                    .pause_database(&database, node.as_deref(), true)
+                    .await
+            }
+            DbCommand::Resume { database, node } => {
+                client
+                    .pause_database(&database, node.as_deref(), false)
+                    .await
+            }
+            DbCommand::Remove { database, node } => {
+                client
+                    .remove_database(&database, node.as_deref().unwrap_or(&me))
+                    .await
+            }
+        },
         Command::Status => client.status().await.map(|status| {
             print!("{}", cli::format_status(&status));
         }),

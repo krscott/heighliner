@@ -424,3 +424,72 @@ Problems:
         "waiting for source to come online; last snapshot at 1970-01-01T00:00:00Z; retention failed"
     ));
 }
+
+#[tokio::test]
+async fn the_cli_declares_databases_through_the_daemon() {
+    use crate::api::{AddDatabase, CreateDatabase};
+    let port = free_port();
+    let fake = Fake::new(device("laptop", OWNER, "127.0.0.1"));
+    fake.add_device(device("nas", OWNER, "127.0.0.2"));
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(fake.clone(), state.path(), port)
+        .await
+        .unwrap();
+    let _servers = daemon.listen().await.unwrap();
+    let (nas, _nas_servers, nas_state) = nas(port).await;
+    let nas_file = nas_state.path().join(crate::config_file::DEFAULT_NAME);
+    let (laptop_id, nas_id) = (
+        daemon.db().lock().unwrap().node().clone(),
+        nas.db().lock().unwrap().node().clone(),
+    );
+    // Whether `node` declares brain, as `daemon` last heard, and paused.
+    let paused = |daemon: &Daemon<Fake>, node: &crate::model::NodeId| {
+        let config = daemon.db().lock().unwrap().config();
+        let brain = crate::database::DatabaseName::new("brain").unwrap();
+        config
+            .databases
+            .get(node)
+            .and_then(|declared| Some(declared.get(&brain)?.paused))
+    };
+
+    // With --on, the Node asked is the one a Database is declared on.
+    let on_nas = Client::connect(&fake, port, Some("nas")).await.unwrap();
+    let create = CreateDatabase {
+        name: "brain".into(),
+        node: None,
+    };
+    let brain = on_nas.create_database(&create).await.unwrap();
+    let text = std::fs::read_to_string(&nas_file).unwrap();
+    assert!(
+        text.contains(&format!("[databases.brain]\nid = \"{}\"", brain.id)),
+        "{text}"
+    );
+
+    // This Node joins it by UUID, under the name most Nodes give it.
+    let client = Client::connect(&fake, port, None).await.unwrap();
+    daemon.pull_round().await.unwrap();
+    let id = brain.id.to_string();
+    let add = AddDatabase {
+        node: None,
+        name: None,
+    };
+    let added = client.add_database(&id, &add).await.unwrap();
+    assert_eq!((added.id, added.name.as_str()), (brain.id, "brain"));
+    let refused = client.add_database("attic", &add).await;
+    assert!(
+        matches!(&refused, Err(Error::Refused { status, .. }) if *status == StatusCode::NOT_FOUND),
+        "{refused:?}"
+    );
+
+    // Paused everywhere, resumed on nas, then removed here, keeping nas's.
+    client.pause_database("brain", None, true).await.unwrap();
+    client
+        .pause_database("brain", Some("nas"), false)
+        .await
+        .unwrap();
+    assert_eq!(paused(&daemon, &laptop_id), Some(true));
+    assert_eq!(paused(&daemon, &nas_id), Some(false));
+    client.remove_database(&id, "laptop").await.unwrap();
+    assert_eq!(paused(&daemon, &laptop_id), None);
+    assert_eq!(paused(&nas, &nas_id), Some(false));
+}

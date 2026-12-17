@@ -26,6 +26,7 @@ use crate::bluetooth::{Bluetooth, Bluez};
 use crate::config::{BACKUP_KIND, Config, ConfigDb};
 use crate::config_file::{self, ConfigFile, Declared};
 use crate::couchdb;
+use crate::database::DatabaseClient;
 use crate::discovery;
 use crate::hlc::{Hlc, Timestamp};
 use crate::input::RemoteInput;
@@ -1330,8 +1331,9 @@ pub struct Options {
     /// this Node takes no snapshots of its Backups.
     pub backup_password_file: Option<PathBuf>,
     /// Whether to replicate Databases through the local CouchDB, whose
-    /// credential systemd supplies.
-    pub databases: bool,
+    /// credential systemd supplies, and the Database Clients to give
+    /// accounts there, whose credentials systemd supplies too.
+    pub databases: Option<Vec<DatabaseClient>>,
 }
 
 /// How the daemon reaches the Syncthing instance it drives.
@@ -1358,10 +1360,12 @@ pub async fn run(options: Options) -> Result<(), Error> {
             RemoteInput::Off
         });
     daemon.https = options.https;
-    let couchdb = match options.databases {
-        true => Some(couchdb::Client::from_systemd().map_err(Error::Databases)?),
-        false => None,
-    };
+    let couchdb = options
+        .databases
+        .as_deref()
+        .map(couchdb::Client::from_systemd)
+        .transpose()
+        .map_err(Error::Databases)?;
     let backups = Backups::open(
         &options.state_dir,
         options.backup_port,
@@ -1496,6 +1500,9 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 delay = (delay * 2).min(Duration::from_secs(60));
             }
             setup.lock().unwrap().set_up(Ok(()));
+            // Before the first pull round, so a removed client or an old
+            // password stops working as soon as it can. It logs failures.
+            let _ = clients::reconcile(&couchdb, &me, None, &claimed).await;
             loop {
                 // First after a pull round, failed or not, so that one
                 // that succeeds restores a lost state directory's records
@@ -1507,7 +1514,9 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                     tracing::warn!(%error, "can't place Databases in the local CouchDB; retrying after the next pull round");
                     placement::Placed::new()
                 });
-                placed.send_replace(Some(Arc::new((config, round))));
+                let round = Arc::new((config, round));
+                placed.send_replace(Some(round.clone()));
+                let _ = clients::reconcile(&couchdb, &me, Some(&round.0), &claimed).await;
             }
         });
     }
@@ -1618,6 +1627,7 @@ async fn open_when_ready(
 
 mod api;
 mod audio;
+mod clients;
 pub use audio::serve_audio;
 mod conflicts;
 mod peripherals;

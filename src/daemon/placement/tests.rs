@@ -278,7 +278,7 @@ impl Placement {
         }
     }
 
-    pub(crate) async fn reconcile(&self, config: &Config) -> Result<(), Error> {
+    pub(crate) async fn reconcile(&self, config: &Config) -> Result<Placed, Error> {
         reconcile(&self.client, &node("a"), config, &self.claimed).await
     }
 

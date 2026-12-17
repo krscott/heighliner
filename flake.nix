@@ -86,6 +86,7 @@
             shellcheck
             syncthing
             restic
+            couchdb3
             restic-rest-server
             bash
           ];

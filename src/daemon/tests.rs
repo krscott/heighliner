@@ -1085,6 +1085,66 @@ fn database_changes_settle_locally_and_a_mistake_keeps_the_last_declaration() {
 }
 
 #[tokio::test]
+async fn status_lists_declared_databases_only_with_the_local_couchdb() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "[databases.notes]\nid = 'dd7d9254-577f-44a8-a71c-2b25ec016a71'\n";
+    fs::write(config_file(dir.path()), text).unwrap();
+    let daemon = Daemon::open(tailnet("127.0.0.1", &[]), dir.path(), 1)
+        .await
+        .unwrap();
+    let status = daemon.api().status().await;
+    assert!(status.databases.is_empty());
+    let [problem] = &status.problems[..] else {
+        panic!("{:?}", status.problems)
+    };
+    assert!(
+        problem.text.contains("doesn't run its local CouchDB"),
+        "{}",
+        problem.text
+    );
+
+    // Not yet checked, so nothing about it is known.
+    let couchdb = crate::couchdb::Client::at(
+        std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+        crate::couchdb::test_instance::PASSWORD,
+    );
+    let daemon = daemon.with_databases(couchdb);
+    let status = daemon.api().status().await;
+    assert!(status.problems.is_empty(), "{:?}", status.problems);
+    let [database] = &status.databases[..] else {
+        panic!("{:?}", status.databases)
+    };
+    assert_eq!(database.name.as_str(), "notes");
+    assert_eq!(database.checked, None);
+
+    // A CouchDB that can't be set up is a problem only while a Database is
+    // declared, and stops being one once it is set up.
+    let failed = crate::couchdb::Error::Timeout;
+    daemon.database_health.lock().unwrap().set_up(Err(&failed));
+    let status = daemon.api().status().await;
+    let [problem] = &status.problems[..] else {
+        panic!("{:?}", status.problems)
+    };
+    assert!(
+        problem
+            .text
+            .starts_with("can't read this Node's local CouchDB"),
+        "{}",
+        problem.text
+    );
+    fs::write(config_file(dir.path()), "").unwrap();
+    assert!(settle(&daemon));
+    let status = daemon.api().status().await;
+    assert!(status.databases.is_empty());
+    assert!(status.problems.is_empty(), "{:?}", status.problems);
+    fs::write(config_file(dir.path()), text).unwrap();
+    assert!(settle(&daemon));
+    daemon.database_health.lock().unwrap().set_up(Ok(()));
+    let status = daemon.api().status().await;
+    assert!(status.problems.is_empty(), "{:?}", status.problems);
+}
+
+#[tokio::test]
 async fn the_config_file_is_followed_as_it_changes() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::open(tailnet("127.0.0.1", &[]), dir.path(), 1)

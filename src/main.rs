@@ -155,7 +155,8 @@ enum Command {
         action: DbCommand,
     },
     /// Show the items and their replicas, with this Node's replicas'
-    /// states and the other Nodes' as last read.
+    /// states and the other Nodes' as last read, and the Databases this
+    /// Node declares, as its local CouchDB last showed them.
     Status,
     /// List this Node's data conflicts, or keep or swap one.
     Conflicts {

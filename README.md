@@ -96,6 +96,20 @@ name once it's placed. When editing a placed Database's `_security`, keep its
 Nodes. The old Database keeps its documents, including any that hadn't
 replicated yet.
 
+`heighliner status` also lists the Databases the Node declares (`--on <node>`
+for another Node's), as the daemon last read them from its CouchDB after a pull
+round: whether each name holds its Database, each pull's state in CouchDB's
+scheduler, and the documents with unresolved revision conflicts (which
+`heighliner conflicts` doesn't list) and when the daemon first saw each since
+it started. A pull is caught up only when CouchDB last reported nothing left to
+read from its source (it updates this only every so often) and the pull has
+never failed to write a document. A running job alone doesn't mean that, and
+status never says every copy has every change. CouchDB counts write failures
+since the pull began and retries a document only once it changes again, so such
+a pull isn't shown caught up again; the local CouchDB's log names each document
+it couldn't write. Status shows no document bodies, and heighliner resolves no
+conflicts: an application picks the winner and deletes the other revisions.
+
 #### Database Clients
 
 A Database Client gives a local application its own CouchDB account, which
@@ -167,7 +181,7 @@ is absolute or starts with `~`, the home of the user heighliner runs as there.
 heighliner track ~/docs                       # Track a directory as an Item
 heighliner sync docs desktop:~/docs           # Add a Replica on another Node
 heighliner sync docs nas:/srv/docs --mirror   # One that only receives
-heighliner status                             # Each Item's Replicas and their state
+heighliner status                             # Each Item's Replicas and their state, and Databases
 heighliner conflicts                          # This Node's Data Conflicts
 heighliner conflicts keep docs <version>      # or swap, to make the other side win
 heighliner pause docs [node]                  # and resume

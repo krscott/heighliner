@@ -24,7 +24,7 @@ use crate::config::{
     BACKUP_KIND, Change, Config, ConfigDb, Edit, EditError, Problem, REPLICA_KIND,
 };
 use crate::config_file::{self, Edits};
-use crate::database::{DatabaseChange, DatabaseId, DatabaseName};
+use crate::database::{DatabaseChange, DatabaseDeclaration, DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
 use crate::input::RemoteInput;
 use crate::model::{AbsPath, ExcludePattern, ItemId, NodeId, Replica, ReplicaState, Role};
@@ -1154,18 +1154,13 @@ impl<T: LocalApi + Clone> Api<T> {
     }
 }
 
-/// The Database `name` names: by UUID, or by a local name only one
-/// Database has on any Node. A UUID is only ever a UUID, so retrying an
-/// edit by UUID can't reach another Database with that local name.
-fn database(config: &Config, name: &str) -> Result<DatabaseId, Refusal> {
-    let declared = || {
-        config
-            .databases
-            .values()
-            .flat_map(|declared| declared.iter())
-    };
+/// The Database `name` names: by UUID, or by a local name, on `on` if that
+/// Node has it, or else that only one Database has on any Node. A UUID is
+/// only ever a UUID, so retrying an edit by UUID can't reach another
+/// Database with that local name.
+fn database(config: &Config, name: &str, on: Option<&NodeId>) -> Result<DatabaseId, Refusal> {
     if let Ok(id) = name.parse::<DatabaseId>() {
-        return if declared().any(|(_, declaration)| declaration.id == id) {
+        return if config.database_name(id).is_some() {
             Ok(id)
         } else {
             Err(Refusal(
@@ -1174,29 +1169,57 @@ fn database(config: &Config, name: &str) -> Result<DatabaseId, Refusal> {
             ))
         };
     }
-    let matching: BTreeSet<DatabaseId> = declared()
-        .filter(|(local, _)| local.as_str() == name)
-        .map(|(_, declaration)| declaration.id)
-        .collect();
-    let matching: Vec<DatabaseId> = matching.into_iter().collect();
-    match &matching[..] {
-        [id] => Ok(*id),
-        [] => Err(Refusal(
+    let named = |declared: &BTreeMap<DatabaseName, DatabaseDeclaration>| {
+        declared
+            .iter()
+            .find(|(local, _)| local.as_str() == name)
+            .map(|(_, declaration)| declaration.id)
+    };
+    if let Some(id) = on
+        .and_then(|node| config.databases.get(node))
+        .and_then(named)
+    {
+        return Ok(id);
+    }
+    let mut matching: BTreeMap<DatabaseId, Vec<&str>> = BTreeMap::new();
+    for (node, declared) in &config.databases {
+        if let Some(id) = named(declared) {
+            matching.entry(id).or_default().push(node.as_str());
+        }
+    }
+    let mut ids = matching.keys();
+    match (ids.next(), ids.next()) {
+        (Some(id), None) => Ok(*id),
+        (None, _) => Err(Refusal(
             StatusCode::NOT_FOUND,
             format!("no Node declares a database named {name}"),
         )),
-        _ => {
-            let ids: Vec<String> = matching.iter().map(DatabaseId::to_string).collect();
+        (Some(_), Some(_)) => {
+            let ids: Vec<String> = matching
+                .iter()
+                .map(|(id, nodes)| format!("{id} on {}", nodes.join(", ")))
+                .collect();
             Err(Refusal(
                 StatusCode::CONFLICT,
                 format!(
                     "{} databases are named {name}; use one of their UUIDs: {}",
                     ids.len(),
-                    ids.join(", ")
+                    ids.join("; ")
                 ),
             ))
         }
     }
+}
+
+/// `name` as a new local name. One that reads as a UUID is refused, since
+/// a UUID that names a Database is only ever its UUID.
+fn local_name(name: String) -> Result<DatabaseName, Refusal> {
+    if name.parse::<DatabaseId>().is_ok() {
+        return Err(invalid(format!(
+            "{name} reads as a UUID, so it can't be a database's local name"
+        )));
+    }
+    DatabaseName::new(name).map_err(invalid)
 }
 
 /// Refuses `name` as a local name for Database `id` if a Node uses it for
@@ -1216,14 +1239,16 @@ fn name_free(config: &Config, name: &DatabaseName, id: DatabaseId) -> Result<(),
     Ok(())
 }
 
-/// The edits of Database Declarations the API and the web UI make. Each
-/// names its Database by UUID or local name and its Node by node ID or
-/// machine name, as [`api`] describes. Each Node checks the edits of its own
-/// declarations against its config file.
+/// The edits of Database Declarations the API makes. Each names its
+/// Database by UUID or local name and its Node by node ID or machine name,
+/// as [`api`] describes. Each Node checks the edits of its own declarations
+/// against its config file.
 impl<T: LocalApi + Clone> Api<T> {
-    /// Makes the edits `edits` returns, each on the Node that declares the
-    /// Database, as [`Self::edit`] does, after resolving names in them
-    /// against what the Nodes declare.
+    /// Makes the edits `edits` returns, after resolving names in them
+    /// against what the Nodes declare, each on the Node that declares the
+    /// Database. A Node that has left the tailnet edits nothing, so its
+    /// edits are left out of an edit that changes other Nodes too, and
+    /// refused otherwise; forgetting it removes its declarations.
     async fn edit_databases<R>(
         &self,
         edits: impl FnOnce(&Config) -> Result<(Vec<(NodeId, DatabaseId, DatabaseChange)>, R), Refusal>,
@@ -1242,6 +1267,22 @@ impl<T: LocalApi + Clone> Api<T> {
         } else {
             None
         };
+        if let Some(Ok(net)) = &tailnet {
+            let (left, staying): (BTreeMap<_, _>, BTreeMap<_, _>) = by_node
+                .into_iter()
+                .partition(|(node, _)| net.has_departed(node));
+            if let Some(node) = left.keys().next()
+                && staying.is_empty()
+            {
+                return Err(Refusal(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{node} has left the Fleet, so its database declarations can only be removed, by forgetting it"
+                    ),
+                ));
+            }
+            by_node = staying;
+        }
         let by_node = by_node
             .into_iter()
             .map(|(node, edits)| (node, Edits::Databases(edits)))
@@ -1257,7 +1298,7 @@ impl<T: LocalApi + Clone> Api<T> {
         &self,
         create: CreateDatabase,
     ) -> Result<DeclaredDatabase, Refusal> {
-        let name = DatabaseName::new(create.name).map_err(invalid)?;
+        let name = local_name(create.name)?;
         let node = self.node(create.node.as_deref(), true).await?;
         let id = DatabaseId::generate();
         self.edit_databases(|config| {
@@ -1271,28 +1312,31 @@ impl<T: LocalApi + Clone> Api<T> {
         .await
     }
 
-    /// Declares a Database another Node declares on a Node, by its UUID.
+    /// Declares a Database on a Node, by its UUID: one another Node
+    /// declares, or, given a local name too, one no Node declares any more.
     pub(super) async fn add_database(
         &self,
         database: &str,
         add: AddDatabase,
     ) -> Result<DeclaredDatabase, Refusal> {
-        let chosen = add
-            .name
-            .map(DatabaseName::new)
-            .transpose()
-            .map_err(invalid)?;
+        let chosen = add.name.map(local_name).transpose()?;
         let node = self.node(add.node.as_deref(), true).await?;
+        let by_id = database.parse::<DatabaseId>().ok();
         self.edit_databases(|config| {
-            let id = self::database(config, database)?;
-            let asked_by_name = database
-                .parse::<DatabaseId>()
-                .is_err()
-                .then(|| DatabaseName::new(database).ok())
-                .flatten();
-            let name = match chosen.or(asked_by_name) {
-                Some(name) => name,
-                None => most_common_name(config, id),
+            let (id, name) = match (by_id, chosen) {
+                (Some(id), Some(name)) => (id, name),
+                (_, chosen) => {
+                    let id = self::database(config, database, None)?;
+                    let name = match (chosen, by_id) {
+                        (Some(name), _) => name,
+                        (None, Some(_)) => config
+                            .database_name(id)
+                            .expect("a Node declares the database")
+                            .clone(),
+                        (None, None) => DatabaseName::new(database).map_err(invalid)?,
+                    };
+                    (id, name)
+                }
             };
             name_free(config, &name, id)?;
             let declared = DeclaredDatabase {
@@ -1305,14 +1349,14 @@ impl<T: LocalApi + Clone> Api<T> {
     }
 
     /// Pauses or resumes a Database's replication on every Node that
-    /// declares it.
+    /// declares it and whose declarations this version can read.
     pub(super) async fn pause_database_everywhere(
         &self,
         database: &str,
         paused: bool,
     ) -> Result<(), Refusal> {
         self.edit_databases(|config| {
-            let id = self::database(config, database)?;
+            let id = self::database(config, database, None)?;
             let edits = config
                 .databases
                 .iter()
@@ -1324,48 +1368,21 @@ impl<T: LocalApi + Clone> Api<T> {
         .await
     }
 
-    /// Pauses or resumes a Database's replication on one Node.
-    pub(super) async fn pause_database(
+    /// Makes `change` to a Node's declaration of a Database. Removing it
+    /// leaves the local Database and its documents in place.
+    pub(super) async fn edit_database_on(
         &self,
         database: &str,
         node: &str,
-        paused: bool,
+        change: DatabaseChange,
     ) -> Result<(), Refusal> {
         let node = self.node(Some(node), false).await?;
         self.edit_databases(|config| {
-            let id = self::database(config, database)?;
-            Ok((vec![(node, id, DatabaseChange::Pause(paused))], ()))
+            let id = self::database(config, database, Some(&node))?;
+            Ok((vec![(node, id, change)], ()))
         })
         .await
     }
-
-    /// Removes a Node's declaration of a Database. The local Database keeps
-    /// its documents.
-    pub(super) async fn remove_database(&self, database: &str, node: &str) -> Result<(), Refusal> {
-        let node = self.node(Some(node), false).await?;
-        self.edit_databases(|config| {
-            let id = self::database(config, database)?;
-            Ok((vec![(node, id, DatabaseChange::Remove)], ()))
-        })
-        .await
-    }
-}
-
-/// The local name most Nodes give Database `id`, the first of those
-/// equally common.
-fn most_common_name(config: &Config, id: DatabaseId) -> DatabaseName {
-    let mut counts: BTreeMap<&DatabaseName, usize> = BTreeMap::new();
-    for (name, declared) in config.databases.values().flatten() {
-        if declared.id == id {
-            *counts.entry(name).or_default() += 1;
-        }
-    }
-    let most = counts.values().copied().max().unwrap_or_default();
-    counts
-        .into_iter()
-        .find(|(_, count)| *count == most)
-        .map(|(name, _)| name.clone())
-        .expect("a Node declares the database")
 }
 
 async fn create_database<T: LocalApi + Clone>(
@@ -1402,16 +1419,16 @@ async fn pause_database<T: LocalApi + Clone>(
     set: Result<Json<SetPaused>, JsonRejection>,
 ) -> Answer<()> {
     let Json(set) = set.map_err(rejected)?;
-    Ok(Json(
-        api.pause_database(&database, &node, set.paused).await?,
-    ))
+    let change = DatabaseChange::Pause(set.paused);
+    Ok(Json(api.edit_database_on(&database, &node, change).await?))
 }
 
 async fn remove_database<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
     Path((database, node)): Path<(String, String)>,
 ) -> Answer<()> {
-    Ok(Json(api.remove_database(&database, &node).await?))
+    let change = DatabaseChange::Remove;
+    Ok(Json(api.edit_database_on(&database, &node, change).await?))
 }
 
 async fn track<T: LocalApi + Clone>(

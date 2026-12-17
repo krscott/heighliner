@@ -199,14 +199,16 @@ enum DbCommand {
         /// Its Node; this one if none.
         node: Option<String>,
     },
-    /// Declare a Database another Node declares on a Node, by its UUID.
+    /// Declare a Database other Nodes declare on a Node too, joining it by
+    /// its UUID.
     Add {
         /// Its UUID, or a local name only one Database has.
         database: String,
         /// The Node; this one if none.
         node: Option<String>,
         /// Its local name there; the name given, or else the one most
-        /// Nodes give it, if none.
+        /// Nodes give it, if none. Needed for a UUID no Node declares any
+        /// more.
         #[arg(long)]
         name: Option<String>,
     },

@@ -84,8 +84,9 @@ pub fn database_nodes(database: &str) -> String {
     format!("{}/nodes", self::database(database))
 }
 
-/// A Node's declaration of a Database, by node ID or machine name: PATCH
-/// pauses or resumes it, DELETE removes it, keeping the local Database.
+/// A Node's declaration of a Database, by node ID or machine name, where
+/// a local name is first that Node's: PATCH pauses or resumes it, DELETE
+/// removes it, keeping the local Database.
 pub fn database_node(database: &str, node: &str) -> String {
     format!(
         "{}/{}",
@@ -345,7 +346,8 @@ pub struct CreateDatabase {
     pub node: Option<String>,
 }
 
-/// Declares a Database that other Nodes declare on another Node.
+/// Declares a Database on another Node by its UUID: one other Nodes
+/// declare, or, given a name, one no Node declares any more.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddDatabase {
     /// Its Node; this one if none.

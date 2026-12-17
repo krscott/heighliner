@@ -796,3 +796,27 @@ fn a_database_edit_that_doesnt_fit_changes_nothing() {
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), before);
 }
+
+#[test]
+fn a_database_added_to_a_written_section_leaves_the_files_end_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = file(&path);
+    for original in [
+        "databases = {}\n# The end.\n".to_owned(),
+        format!(
+            "[databases]\n\n[replicas.{ITEM}]\nname = \"docs\"\npath = \"/srv/docs\"\nrole = \"peer\"\n# The end.\n"
+        ),
+    ] {
+        fs::write(&path, &original).unwrap();
+        edit_databases(
+            &config,
+            &[(db_id(BRAIN), DatabaseChange::Add(db_name("brain")))],
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("# The end.\n"), "{text}");
+        edit_databases(&config, &[(db_id(BRAIN), DatabaseChange::Remove)]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}

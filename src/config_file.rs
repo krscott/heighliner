@@ -574,13 +574,15 @@ fn edit_database(
     id: DatabaseId,
     change: &DatabaseChange,
 ) -> Result<(), Error> {
-    let name = declared
+    let declared_as = declared
         .databases
-        .iter()
-        .find(|(_, declaration)| declaration.id == id)
-        .map(|(name, _)| name.clone());
-    match (change, name) {
-        (DatabaseChange::Add(_), Some(name)) => Err(Error::DatabaseDeclared { id, name }),
+        .iter_mut()
+        .find(|(_, declaration)| declaration.id == id);
+    match (change, declared_as) {
+        (DatabaseChange::Add(_), Some((name, _))) => Err(Error::DatabaseDeclared {
+            id,
+            name: name.clone(),
+        }),
         (DatabaseChange::Add(name), None) => {
             if let Some(other) = declared.databases.get(name) {
                 return Err(Error::NameTaken {
@@ -598,18 +600,17 @@ fn edit_database(
             Ok(())
         }
         (_, None) => Err(Error::DatabaseUndeclared(id)),
-        (DatabaseChange::Pause(paused), Some(name)) => {
+        (DatabaseChange::Pause(paused), Some((name, declaration))) => {
+            declaration.paused = *paused;
             let entry = section(doc, "databases")
                 .get_mut(name.as_str())
                 .and_then(Item::as_table_like_mut)
                 .ok_or(Error::DatabaseUndeclared(id))?;
             set_paused(entry, *paused);
-            if let Some(declaration) = declared.databases.get_mut(&name) {
-                declaration.paused = *paused;
-            }
             Ok(())
         }
-        (DatabaseChange::Remove, Some(name)) => {
+        (DatabaseChange::Remove, Some((name, _))) => {
+            let name = name.clone();
             declared.databases.remove(&name);
             remove(doc, "databases", name.as_str());
             Ok(())
@@ -617,11 +618,16 @@ fn edit_database(
     }
 }
 
-/// Adds `table` to `section` as `key`. In a file with nothing in the
-/// section yet, comments at the file's end stay above the new table, a
-/// blank line apart.
+/// Adds `table` to `section` as `key`. In a file whose section shows only
+/// through its tables and has none yet, comments at the file's end stay
+/// above the new table, a blank line apart.
 fn append(doc: &mut DocumentMut, name: &str, key: &str, mut table: Table) {
-    if section(doc, name).is_empty() {
+    let fresh = doc.get(name).is_none_or(|section| {
+        section
+            .as_table()
+            .is_some_and(|section| section.is_implicit() && section.is_empty())
+    });
+    if fresh {
         let trailing = doc.trailing().as_str().unwrap_or_default().to_owned();
         if !trailing.trim().is_empty() {
             table

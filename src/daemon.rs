@@ -329,7 +329,8 @@ impl StateFile {
 /// A daemon that starts without the file writes it after its first pull
 /// round, from the records it saved and what the Nodes it reaches know of
 /// its declarations, so that a Node whose state directory was lost
-/// gets them back; until then, edits of its Replicas are refused.
+/// gets them back; until then, edits of its Replicas and Database
+/// Declarations are refused.
 pub(crate) struct Declarations {
     file: ConfigFile,
     /// The text last applied, to notice changes, unless it couldn't be
@@ -1484,8 +1485,12 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
     let edited = daemon.edited.clone();
     loop {
         tokio::select! {
-            // An edit is applied by a round, now rather than at its time.
-            _ = edited.notified() => pulls.reset_immediately(),
+            // An edit is applied by a round, now rather than at its time,
+            // and placed at once, as a change to the file is.
+            _ = edited.notified() => {
+                pulls.reset_immediately();
+                placing.notify_one();
+            }
             _ = reloads.tick() => match daemon.reload() {
                 Ok(true) => {
                     pulls.reset_immediately();

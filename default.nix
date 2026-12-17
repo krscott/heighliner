@@ -51,7 +51,7 @@ rustPlatform.buildRustPackage {
 
   # The Syncthing driver's tests run real Syncthing instances, the
   # Backup tests real restic, REST servers and systemd-analyze, and the
-  # Database dump tests a real CouchDB, which needs CA certificates.
+  # Database health and dump tests a real CouchDB, which needs CA certificates.
   nativeCheckInputs = [
     cacert
     couchdb3

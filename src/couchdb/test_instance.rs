@@ -17,7 +17,8 @@ use tempfile::TempDir;
 
 use super::Client;
 
-const PASSWORD: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub(crate) const PASSWORD: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// A CouchDB in a temporary directory, stopped when dropped.
 pub(crate) struct CouchDb {
@@ -88,7 +89,10 @@ impl CouchDb {
                 .trim_end_matches('/');
             if let Ok(address) = address.parse::<SocketAddrV4>() {
                 let client = Client::at(address, PASSWORD);
-                if client.request(Method::GET, "/_up", None).await.is_ok() {
+                // It creates its system databases after it starts serving.
+                let users = client.request(Method::GET, "/_users", None).await;
+                let jobs = client.request(Method::GET, "/_replicator", None).await;
+                if users.is_ok() && jobs.is_ok() {
                     couchdb = Some(client);
                     break;
                 }
@@ -111,6 +115,26 @@ impl CouchDb {
             child,
             client,
         }
+    }
+
+    /// An administrator's request, as an application would make it.
+    pub(crate) async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, super::Error> {
+        let bytes = self.client.request(method, path, body).await?;
+        serde_json::from_slice(&bytes).map_err(|_| super::Error::InvalidResponse)
+    }
+
+    /// This instance's URL for local Database `name`, with an
+    /// administrator's credentials, for replication documents.
+    pub(crate) fn endpoint(&self, name: &str) -> Value {
+        serde_json::json!({
+            "url": format!("http://{}/{name}", self.client.address),
+            "auth": {"basic": {"username": "heighliner", "password": PASSWORD}},
+        })
     }
 
     /// Sends `body`, JSON, to `path` by `method`, as the administrator,

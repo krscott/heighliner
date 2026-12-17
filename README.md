@@ -95,6 +95,20 @@ name once it's placed. When editing a placed Database's `_security`, keep its
 Nodes. The old Database keeps its documents, including any that hadn't
 replicated yet.
 
+`heighliner status` also lists the Databases the Node declares (`--on <node>`
+for another Node's), as the daemon last read them from its CouchDB after a pull
+round: whether each name holds its Database, each pull's state in CouchDB's
+scheduler, and the documents with unresolved revision conflicts (which
+`heighliner conflicts` doesn't list) and when the daemon first saw each since
+it started. A pull is caught up only when CouchDB last reported nothing left to
+read from its source (it updates this only every so often) and the pull has
+never failed to write a document. A running job alone doesn't mean that, and
+status never says every copy has every change. CouchDB counts write failures
+since the pull began and retries a document only once it changes again, so such
+a pull isn't shown caught up again; the local CouchDB's log names each document
+it couldn't write. Status shows no document bodies, and heighliner resolves no
+conflicts: an application picks the winner and deletes the other revisions.
+
 ## Tailscale setup
 
 - Log each Node in to Tailscale as the user who owns the Fleet. A tagged device
@@ -130,12 +144,16 @@ is absolute or starts with `~`, the home of the user heighliner runs as there.
 heighliner track ~/docs                       # Track a directory as an Item
 heighliner sync docs desktop:~/docs           # Add a Replica on another Node
 heighliner sync docs nas:/srv/docs --mirror   # One that only receives
-heighliner status                             # Each Item's Replicas and their state
+heighliner status                             # Each Item's Replicas and their state, and Databases
 heighliner conflicts                          # This Node's Data Conflicts
 heighliner conflicts keep docs <version>      # or swap, to make the other side win
 heighliner pause docs [node]                  # and resume
 heighliner remove-replica docs desktop        # Stop syncing there; files stay
 heighliner untrack docs                       # Stop syncing everywhere; files stay
+heighliner db create brain                    # Declare a new Database here
+heighliner db add brain desktop               # Declare it on desktop too, by its UUID
+heighliner db pause brain [node]              # and resume; local writes go on
+heighliner db remove brain desktop            # Stop replicating there; documents stay
 heighliner peripherals                        # Each Node's Bluetooth Peripherals
 heighliner peripherals handoff headset desk   # Connect it on desk, off the others
 heighliner peripherals pair headset tv        # Pair it with tv; in pairing mode
@@ -157,8 +175,8 @@ Versions and Data Conflicts: removing a Replica or untracking an Item leaves its
 files in place, and `sync` refuses a path that already holds files unless you
 pass `--adopt`.
 
-The web UI does everything the CLI does. Open it from any of your devices,
-including a phone, at `http://<node>.<tailnet>.ts.net:7130/` or the Node's
+The web UI does everything the CLI does but `db`. Open it from any of your
+devices, including a phone, at `http://<node>.<tailnet>.ts.net:7130/` or the Node's
 Tailscale IP. The short MagicDNS name isn't accepted. Open Apps to find Home,
 Data, Peripherals, KB/M (Remote Input) and TV Remote. Home shows the Nodes
 and anything needing your attention. Data lists Items, Backups and Data
@@ -312,8 +330,8 @@ config file, TOML at `services.heighliner.configFile`, by default
 `~/.config/heighliner/config.toml` (`$XDG_CONFIG_HOME/heighliner/config.toml`
 when the daemon runs with that set to an absolute path). It's the source of
 truth for them: the daemon rereads it when it changes, and the CLI and web UI
-edit it, on any Node, by asking the Node that owns the Replica to edit its own
-file. Edits keep the file's comments and order.
+edit it, on any Node, by asking the Node that owns the Replica or Database
+Declaration to edit its own file. Edits keep the file's comments and order.
 
 ```toml
 [replicas.0f8fad5b-d9cb-469f-a165-70867728950e]  # the Item's ID
@@ -328,9 +346,10 @@ adopt = true             # optional; may start where files already are
 
 TVs are declared only by hand, each by its name, as `[tvs.den]` above.
 
-You can also declare a Database by hand. Nodes exchange these declarations
-and remember them while disconnected. Heighliner reports a Problem if the
-same name refers to different UUIDs. See [Local CouchDB](#local-couchdb) for replication.
+Declare a Database with `heighliner db` or by hand. Nodes exchange these
+declarations and remember them while disconnected. Heighliner reports a
+Problem if the same name refers to different UUIDs. See
+[Local CouchDB](#local-couchdb) for replication.
 
 ```toml
 [databases.brain]
@@ -343,6 +362,18 @@ Start with a lowercase ASCII letter and use only lowercase ASCII letters,
 digits, `_` and `-`. Choose a non-nil UUID once per Database and use it on
 every participating Node, under just one name per Node. `paused` suspends
 replication while allowing local writes.
+
+`db create` gives a new Database a fresh UUID. `db add` declares one that
+other Nodes declare by its UUID, so the same name elsewhere never joins
+unrelated data. Commands name a Database by UUID, or by a local name: the
+named Node's, or one only one Database has on any Node. They refuse a local
+name another Node uses for another Database, or one that reads as a UUID.
+`db remove` prints the UUID. On that Node, the local name keeps the removed
+Database's documents, so it can hold only that Database again. After
+removing a Database's last declaration, `db create <name> --id <UUID>`
+declares it again; under the local name it had, a Node uses the documents it
+kept. A Node that has left the tailnet keeps its declarations until it's
+forgotten.
 
 An Item's name, excludes and retention come from its Replicas, and its
 direction from their roles: one-way with one `source` and the rest `mirror`,
@@ -358,10 +389,11 @@ If the file doesn't exist when the daemon starts, the daemon writes it after its
 first pull of the other Nodes' records, from its saved state and what the Nodes
 it reached know of its Replicas, Database Declarations and Backups. If it can't
 restore all Database settings, it leaves the file missing and reports why.
-Until the file is restored, its Replicas can't be edited. A change to the file
-takes effect once two reads, two seconds apart, find it the same, so a file
-caught halfway through being saved isn't used, and an edit from the CLI or web
-UI is refused while a change is still being read.
+Until the file is restored, its Replicas and Database Declarations can't be
+edited. A change to the file takes effect once two reads, two seconds apart,
+find it the same, so a file caught halfway through being saved isn't used,
+and an edit from the CLI or web UI is refused while a change is still being
+read.
 
 ## Backups
 
@@ -598,9 +630,10 @@ Heighliner tolerates partitions only as far as Tailscale does:
   (see [Tailscale setup](#tailscale-setup)), a DERP relay is.
 - There's no LAN fallback outside Tailscale.
 
-Each Node's Replicas are edited in its own config file, so an edit made from
-another Node fails while that Node can't be reached; edit its file directly
-instead. A Node's edits reach the others when they reconnect.
+Each Node's Replicas and Database Declarations are edited in its own config
+file, so an edit made from another Node fails while that Node can't be
+reached; edit its file directly instead. A Node's edits reach the others
+when they reconnect.
 
 ## Retiring a Node
 

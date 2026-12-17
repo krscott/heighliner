@@ -3,9 +3,10 @@
 //!
 //! It is served with the Node protocol on each Node's Tailscale addresses,
 //! so the same ownership check authorizes every request (ADR-0003). Items
-//! are named by ID or, when only one has it, by name, and Nodes by node ID
-//! or machine name. A path is absolute or starts with `~`, the home of
-//! the daemon's user on the path's Node.
+//! are named by ID or, when only one has it, by name, Databases by UUID
+//! or by local name, a named Node's own or else one only one Database has
+//! on any Node, and Nodes by node ID or machine name. A path is absolute
+//! or starts with `~`, the home of the daemon's user on the path's Node.
 
 use std::net::IpAddr;
 use std::num::NonZeroU32;
@@ -16,6 +17,7 @@ use crate::backup::BackupName;
 use crate::backup::retention::RetentionRun;
 use crate::backup::run::DestinationRun;
 use crate::bluetooth::Address;
+use crate::database::{DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
 use crate::model::{AbsPath, Direction, ItemId, NodeId, ReplicaState, Role};
 use crate::tv::{Tv, TvName};
@@ -68,6 +70,32 @@ pub fn replica(item: &str, node: &str) -> String {
     format!("{}/{}", replicas(item), crate::http::percent_encode(node))
 }
 
+/// Databases: POST declares a new one on a Node, with a fresh UUID or one
+/// no Node declares.
+pub const DATABASES: &str = "/api/v1/databases";
+
+/// A Database, by UUID or local name: PATCH pauses or resumes it on every
+/// Node that declares it.
+pub fn database(database: &str) -> String {
+    format!("{DATABASES}/{}", crate::http::percent_encode(database))
+}
+
+/// The Nodes that declare a Database: POST declares it on another.
+pub fn database_nodes(database: &str) -> String {
+    format!("{}/nodes", self::database(database))
+}
+
+/// A Node's declaration of a Database, by node ID or machine name, where
+/// a local name is first that Node's: PATCH pauses or resumes it, DELETE
+/// removes it, keeping the local Database.
+pub fn database_node(database: &str, node: &str) -> String {
+    format!(
+        "{}/{}",
+        database_nodes(database),
+        crate::http::percent_encode(node)
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     /// The Node answering.
@@ -81,6 +109,10 @@ pub struct Status {
     /// Every Node's Backups.
     #[serde(default)]
     pub backups: Vec<BackupStatus>,
+    /// The Databases the Node answering declares, if it runs its local
+    /// CouchDB.
+    #[serde(default)]
+    pub databases: Vec<DatabaseStatus>,
     /// The Fleet's problems.
     pub problems: Vec<Problem>,
 }
@@ -90,6 +122,12 @@ impl Status {
         self.nodes
             .iter()
             .any(|node| node.node == *id && node.offline && !node.departed)
+    }
+
+    pub(crate) fn departed(&self, id: &NodeId) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.node == *id && node.departed)
     }
 }
 
@@ -180,6 +218,125 @@ impl DestinationStatus {
             .as_ref()
             .map_or(offline, |run| run.waiting(offline))
     }
+}
+
+/// A Database the Node answering declares. Nothing here says every copy
+/// has every change: a pull that is caught up has only what its source had.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseStatus {
+    pub name: DatabaseName,
+    pub id: DatabaseId,
+    /// Whether this Node pauses its replication.
+    pub paused: bool,
+    /// What the local CouchDB last showed of it; None if it hasn't been
+    /// read since it was declared under this name, so nothing is known.
+    pub checked: Option<DatabaseCheck>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseCheck {
+    /// When its pulls were read.
+    pub at: Timestamp,
+    pub placement: Placement,
+    /// One for each other Node that declares it, or that a job still
+    /// pulls it from.
+    pub pulls: Vec<PullStatus>,
+    /// Its documents with unresolved conflicts; None if they couldn't be
+    /// listed.
+    pub conflicts: Option<DocumentConflicts>,
+}
+
+/// Whether a local name holds the Database declared under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum Placement {
+    /// Marked as holding it, so it is pulled into and served.
+    Placed,
+    /// The name holds Database `id`, so it can't hold this one.
+    HoldsOther { id: DatabaseId },
+    /// The name holds documents heighliner didn't place there.
+    Unmarked,
+    /// Not checked, or the check failed.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullStatus {
+    pub source: NodeId,
+    /// Its machine name, if the Node is on the tailnet.
+    pub source_name: Option<String>,
+    #[serde(flatten)]
+    pub state: PullState,
+}
+
+/// What the local CouchDB says of the job that pulls a Database from
+/// another Node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum PullState {
+    /// This Node or the source pauses the Database, so there is no job.
+    Paused,
+    /// There is no job, though there should be: placement hasn't saved it
+    /// yet, or the name can't hold the Database.
+    Missing,
+    /// Saved, but CouchDB hasn't started it, or has no progress to report.
+    Starting,
+    /// Running. `pending` counts the source's changes it hasn't read, if
+    /// CouchDB knows. `write_failures` counts documents it read but
+    /// couldn't write since the pull began, so it never goes down, even
+    /// once a document is written later. CouchDB doesn't retry one until
+    /// it changes again.
+    Running {
+        pending: Option<u64>,
+        write_failures: u64,
+    },
+    /// It keeps failing, as while the source can't be reached, and CouchDB
+    /// retries it, waiting longer each time. `errors` counts failures in a
+    /// row that came soon after it started, so it is 0 when it failed after
+    /// running a while. A job running again with such failures counts as
+    /// failing until it has run for two minutes, as CouchDB judges.
+    Retrying { errors: u64 },
+    /// CouchDB stopped it for good. Placement saves it again.
+    Stopped,
+    /// It couldn't be read.
+    #[serde(other)]
+    Unknown,
+}
+
+impl PullState {
+    /// Whether, when it was read, it had nothing left to read from its
+    /// source and had never failed to write a document. CouchDB updates
+    /// the count it has left to read only every so often.
+    pub fn caught_up(self) -> bool {
+        self == Self::Running {
+            pending: Some(0),
+            write_failures: 0,
+        }
+    }
+}
+
+/// How many of a Database's documents have unresolved conflicts, and the
+/// ones seen longest. These are documents, not Data Conflicts, and
+/// resolving them is up to the applications.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentConflicts {
+    pub count: usize,
+    /// At most [`DocumentConflicts::LISTED`], the longest seen first.
+    pub documents: Vec<ConflictedDocument>,
+}
+
+impl DocumentConflicts {
+    pub const LISTED: usize = 100;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictedDocument {
+    pub id: String,
+    /// How many leaf revisions conflict, the winning one included.
+    pub revisions: usize,
+    /// When this Node's daemon first saw it conflicted since it started.
+    pub first_seen: Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,7 +485,45 @@ pub struct AddReplica {
     pub adopt: bool,
 }
 
-/// Pauses or resumes an Item or a Replica.
+/// Declares a new Database on a Node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateDatabase {
+    /// Its local name there.
+    pub name: String,
+    /// Its Node; this one if none.
+    pub node: Option<String>,
+    /// Its UUID, one no Node declares any more, to bring back a Database
+    /// whose last declaration was removed; a fresh one if none.
+    pub id: Option<DatabaseId>,
+}
+
+/// Declares a Database other Nodes declare on a Node, joining it by UUID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddDatabase {
+    /// Its Node; this one if none.
+    pub node: Option<String>,
+    /// Its local name there; if none, the name it was asked for by, or
+    /// else the one most Nodes give it.
+    pub name: Option<String>,
+}
+
+/// A Database Declaration just made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredDatabase {
+    pub id: DatabaseId,
+    pub name: DatabaseName,
+}
+
+/// A Database Declaration just removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedDatabase {
+    pub id: DatabaseId,
+    /// Its local name there, which keeps its documents, as the answering
+    /// Node last heard; none if it hadn't heard of the declaration.
+    pub name: Option<DatabaseName>,
+}
+
+/// Pauses or resumes an Item or a Replica, or a Database's replication.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetPaused {
     pub paused: bool,

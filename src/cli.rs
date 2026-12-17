@@ -340,6 +340,47 @@ impl Client {
         self.call(Method::PATCH, &path, Some(&SetPaused { paused }))
             .await
     }
+
+    pub async fn create_database(
+        &self,
+        create: &api::CreateDatabase,
+    ) -> Result<api::DeclaredDatabase, Error> {
+        self.call(Method::POST, api::DATABASES, Some(create)).await
+    }
+
+    pub async fn add_database(
+        &self,
+        database: &str,
+        add: &api::AddDatabase,
+    ) -> Result<api::DeclaredDatabase, Error> {
+        self.call(Method::POST, &api::database_nodes(database), Some(add))
+            .await
+    }
+
+    /// Pauses or resumes `database` on `node`, or on every Node that
+    /// declares it if none.
+    pub async fn pause_database(
+        &self,
+        database: &str,
+        node: Option<&str>,
+        paused: bool,
+    ) -> Result<(), Error> {
+        let path = match node {
+            Some(node) => api::database_node(database, node),
+            None => api::database(database),
+        };
+        self.call(Method::PATCH, &path, Some(&SetPaused { paused }))
+            .await
+    }
+
+    pub async fn remove_database(
+        &self,
+        database: &str,
+        node: &str,
+    ) -> Result<api::RemovedDatabase, Error> {
+        let path = api::database_node(database, node);
+        self.call(Method::DELETE, &path, None::<&()>).await
+    }
 }
 
 /// A `[node:]path` argument, split. A path on the daemon's Node, which
@@ -387,7 +428,8 @@ fn resolve_parents(path: &Path) -> PathBuf {
     resolved
 }
 
-/// `status` as text, one Item and its Replicas after another.
+/// `status` as text, one Item and its Replicas after another, then each
+/// Database.
 pub fn format_status(status: &Status) -> String {
     let mut out = String::new();
     if status.items.is_empty() {
@@ -533,6 +575,7 @@ pub fn format_status(status: &Status) -> String {
             out.push_str(&format!("    {}: {state}{retention}\n", shown.destination));
         }
     }
+    format_databases(status, &mut out);
     if !status.nodes.is_empty() {
         out.push_str("Nodes:\n");
     }
@@ -567,6 +610,123 @@ pub fn format_status(status: &Status) -> String {
         }
     }
     out
+}
+
+/// The answering Node's Databases: how each is placed, each pull, and the
+/// documents whose conflicts its applications haven't resolved.
+fn format_databases(status: &Status, out: &mut String) {
+    use api::{Placement, PullState};
+
+    /// Of the conflicted documents the API lists, how many to show.
+    const SHOWN: usize = 10;
+    let count = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    if !status.databases.is_empty() {
+        out.push_str("Databases:\n");
+    }
+    for database in &status.databases {
+        let paused = if database.paused { ", paused" } else { "" };
+        let Some(checked) = &database.checked else {
+            out.push_str(&format!(
+                "  {} ({}{paused}, not checked yet)\n",
+                database.name, database.id
+            ));
+            continue;
+        };
+        out.push_str(&format!(
+            "  {} ({}{paused}, as of {})\n",
+            database.name, database.id, checked.at
+        ));
+        match checked.placement {
+            Placement::Placed => {}
+            Placement::HoldsOther { id } => out.push_str(&format!(
+                "    not placed: {} holds Database {id}\n",
+                database.name
+            )),
+            Placement::Unmarked => out.push_str(&format!(
+                "    not placed: {} holds documents heighliner didn't place there\n",
+                database.name
+            )),
+            Placement::Unknown => out.push_str("    placement unknown\n"),
+        }
+        for pull in &checked.pulls {
+            let source = pull.source_name.as_deref().unwrap_or(pull.source.as_str());
+            let mut state = match pull.state {
+                state if state.caught_up() => "caught up".to_owned(),
+                PullState::Running {
+                    pending,
+                    write_failures,
+                } => {
+                    let mut state = match pending {
+                        Some(0) => "read every change".to_owned(),
+                        Some(pending) => {
+                            format!("running, {} to read", count(pending, "change", "changes"))
+                        }
+                        None => "running, progress unknown".to_owned(),
+                    };
+                    if write_failures > 0 {
+                        let failed = count(write_failures, "document", "documents");
+                        state.push_str(&format!(
+                            "; {failed} couldn't be written since the pull began"
+                        ));
+                    }
+                    state
+                }
+                PullState::Paused => "paused".to_owned(),
+                PullState::Missing => "no job".to_owned(),
+                PullState::Starting => "starting".to_owned(),
+                PullState::Retrying { errors: 0 } => "failing".to_owned(),
+                PullState::Retrying { errors } => {
+                    format!("failing, {} in a row", count(errors, "error", "errors"))
+                }
+                PullState::Stopped => "stopped by CouchDB".to_owned(),
+                PullState::Unknown => "unknown".to_owned(),
+            };
+            if status.departed(&pull.source) {
+                state.push_str(", source departed");
+            } else if status.offline(&pull.source) {
+                state.push_str(", source offline");
+            }
+            out.push_str(&format!("    from {source}: {state}\n"));
+        }
+        let Some(conflicts) = &checked.conflicts else {
+            out.push_str("    conflicts unknown\n");
+            continue;
+        };
+        if conflicts.count == 0 {
+            continue;
+        }
+        let total = u64::try_from(conflicts.count).unwrap_or(u64::MAX);
+        out.push_str(&format!(
+            "    {} with conflicts:\n",
+            count(total, "document", "documents")
+        ));
+        for doc in conflicts.documents.iter().take(SHOWN) {
+            out.push_str(&format!(
+                "      {} ({} revisions, since {})\n",
+                quoted(&doc.id),
+                doc.revisions,
+                doc.first_seen
+            ));
+        }
+        let more = conflicts
+            .count
+            .saturating_sub(conflicts.documents.len().min(SHOWN));
+        if more > 0 {
+            out.push_str(&format!("      and {more} more\n"));
+        }
+    }
+}
+
+/// `text` from any Node's writes, quoted unless it is plain, so that it
+/// can't break or reorder the line it is printed in.
+fn quoted(text: &str) -> String {
+    // Debug escapes control, format (such as bidi) and other unprintable
+    // characters, and quotes.
+    let escaped = format!("{text:?}");
+    let plain = !text.is_empty()
+        && !text.contains(char::is_whitespace)
+        && escaped[1..escaped.len() - 1] == *text;
+    if plain { text.to_owned() } else { escaped }
 }
 
 /// The Fleet's Peripherals as text: each one's Nodes and its state there,

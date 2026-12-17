@@ -1191,14 +1191,13 @@ mod tests {
             .restic(&on_disk, &["dump", "latest", &notes_dump])
             .await
             .unwrap();
-        let dumped = String::from_utf8(output.stdout).unwrap();
-        let mut lines: Vec<&str> = dumped.lines().collect();
-        let end: serde_json::Value = serde_json::from_str(lines.pop().unwrap()).unwrap();
-        let header: serde_json::Value = serde_json::from_str(lines.remove(0)).unwrap();
-        assert_eq!(header["database"], notes_id.to_string());
-        assert_eq!(end, serde_json::json!({"end": true, "revisions": 3}));
+        let mut dumped = dump::Reader::new(&output.stdout[..]).unwrap();
+        let leaves: Vec<_> = dumped.by_ref().collect::<Result<_, _>>().unwrap();
+        assert_eq!(dumped.header.database, notes_id);
+        let leaves: Vec<&str> = leaves.iter().map(|leaf| leaf.get()).collect();
+        assert_eq!(leaves.len(), 3);
         couch.send(Method::PUT, "/restored", "").await;
-        let body = format!(r#"{{"new_edits":false,"docs":[{}]}}"#, lines.join(","));
+        let body = format!(r#"{{"new_edits":false,"docs":[{}]}}"#, leaves.join(","));
         couch
             .send(Method::POST, "/restored/_bulk_docs", &body)
             .await;

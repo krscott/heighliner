@@ -1,12 +1,17 @@
 //! Dumps of a Backup's Databases from the local CouchDB, which its
 //! snapshots take: CouchDB's own files are private to it, and hold every
-//! Database, its replication jobs and its accounts. The README's Backups
-//! section gives the dump format and what a dump holds.
+//! Database, its replication jobs and its accounts. A [`Reader`] checks a
+//! dump as it reads it back. The README's Backups section gives the dump
+//! format and what a dump holds.
 
 use std::collections::HashSet;
+use std::io::{BufRead, Read};
+use std::num::NonZeroU64;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 use crate::couchdb::{Client, Error};
@@ -190,6 +195,165 @@ impl Out<'_> {
             .await
             .map_err(|error| format!("can't write {}: {error}", self.path.display()))
     }
+}
+
+/// The longest line a dump has. The writer's are no longer than one
+/// response from CouchDB, and dumps already taken have to stay readable, so
+/// this is never made shorter.
+const LINE: usize = 64 * 1024 * 1024;
+const _: () = assert!(crate::http::MAX_BODY <= LINE);
+
+/// What a dump's first line says, after its format.
+#[derive(Debug, PartialEq, Deserialize)]
+pub struct Header {
+    /// The Database dumped.
+    pub database: DatabaseId,
+    /// The local name it was dumped from.
+    pub name: DatabaseName,
+    /// The Database's `_revs_limit`.
+    pub revs_limit: NonZeroU64,
+}
+
+/// What every revision in a dump has, as `_bulk_get?revs=true` gives it.
+#[derive(Deserialize)]
+struct Revision<'a> {
+    _id: String,
+    _rev: String,
+    /// Its history, which CouchDB checks as it takes it back.
+    #[serde(borrow, rename = "_revisions")]
+    history: &'a RawValue,
+}
+
+/// A dump's last line. A revision always has an `_id`, so isn't one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct End {
+    end: bool,
+    revisions: u64,
+}
+
+/// Reads a dump's revisions, each as the raw JSON it holds, after its
+/// header. It fails at the first line that isn't as the format says, or if
+/// the dump was cut short, its end doesn't count the revisions before it,
+/// or anything follows its end. Its errors name lines, never what one
+/// holds. A line at a time is held, at most 64 MiB long.
+pub struct Reader<R> {
+    pub header: Header,
+    input: R,
+    revisions: u64,
+    done: bool,
+}
+
+impl<R: BufRead> Reader<R> {
+    /// Reads `input`'s header.
+    pub fn new(mut input: R) -> Result<Self, String> {
+        let line = read_line(&mut input, 1)?.ok_or("it's empty")?;
+        let header = header(&line).map_err(|error| format!("line 1 {error}"))?;
+        Ok(Self {
+            header,
+            input,
+            revisions: 0,
+            done: false,
+        })
+    }
+
+    /// The next revision, or none once the end is read.
+    fn revision(&mut self) -> Result<Option<Box<RawValue>>, String> {
+        // After the header and each revision so far.
+        let number = self.revisions + 2;
+        let line = read_line(&mut self.input, number)?.ok_or_else(|| {
+            format!("it was cut short: line {number} should be a revision or its end")
+        })?;
+        if let Some(End {
+            end: true,
+            revisions,
+        }) = object(&line)
+        {
+            if revisions != self.revisions {
+                return Err(format!(
+                    "its end counts {revisions} revisions, but {} come before it",
+                    self.revisions
+                ));
+            }
+            let rest = (self.input.fill_buf())
+                .map_err(|error| format!("can't read line {}: {error}", number + 1))?;
+            if !rest.is_empty() {
+                return Err(format!("line {} follows its end", number + 1));
+            }
+            return Ok(None);
+        }
+        let revision =
+            RawValue::from_string(line).map_err(|_| format!("line {number} isn't JSON"))?;
+        if !object::<Revision>(revision.get()).is_some_and(|r| r.history.get().starts_with('{')) {
+            return Err(format!("line {number} isn't a document revision"));
+        }
+        self.revisions += 1;
+        Ok(Some(revision))
+    }
+}
+
+impl<R: BufRead> Iterator for Reader<R> {
+    type Item = Result<Box<RawValue>, String>;
+
+    /// The next revision, or after the end or an error, none.
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let revision = self.revision().transpose();
+        self.done = !matches!(revision, Some(Ok(_)));
+        revision
+    }
+}
+
+/// Line `number` of `input`, without its line break, or none at its end.
+fn read_line(input: &mut impl BufRead, number: u64) -> Result<Option<String>, String> {
+    let mut line = Vec::new();
+    // As much as a line holds, and its line break.
+    (input.by_ref().take(LINE as u64 + 1))
+        .read_until(b'\n', &mut line)
+        .map_err(|error| format!("can't read line {number}: {error}"))?;
+    match line.pop() {
+        None => Ok(None),
+        Some(b'\n') => String::from_utf8(line)
+            .map(Some)
+            .map_err(|_| format!("line {number} isn't JSON")),
+        Some(_) if line.len() == LINE => Err(format!(
+            "line {number} is over {} MiB, longer than a dump's lines",
+            LINE / 1024 / 1024
+        )),
+        Some(_) => Err(format!("it was cut short in line {number}")),
+    }
+}
+
+/// `T`, if `json` is an object that holds one: serde would also take an
+/// array of its fields' values.
+fn object<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {
+    match json.trim_start().starts_with('{') {
+        true => serde_json::from_str(json).ok(),
+        false => None,
+    }
+}
+
+/// The header a dump's first line, `line`, holds. Its errors don't say
+/// what the line holds, which may be anything.
+fn header(line: &str) -> Result<Header, String> {
+    #[derive(Deserialize)]
+    struct Format {
+        format: String,
+    }
+    match object(line) {
+        Some(Format { format }) if format == FORMAT => {}
+        Some(_) => {
+            return Err(format!(
+                "is in a format other than {FORMAT}, which this version can't read"
+            ));
+        }
+        None => return Err(format!("isn't a {FORMAT} header")),
+    }
+    object(line).ok_or_else(|| {
+        "doesn't give the Database's UUID, a valid local name and a positive revs_limit".to_owned()
+    })
 }
 
 #[cfg(test)]

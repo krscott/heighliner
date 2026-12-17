@@ -1193,8 +1193,7 @@ mod tests {
             .unwrap();
         let extracted = dir.path().join("notes.ndjson");
         fs::write(&extracted, &output.stdout).unwrap();
-        let target = dump::restore::target();
-        let restored = dump::restore::restore(&couch.client, &extracted, &target)
+        let restored = dump::restore::restore(&couch.client, &extracted)
             .await
             .unwrap();
         assert_eq!(
@@ -1209,7 +1208,7 @@ mod tests {
                 couch.send(Method::POST, &path, ids).await
             }
         };
-        let target = crate::http::percent_encode(&target);
+        let target = crate::http::percent_encode(&restored.target);
         assert_eq!(leaves(target).await, leaves("notes".into()).await);
 
         // Mixed with paths, both are taken.

@@ -60,11 +60,8 @@ async fn leaves(couch: &CouchDb, db: &str, ids: &[&str]) -> Vec<Value> {
 /// Restores the dump at `path` into a new database, as `db restore`
 /// does, and returns the database's name as a path segment.
 async fn restore(couch: &CouchDb, path: &Path) -> String {
-    let target = restore::target();
-    restore::restore(&couch.client, path, &target)
-        .await
-        .unwrap();
-    crate::http::percent_encode(&target)
+    let restored = restore::restore(&couch.client, path).await.unwrap();
+    crate::http::percent_encode(&restored.target)
 }
 
 fn ids(leaves: &[Box<RawValue>]) -> Vec<String> {
@@ -557,25 +554,22 @@ async fn restores_a_stale_dump_apart_from_the_live_database() {
     let dump = std::fs::read(&path).unwrap();
     let cut = dir.path().join("cut.ndjson");
     std::fs::write(&cut, &dump[..dump.len() - 1]).unwrap();
-    let target = restore::target();
-    let refused = restore::restore(&couch.client, &cut, &target).await.err();
+    let refused = restore::restore(&couch.client, &cut).await.err();
     assert_eq!(refused.as_deref(), Some("it was cut short in line 4"));
-    let refused = restore::restore(&couch.client, &path, "notes").await.err();
+    let into_notes = restore::restore_into(&couch.client, &path, "notes".into());
     let exists = "the local CouchDB already has a database notes";
-    assert_eq!(refused.as_deref(), Some(exists));
-    // Nor is one in a pipe, which can't be read again to load it.
-    let (piped, mut writer) = std::io::pipe().unwrap();
-    std::io::Write::write_all(&mut writer, &dump).unwrap();
-    drop(writer);
-    let piped = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&piped));
-    let refused = restore::restore(&couch.client, Path::new(&piped), &target).await;
-    let refused = refused.err().unwrap();
-    assert!(refused.starts_with("it must be a file"), "{refused}");
+    assert_eq!(into_notes.await.err().as_deref(), Some(exists));
+    // Nor is a FIFO, which can't be read more than once, waited on.
+    let fifo = dir.path().join("fifo");
+    rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
+    let refused = restore::restore(&couch.client, &fifo);
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(5), refused);
+    let not_file = "it must be a regular file, which is read more than once";
+    assert_eq!(refused.await.unwrap().err().as_deref(), Some(not_file));
     assert_eq!(couch.text("/_all_dbs").await, databases);
 
-    let restored = restore::restore(&couch.client, &path, &target)
-        .await
-        .unwrap();
+    let restored = restore::restore(&couch.client, &path).await.unwrap();
+    let target = restored.target;
     assert_eq!((restored.header.database, restored.revisions), (notes, 2));
     assert!(
         DatabaseName::new(target.clone()).is_err(),
@@ -604,7 +598,8 @@ async fn restores_a_stale_dump_apart_from_the_live_database() {
         jobs.iter().all(|job| job.starts_with("_design/")),
         "{jobs:?}"
     );
-    let refused = restore::restore(&couch.client, &path, &target).await.err();
+    let again = restore::restore_into(&couch.client, &path, target.clone());
+    let refused = again.await.err();
     let exists = format!("the local CouchDB already has a database {target}");
     assert_eq!(refused, Some(exists));
 }
@@ -663,8 +658,8 @@ async fn restores_design_documents_last_and_says_what_couchdb_refused() {
         revision("_design/bad", "1-d", r#","views":{}"#),
     ];
     dump_of(&path, &revisions);
-    let target = restore::target();
-    let error = restore::restore(&couch.client, &path, &target)
+    let target = "heighliner-restore$refused";
+    let error = restore::restore_into(&couch.client, &path, target.into())
         .await
         .err()
         .unwrap();
@@ -672,10 +667,10 @@ async fn restores_design_documents_last_and_says_what_couchdb_refused() {
         error,
         format!(
             "the local CouchDB didn't take 1 of its 3 revisions, the first on line 2: invalid_design_doc. The new database {} holds only part of the dump, if any: read what it holds or delete it, as the README's Restoring a Database says",
-            restore::url(&target)
+            restore::url(target)
         )
     );
-    assert!(held(&crate::http::percent_encode(&target), &["b"]).await);
+    assert!(held(&crate::http::percent_encode(target), &["b"]).await);
 }
 
 #[test]

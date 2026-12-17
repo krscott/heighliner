@@ -230,17 +230,43 @@ struct Revision<'a> {
 struct History<'a> {
     #[serde(borrow)]
     start: &'a RawValue,
-    ids: Vec<String>,
+    ids: Newest,
+}
+
+/// The newest of a history's IDs. The others are passed over unkept: a
+/// history may hold many.
+struct Newest(String);
+
+impl<'de> Deserialize<'de> for Newest {
+    fn deserialize<D: serde::Deserializer<'de>>(ids: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Newest;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of revision IDs")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut ids: A,
+            ) -> Result<Newest, A::Error> {
+                let newest = (ids.next_element()?)
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                while ids.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(Newest(newest))
+            }
+        }
+        ids.deserialize_seq(Visitor)
+    }
 }
 
 impl Revision<'_> {
     /// Whether its history ends in it. Given one that ends in another
     /// revision, CouchDB saves that one instead, and says nothing.
     fn whole(&self) -> bool {
-        object::<History>(self.history.get()).is_some_and(|History { start, ids }| {
-            ids.first()
-                .is_some_and(|id| self._rev == format!("{}-{id}", start.get()))
-        })
+        object::<History>(self.history.get())
+            .is_some_and(|History { start, ids }| self._rev == format!("{}-{}", start.get(), ids.0))
     }
 }
 

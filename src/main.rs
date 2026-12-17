@@ -423,11 +423,10 @@ async fn restore_dump(dump: &Path) -> Result<(), String> {
             "{error}; run db restore through systemd-run, as the README's Restoring a Database says"
         )
     })?;
-    let target = restore::target();
-    let restored = restore::restore(&couchdb, dump, &target)
+    let restored = restore::restore(&couchdb, dump)
         .await
         .map_err(|error| format!("can't restore {}: {error}", dump.display()))?;
-    let header = restored.header;
+    let (header, target) = (restored.header, restored.target);
     println!(
         "Restored {} revisions of Database {}, dumped from {}, into the new local CouchDB database {target}, at {}. Only the local CouchDB's administrators can read it, and it isn't replicated or backed up.",
         restored.revisions,

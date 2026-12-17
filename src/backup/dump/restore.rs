@@ -4,8 +4,8 @@
 //! can read it.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{BufReader, Seek};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use hyper::Method;
@@ -21,14 +21,15 @@ use crate::http::percent_encode;
 const BATCH_BYTES: usize = 16 * 1024 * 1024;
 const BATCH: usize = 1000;
 
-/// What [`restore`] loaded.
+/// What [`restore`] loaded, and the new database it loaded it into.
 pub struct Restored {
     pub header: Header,
     pub revisions: u64,
+    pub target: String,
 }
 
 /// A new database name, which `$` keeps from being a Database's local name.
-pub fn target() -> String {
+fn target() -> String {
     let at = Timestamp::now().to_string().to_lowercase().replace(':', "");
     let mut random = [0; 4];
     openssl::rand::rand_bytes(&mut random).expect("OpenSSL has randomness");
@@ -45,16 +46,35 @@ pub fn url(target: &str) -> String {
     )
 }
 
-/// Loads the dump at `path` into the new database `target`. It reads the
-/// whole dump before making `target`, and fails if `target` exists. Its
-/// errors say whether `target` was made, holding only part of the dump.
-pub async fn restore(couchdb: &Client, path: &Path, target: &str) -> Result<Restored, String> {
-    let mut file = File::open(path).map_err(|error| format!("can't read it: {error}"))?;
-    file.rewind()
-        .map_err(|error| format!("it must be a file, which is read more than once: {error}"))?;
+/// Loads the dump at `path` into a new database, named as [`target`]
+/// names one. It reads the whole dump before making the database. Its
+/// errors say whether the database was made, holding only part of the dump.
+pub async fn restore(couchdb: &Client, path: &Path) -> Result<Restored, String> {
+    restore_into(couchdb, path, target()).await
+}
+
+/// [`restore`] into the new database `target`, failing if it exists.
+pub(super) async fn restore_into(
+    couchdb: &Client,
+    path: &Path,
+    target: String,
+) -> Result<Restored, String> {
+    // Without a writer, opening a FIFO would wait for one.
+    let nonblocking = rustix::fs::OFlags::NONBLOCK.bits() as i32;
+    let mut file = (std::fs::OpenOptions::new().read(true))
+        .custom_flags(nonblocking)
+        .open(path)
+        .map_err(|error| format!("can't read it: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("can't read it: {error}"))?;
+    if !metadata.is_file() {
+        return Err("it must be a regular file, which is read more than once".into());
+    }
     let mut reader = Reader::new(BufReader::new(&file))?;
     let revisions = reader.by_ref().try_fold(0, |n, r| r.map(|_| n + 1))?;
     let header = reader.header;
+    let target = target.as_str();
     let db = format!("/{}", percent_encode(target));
     let error = |error: crate::couchdb::Error| error.to_string();
     match couchdb.create_database(target).await.map_err(error)? {
@@ -126,7 +146,11 @@ pub async fn restore(couchdb: &Client, path: &Path, target: &str) -> Result<Rest
             refused.count
         )));
     }
-    Ok(Restored { header, revisions })
+    Ok(Restored {
+        header,
+        revisions,
+        target: target.to_owned(),
+    })
 }
 
 /// Revisions to load at once: the request so far, and each revision's

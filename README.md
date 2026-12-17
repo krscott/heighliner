@@ -678,17 +678,17 @@ rm "$dump"
 ```
 
 It reads the whole dump first, and makes nothing if it's cut short or isn't a
-dump, or is a pipe, which it can't read more than once. Then it makes a database
-named `heighliner-restore$<time>-<random>`, which no Database can be declared
-under, so the daemon never replicates it, backs it up or lets a Database Client
-reach it, and only the local CouchDB's administrators can read it. It loads
-every revision as it was dumped, with as much of its history as the dump's
-`_revs_limit` keeps, and design documents last, so that their validation doesn't
-refuse the others. It prints the database's URL, and fails if the local CouchDB
-doesn't then hold every revision, naming the first line it didn't take; the new
-database then holds only part of the dump. Read it, keeping the password out of
-command lines, and once done delete it the same way, with `-X DELETE` on its
-URL:
+dump, or isn't a regular file, which it reads more than once. Then it makes a
+database named `heighliner-restore$<time>-<random>`, which no Database can be
+declared under, so the daemon never replicates it, backs it up or lets a
+Database Client reach it, and only the local CouchDB's administrators can read
+it. It loads every revision as it was dumped, with as much of its history as the
+dump's `_revs_limit` keeps, and design documents last, so that their validation
+doesn't refuse the others. It prints the database's URL, and fails if the local
+CouchDB doesn't then hold every revision, naming the first line it didn't take;
+the new database then holds only part of the dump. Read it, keeping the password
+out of command lines, and once done delete it the same way, with `-X DELETE` on
+its URL:
 
 ```sh
 sudo sh -c '(printf "user = heighliner:"; cat /var/lib/heighliner-couchdb-password/password) |

@@ -233,8 +233,8 @@ struct History<'a> {
     ids: Newest,
 }
 
-/// The newest of a history's IDs. The others are passed over unkept: a
-/// history may hold many.
+/// The newest of a history's IDs. The others are checked one at a time,
+/// and not kept: a history may hold many.
 struct Newest(String);
 
 impl<'de> Deserialize<'de> for Newest {
@@ -253,7 +253,7 @@ impl<'de> Deserialize<'de> for Newest {
             ) -> Result<Newest, A::Error> {
                 let newest = (ids.next_element()?)
                     .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                while ids.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                while ids.next_element::<String>()?.is_some() {}
                 Ok(Newest(newest))
             }
         }

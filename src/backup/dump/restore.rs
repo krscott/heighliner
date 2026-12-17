@@ -46,8 +46,8 @@ pub fn url(target: &str) -> String {
     )
 }
 
-/// Loads the dump at `path` into a new database, named as [`target`]
-/// names one. It reads the whole dump before making the database. Its
+/// Loads the dump at `path` into a new database, with a name no Database
+/// can be declared under. It reads the whole dump before making it. Its
 /// errors say whether the database was made, holding only part of the dump.
 pub async fn restore(couchdb: &Client, path: &Path) -> Result<Restored, String> {
     restore_into(couchdb, path, target()).await

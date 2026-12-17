@@ -436,6 +436,12 @@ async fn reads_only_a_whole_dump() {
     // CouchDB would save the revision its history ends in instead.
     let other_rev = leaf(|leaf| leaf["_rev"] = json!("2-hunter2"));
     let no_history = leaf(|leaf| leaf["_revisions"]["ids"] = json!([]));
+    let numbered = leaf(|leaf| {
+        leaf["_revisions"]["ids"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(1))
+    });
     let not_revision = "line 2 isn't a document revision";
     let corrupt = [
         (
@@ -452,6 +458,7 @@ async fn reads_only_a_whole_dump() {
         (with(1, Some(&listed_history)), not_revision),
         (with(1, Some(&other_rev)), not_revision),
         (with(1, Some(&no_history)), not_revision),
+        (with(1, Some(&numbered)), not_revision),
         // serde would take an array of a struct's values for the struct.
         (
             with(1, Some(r#"["a","1-a",{"start":1,"ids":["a"]}]"#)),

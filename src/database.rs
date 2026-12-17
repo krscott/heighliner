@@ -14,6 +14,13 @@ use crate::model::InvalidValue;
 #[serde(try_from = "String", into = "String")]
 pub struct DatabaseId(Uuid);
 
+impl DatabaseId {
+    /// A new Database's identity.
+    pub fn generate() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
 impl TryFrom<String> for DatabaseId {
     type Error = InvalidValue;
 
@@ -109,6 +116,18 @@ pub struct DatabaseDeclaration {
     pub id: DatabaseId,
     /// Pauses replication only. The local Database remains writable.
     pub paused: bool,
+}
+
+/// A change to one Database Declaration in a Node's config file, which
+/// names the Database by its UUID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", content = "with", rename_all = "kebab-case")]
+pub enum DatabaseChange {
+    /// Declares it under this local name, not paused.
+    Add(DatabaseName),
+    Pause(bool),
+    /// Removes the declaration. The local Database keeps its documents.
+    Remove,
 }
 
 /// Validate a Node's declarations together, whether from TOML or its record.

@@ -3,10 +3,11 @@
 //! Daemons pull each other's records, and the states of each other's
 //! Replicas, ask each other for their Peripherals and to act on them
 //! (ADR-0006) and for their TVs (ADR-0009), and send edits of a Node's
-//! Replicas to that Node (ADR-0008). `GET /node/hello` says which major
-//! version of the protocol a Node speaks; every version keeps its
-//! `protocol` and `heighliner` fields. Every other route sits under
-//! `/node/v<major>/`, and Nodes whose majors differ don't exchange records.
+//! Replicas and Database Declarations to that Node (ADR-0008, ADR-0012).
+//! `GET /node/hello` says which major version of the protocol a Node
+//! speaks; every version keeps its `protocol` and `heighliner` fields.
+//! Every other route sits under `/node/v<major>/`, and Nodes whose majors
+//! differ don't exchange records.
 //!
 //! The routes are served through [`crate::auth::serve`], so only the
 //! owner's devices can use them.
@@ -33,6 +34,8 @@ use crate::api::Refused;
 use crate::backup::BackupStates;
 use crate::bluetooth::{Address, Paired};
 use crate::config::{Change, ConfigDb};
+use crate::config_file::Edits;
+use crate::database::{DatabaseChange, DatabaseId};
 use crate::hlc::Timestamp;
 use crate::http::{self, BoxError};
 use crate::model::{ItemId, NodeId, ReplicaState};
@@ -80,6 +83,17 @@ pub const REPLICAS_PATH: &str = "/node/v1/replicas";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicaEdits {
     pub edits: Vec<(ItemId, Change)>,
+}
+
+/// POST [`DatabaseEdits`] to have the answering Node make them to the
+/// Database Declarations its config file declares (ADR-0012).
+pub const DATABASE_DECLARATIONS_PATH: &str = "/node/v1/database-declarations";
+
+/// Changes to some of the answering Node's Database Declarations, each
+/// naming its Database by UUID, made all or none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseEdits {
+    pub edits: Vec<(DatabaseId, DatabaseChange)>,
 }
 
 /// GET: the answering Node's Peripherals, as [`NodePeripherals`].
@@ -352,15 +366,23 @@ pub async fn tvs(addr: SocketAddr, timeout: Duration) -> Result<NodeTvs, Error> 
     get_json(addr, TVS_PATH, timeout).await
 }
 
-/// Has the Node at `addr` make `edits` to its Replicas. A Node whose
-/// heighliner is older than config files answers [`Error::Status`] with
-/// 404.
-pub async fn edit_replicas(
-    addr: SocketAddr,
-    edits: &ReplicaEdits,
-    timeout: Duration,
-) -> Result<(), Error> {
-    post_json(addr, REPLICAS_PATH, edits, timeout).await
+/// Has the Node at `addr` make `edits` in its config file. A Node whose
+/// heighliner is too old to take them answers [`Error::Status`] with 404.
+pub async fn edit(addr: SocketAddr, edits: &Edits, timeout: Duration) -> Result<(), Error> {
+    match edits {
+        Edits::Replicas(edits) => {
+            let edits = ReplicaEdits {
+                edits: edits.clone(),
+            };
+            post_json(addr, REPLICAS_PATH, &edits, timeout).await
+        }
+        Edits::Databases(edits) => {
+            let edits = DatabaseEdits {
+                edits: edits.clone(),
+            };
+            post_json(addr, DATABASE_DECLARATIONS_PATH, &edits, timeout).await
+        }
+    }
 }
 
 /// Sends `body` as JSON in a POST for `path` to the Node at `addr`, and
@@ -407,6 +429,10 @@ mod tests {
         assert_eq!(RECORDS_PATH, format!("/node/v{MAJOR}/records"));
         assert_eq!(PERIPHERALS_PATH, format!("/node/v{MAJOR}/peripherals"));
         assert_eq!(REPLICAS_PATH, format!("/node/v{MAJOR}/replicas"));
+        assert_eq!(
+            DATABASE_DECLARATIONS_PATH,
+            format!("/node/v{MAJOR}/database-declarations")
+        );
     }
 
     #[test]

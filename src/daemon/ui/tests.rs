@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::config::{Change, ConfigDb};
+use crate::config_file::Edits;
 use crate::daemon::Daemon;
 use crate::input::{RemoteInput, VirtualInput};
 use crate::model::{AbsPath, Direction, Replica, Role};
@@ -25,7 +26,7 @@ fn track(daemon: &Daemon<Fake>, name: &str) {
     replica.adopt = true;
     daemon
         .api()
-        .edit_for_another(&[(ITEM, Change::Add(replica))])
+        .edit_for_another(&Edits::Replicas(vec![(ITEM, Change::Add(replica))]))
         .unwrap();
 }
 
@@ -664,7 +665,7 @@ async fn data_problems_are_the_data_apps_alerts() {
     let replica = Replica::new(AbsPath::new("/srv/docs").unwrap(), "docs", Role::Mirror);
     daemon
         .api()
-        .edit_for_another(&[(ITEM, Change::Add(replica))])
+        .edit_for_another(&Edits::Replicas(vec![(ITEM, Change::Add(replica))]))
         .unwrap();
     let alert = format!("<a href=\"/items\">no replica of item {ITEM} sends changes</a>");
     for path in ["/", ITEMS] {

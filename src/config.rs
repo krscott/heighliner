@@ -338,6 +338,16 @@ impl Config {
             .next()
     }
 
+    /// The local name most Nodes give Database `id`, if any declares it.
+    pub fn database_name(&self, id: DatabaseId) -> Option<&DatabaseName> {
+        let names = self.databases.values().flatten();
+        most_common(
+            names
+                .filter(|(_, declared)| declared.id == id)
+                .map(|(name, _)| name),
+        )
+    }
+
     /// Whether `node` has Database Declarations that can't be read, so
     /// which Databases it takes part in is unknown.
     pub fn has_unreadable_databases(&self, node: &NodeId) -> bool {

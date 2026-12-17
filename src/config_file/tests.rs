@@ -12,7 +12,16 @@ fn file(path: &Path) -> ConfigFile {
 /// Edits the file as it is now.
 fn edit(config: &ConfigFile, edits: &[(ItemId, Change)]) -> Result<Declared, Error> {
     let text = config.read()?.expect("the file exists");
-    config.edit(&text, edits)
+    config.edit(&text, &Edits::Replicas(edits.to_vec()))
+}
+
+/// Edits the file's Database Declarations as it is now.
+fn edit_databases(
+    config: &ConfigFile,
+    edits: &[(DatabaseId, DatabaseChange)],
+) -> Result<Declared, Error> {
+    let text = config.read()?.expect("the file exists");
+    config.edit(&text, &Edits::Databases(edits.to_vec()))
 }
 
 fn peer(path: &str) -> Replica {
@@ -613,4 +622,201 @@ fn the_default_directory_is_made_private() {
     }
     // And is left as it is if it's there.
     make_default_dir(&dir.path().join("config/heighliner")).unwrap();
+}
+
+const BRAIN: &str = "dd7d9254-577f-44a8-a71c-2b25ec016a71";
+const NOTES: &str = "c174f5fb-bb79-4b9e-aece-f37ab5b866ba";
+
+fn db_id(id: &str) -> DatabaseId {
+    id.parse().unwrap()
+}
+
+fn db_name(name: &str) -> DatabaseName {
+    DatabaseName::new(name).unwrap()
+}
+
+#[test]
+fn database_edits_keep_comments_order_and_other_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let original = format!(
+        r#"# What this Node holds.
+
+[replicas.{ITEM}]
+name = "docs"
+path = "/srv/docs"
+role = "peer"
+
+# Shared with the laptop.
+[databases.brain]
+id = "{BRAIN}" # made on the desktop
+paused = false # until it's caught up
+
+[tvs.den]
+address = "192.168.1.50"
+
+[links]
+Jellyfin = "http://media:8096"
+"#
+    );
+    fs::write(&path, &original).unwrap();
+    let config = file(&path);
+
+    let declared = edit_databases(
+        &config,
+        &[
+            (db_id(NOTES), DatabaseChange::Add(db_name("notes"))),
+            (db_id(BRAIN), DatabaseChange::Pause(true)),
+        ],
+    )
+    .unwrap();
+    assert!(declared.databases[&db_name("brain")].paused);
+    assert_eq!(declared.databases[&db_name("notes")].id, db_id(NOTES));
+    assert_eq!(declared.tvs.len(), 1);
+    assert_eq!(declared.links.len(), 1);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains(&format!(
+            "# Shared with the laptop.\n[databases.brain]\nid = \"{BRAIN}\" # made on the desktop\npaused = true # until it's caught up\n"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("[databases.notes]\nid = \"{NOTES}\"\n")),
+        "{text}"
+    );
+    assert_eq!(config.parse(&text).unwrap(), declared);
+
+    edit_databases(
+        &config,
+        &[
+            (db_id(BRAIN), DatabaseChange::Pause(false)),
+            (db_id(NOTES), DatabaseChange::Remove),
+        ],
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn the_first_database_keeps_the_files_comments_above_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "# What this Node holds.\n").unwrap();
+    let config = file(&path);
+    edit_databases(
+        &config,
+        &[(db_id(BRAIN), DatabaseChange::Add(db_name("brain")))],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("# What this Node holds.\n\n[databases.brain]\nid = \"{BRAIN}\"\n")
+    );
+    // Resuming what isn't paused leaves the file as it was.
+    edit_databases(&config, &[(db_id(BRAIN), DatabaseChange::Pause(false))]).unwrap();
+    edit_databases(&config, &[(db_id(BRAIN), DatabaseChange::Remove)]).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "# What this Node holds.\n"
+    );
+}
+
+#[test]
+fn inline_database_declarations_can_be_edited() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        format!("databases = {{ brain = {{ id = \"{BRAIN}\" }} }}\n"),
+    )
+    .unwrap();
+    let config = file(&path);
+    let declared = edit_databases(
+        &config,
+        &[
+            (db_id(BRAIN), DatabaseChange::Pause(true)),
+            (db_id(NOTES), DatabaseChange::Add(db_name("notes"))),
+        ],
+    )
+    .unwrap();
+    assert!(declared.databases[&db_name("brain")].paused);
+    let declared = edit_databases(&config, &[(db_id(BRAIN), DatabaseChange::Remove)]).unwrap();
+    assert_eq!(
+        declared.databases.keys().collect::<Vec<_>>(),
+        [&db_name("notes")]
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(config.parse(&text).unwrap(), declared);
+}
+
+#[test]
+fn a_database_edit_that_doesnt_fit_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, format!("[databases.brain]\nid = \"{BRAIN}\"\n")).unwrap();
+    let config = file(&path);
+    let before = fs::read_to_string(&path).unwrap();
+
+    // Neither the UUID under another name, nor the name for another UUID.
+    let error = edit_databases(
+        &config,
+        &[(db_id(BRAIN), DatabaseChange::Add(db_name("notes")))],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, Error::DatabaseDeclared { id, name } if *id == db_id(BRAIN) && name.as_str() == "brain"),
+        "{error}"
+    );
+    let error = edit_databases(
+        &config,
+        &[
+            (db_id(NOTES), DatabaseChange::Add(db_name("notes"))),
+            (
+                db_id(ITEM.to_string().as_str()),
+                DatabaseChange::Add(db_name("brain")),
+            ),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, Error::NameTaken { name, id } if name.as_str() == "brain" && *id == db_id(BRAIN)),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("choose another local name"),
+        "{error}"
+    );
+    for change in [DatabaseChange::Pause(true), DatabaseChange::Remove] {
+        let error = edit_databases(&config, &[(db_id(NOTES), change)]).unwrap_err();
+        assert!(
+            matches!(error, Error::DatabaseUndeclared(id) if id == db_id(NOTES)),
+            "{error}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+}
+
+#[test]
+fn a_database_added_to_a_written_section_leaves_the_files_end_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = file(&path);
+    for original in [
+        "databases = {}\n# The end.\n".to_owned(),
+        format!(
+            "[databases]\n\n[replicas.{ITEM}]\nname = \"docs\"\npath = \"/srv/docs\"\nrole = \"peer\"\n# The end.\n"
+        ),
+    ] {
+        fs::write(&path, &original).unwrap();
+        edit_databases(
+            &config,
+            &[(db_id(BRAIN), DatabaseChange::Add(db_name("brain")))],
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("# The end.\n"), "{text}");
+        edit_databases(&config, &[(db_id(BRAIN), DatabaseChange::Remove)]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
 }

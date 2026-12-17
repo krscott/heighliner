@@ -14,20 +14,22 @@ use tokio::sync::Notify;
 use super::conflicts::{ActionError, Conflicts};
 use super::{Changes, Declarations, Remote, Replicas, StateFile, signal};
 use crate::api::{
-    self, AddReplica, BackupStatus, Conflict, DestinationStatus, ItemStatus, NodeStatus, Reach,
-    Refused, ReplicaStatus, Replication, Resolve, SetPaused, Status, Subject, Track, Tracked,
+    self, AddDatabase, AddReplica, BackupStatus, Conflict, CreateDatabase, DeclaredDatabase,
+    DestinationStatus, ItemStatus, NodeStatus, Reach, Refused, RemovedDatabase, ReplicaStatus,
+    Replication, Resolve, SetPaused, Status, Subject, Track, Tracked,
 };
 use crate::backup::{BackupStates, Backups};
 use crate::bluetooth::Bluetooth;
 use crate::config::{
     BACKUP_KIND, Change, Config, ConfigDb, Edit, EditError, Problem, REPLICA_KIND,
 };
-use crate::config_file;
+use crate::config_file::{self, Edits};
 use crate::daemon::placement::health::Health;
+use crate::database::{DatabaseChange, DatabaseDeclaration, DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
 use crate::input::RemoteInput;
 use crate::model::{AbsPath, ExcludePattern, ItemId, NodeId, Replica, ReplicaState, Role};
-use crate::protocol::{self, NodeState, NodeStates, ReplicaEdits};
+use crate::protocol::{self, DatabaseEdits, NodeState, NodeStates, ReplicaEdits};
 use crate::syncthing::conflicts::DataConflict;
 use crate::tailscale::{self, LocalApi, Tailnet};
 use crate::tv::Tvs;
@@ -100,12 +102,29 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
             "/api/v1/items/{item}/replicas/{node}",
             patch(pause_replica::<T>).delete(remove_replica::<T>),
         )
+        .route(api::DATABASES, post(create_database::<T>))
+        .route(
+            "/api/v1/databases/{database}",
+            patch(pause_database_everywhere::<T>),
+        )
+        .route(
+            "/api/v1/databases/{database}/nodes",
+            post(add_database::<T>),
+        )
+        .route(
+            "/api/v1/databases/{database}/nodes/{node}",
+            patch(pause_database::<T>).delete(remove_database::<T>),
+        )
         .route(api::CONFLICTS, get(conflicts::<T>))
         .route(api::KEEP, post(keep::<T>))
         .route(api::SWAP, post(swap::<T>))
         .route(api::FORGET, post(forget::<T>))
         .route(protocol::STATES_PATH, get(node_states::<T>))
         .route(protocol::REPLICAS_PATH, post(node_edit::<T>))
+        .route(
+            protocol::DATABASE_DECLARATIONS_PATH,
+            post(node_database_edit::<T>),
+        )
         .with_state(api)
 }
 
@@ -729,31 +748,11 @@ impl<T: LocalApi + Clone> Api<T> {
             }
             changes.retain(|(_, change)| matches!(change, Change::Remove));
         }
-        let mut results = Vec::new();
-        let mut others = Vec::new();
-        for (node, changes) in staying {
-            if node == me {
-                results.push(self.edit_here(&changes));
-            } else {
-                others.push((node, changes));
-            }
-        }
-        // At once, so that Nodes that can't be reached don't add up.
-        let tailnet = tailnet.as_ref();
-        results.extend(
-            futures_util::future::join_all(others.into_iter().map(|(node, changes)| async move {
-                let tailnet = tailnet.expect("asked for another Node's edits");
-                self.edit_on(&node, tailnet, changes).await
-            }))
-            .await,
-        );
-        let (mut made, mut failed) = (0, Vec::new());
-        for result in results {
-            match result {
-                Ok(()) => made += 1,
-                Err(refusal) => failed.push(refusal),
-            }
-        }
+        let staying = staying
+            .into_iter()
+            .map(|(node, changes)| (node, Edits::Replicas(changes)))
+            .collect();
+        let (mut made, mut failed) = self.edit_files(&me, staying, tailnet.as_ref()).await;
         // Last, and together, since removing them may need the others'
         // removed first, so as not to leave a mirror with no sender.
         let removals: Vec<Edit> = leaving
@@ -772,6 +771,41 @@ impl<T: LocalApi + Clone> Api<T> {
                 Err(error) => failed.push(error.into()),
             }
         }
+        self.made(made, failed)
+    }
+
+    /// Makes each Node's `edits` in its config file, all at once, so that
+    /// Nodes that can't be reached don't add up; `tailnet` finds the other
+    /// Nodes. Returns how many Nodes made theirs, and why the others
+    /// couldn't.
+    async fn edit_files(
+        &self,
+        me: &NodeId,
+        by_node: BTreeMap<NodeId, Edits>,
+        tailnet: Option<&Result<Tailnet, String>>,
+    ) -> (usize, Vec<Refusal>) {
+        let results =
+            futures_util::future::join_all(by_node.into_iter().map(|(node, edits)| async move {
+                if node == *me {
+                    return self.edit_here(&edits);
+                }
+                let tailnet = tailnet.expect("asked for another Node's edits");
+                self.edit_on(&node, tailnet, edits).await
+            }))
+            .await;
+        let (mut made, mut failed) = (0, Vec::new());
+        for result in results {
+            match result {
+                Ok(()) => made += 1,
+                Err(refusal) => failed.push(refusal),
+            }
+        }
+        (made, failed)
+    }
+
+    /// Has the edits `made` Nodes made applied, and answers with why the
+    /// `failed` ones couldn't make theirs, if any couldn't.
+    fn made(&self, made: usize, failed: Vec<Refusal>) -> Result<(), Refusal> {
         if made > 0 {
             self.applied()?;
         }
@@ -790,8 +824,8 @@ impl<T: LocalApi + Clone> Api<T> {
         Err(Refusal(status, message))
     }
 
-    /// Makes `changes` to this Node's Replicas, in its config file.
-    fn edit_here(&self, changes: &[(ItemId, Change)]) -> Result<(), Refusal> {
+    /// Makes `edits` in this Node's config file.
+    fn edit_here(&self, edits: &Edits) -> Result<(), Refusal> {
         let conflict = |message: String| Refusal(StatusCode::CONFLICT, message);
         let mut declarations = self.declarations.lock().unwrap();
         if let Some(error) = declarations.error() {
@@ -800,12 +834,13 @@ impl<T: LocalApi + Clone> Api<T> {
             )));
         }
         if declarations.awaiting_pull() {
-            return Err(conflict(
-                "this Node started without its config file, so its replicas can be edited once it has pulled the other Nodes' records and written the file".to_owned(),
-            ));
+            return Err(conflict(format!(
+                "this Node started without its config file, so its {} can be edited once it has pulled the other Nodes' records and written the file",
+                edits.what()
+            )));
         }
         let mut db = self.db.lock().unwrap();
-        declarations.edit(&mut db, changes).map_err(|error| {
+        declarations.edit(&mut db, edits).map_err(|error| {
             let status = match error {
                 config_file::Error::Read { .. } | config_file::Error::Write { .. } => {
                     StatusCode::INTERNAL_SERVER_ERROR
@@ -814,16 +849,19 @@ impl<T: LocalApi + Clone> Api<T> {
                 | config_file::Error::Unsupported
                 | config_file::Error::Invalid { .. }
                 | config_file::Error::Declared(_)
-                | config_file::Error::Undeclared(_) => StatusCode::CONFLICT,
+                | config_file::Error::Undeclared(_)
+                | config_file::Error::NameTaken { .. }
+                | config_file::Error::DatabaseDeclared { .. }
+                | config_file::Error::DatabaseUndeclared(_) => StatusCode::CONFLICT,
             };
             Refusal(status, error.to_string())
         })
     }
 
-    /// Makes `changes` to this Node's Replicas for another Node, and has
+    /// Makes `edits` in this Node's config file for another Node, and has
     /// them applied.
-    pub(super) fn edit_for_another(&self, changes: &[(ItemId, Change)]) -> Result<(), Refusal> {
-        self.edit_here(changes)?;
+    pub(super) fn edit_for_another(&self, edits: &Edits) -> Result<(), Refusal> {
+        self.edit_here(edits)?;
         self.applied()
     }
 
@@ -834,14 +872,15 @@ impl<T: LocalApi + Clone> Api<T> {
         self.save()
     }
 
-    /// Asks `node` to make `changes` to its Replicas, in its config file,
-    /// finding it in `tailnet`.
+    /// Asks `node` to make `edits` in its config file, finding it in
+    /// `tailnet`.
     async fn edit_on(
         &self,
         node: &NodeId,
         tailnet: &Result<Tailnet, String>,
-        changes: Vec<(ItemId, Change)>,
+        edits: Edits,
     ) -> Result<(), Refusal> {
+        let what = edits.what();
         let unavailable = |message: String| Refusal(StatusCode::SERVICE_UNAVAILABLE, message);
         let tailnet = tailnet.as_ref().map_err(|error| {
             unavailable(format!(
@@ -851,10 +890,9 @@ impl<T: LocalApi + Clone> Api<T> {
         let device = tailnet.owned_devices().find(|device| device.id == *node);
         let name = device.map_or(node.as_str(), |device| device.name.as_str());
         let ips = device.map(|device| device.ips.clone()).unwrap_or_default();
-        let edits = ReplicaEdits { edits: changes };
         for ip in ips {
             let addr = std::net::SocketAddr::new(ip, self.port);
-            match protocol::edit_replicas(addr, &edits, EDIT_TIMEOUT).await {
+            match protocol::edit(addr, &edits, EDIT_TIMEOUT).await {
                 Ok(()) => {
                     // So that the edit shows here at once, rather than after
                     // the next round.
@@ -879,7 +917,7 @@ impl<T: LocalApi + Clone> Api<T> {
                     return Err(Refusal(
                         StatusCode::GATEWAY_TIMEOUT,
                         format!(
-                            "{name} didn't answer in time, so its replicas may or may not have been edited; check its status"
+                            "{name} didn't answer in time, so its {what} may or may not have been edited; check its status"
                         ),
                     ));
                 }
@@ -887,7 +925,7 @@ impl<T: LocalApi + Clone> Api<T> {
                     return Err(Refusal(
                         StatusCode::BAD_GATEWAY,
                         format!(
-                            "{name} runs a heighliner too old to take edits from other Nodes; upgrade it, or edit its replicas there"
+                            "{name} runs a heighliner too old to take edits of its {what} from other Nodes; upgrade it, or edit its {what} there"
                         ),
                     ));
                 }
@@ -900,7 +938,7 @@ impl<T: LocalApi + Clone> Api<T> {
             }
         }
         Err(unavailable(format!(
-            "{name} can't be reached, so its replicas can't be edited from here; edit its config file on {name} directly"
+            "{name} can't be reached, so its {what} can't be edited from here; edit its config file on {name} directly"
         )))
     }
 
@@ -1141,6 +1179,323 @@ impl<T: LocalApi + Clone> Api<T> {
     }
 }
 
+/// The Database `name` names: by UUID, or by a local name, on `on` if that
+/// Node has it, or else that only one Database has on any Node. A UUID is
+/// only ever a UUID, so retrying an edit by UUID can't reach another
+/// Database with that local name.
+fn database(config: &Config, name: &str, on: Option<&NodeId>) -> Result<DatabaseId, Refusal> {
+    if let Ok(id) = name.parse::<DatabaseId>() {
+        return if config.database_name(id).is_some() {
+            Ok(id)
+        } else {
+            Err(Refusal(
+                StatusCode::NOT_FOUND,
+                format!("no Node declares database {id}"),
+            ))
+        };
+    }
+    let named = |declared: &BTreeMap<DatabaseName, DatabaseDeclaration>| {
+        declared
+            .iter()
+            .find(|(local, _)| local.as_str() == name)
+            .map(|(_, declaration)| declaration.id)
+    };
+    if let Some(id) = on
+        .and_then(|node| config.databases.get(node))
+        .and_then(named)
+    {
+        return Ok(id);
+    }
+    let mut matching: BTreeMap<DatabaseId, Vec<&str>> = BTreeMap::new();
+    for (node, declared) in &config.databases {
+        if let Some(id) = named(declared) {
+            matching.entry(id).or_default().push(node.as_str());
+        }
+    }
+    let mut ids = matching.keys();
+    match (ids.next(), ids.next()) {
+        (Some(id), None) => Ok(*id),
+        (None, _) => Err(Refusal(
+            StatusCode::NOT_FOUND,
+            format!("no Node declares a database named {name}"),
+        )),
+        (Some(_), Some(_)) => {
+            let ids: Vec<String> = matching
+                .iter()
+                .map(|(id, nodes)| format!("{id} on {}", nodes.join(", ")))
+                .collect();
+            Err(Refusal(
+                StatusCode::CONFLICT,
+                format!(
+                    "{} databases are named {name}; use one of their UUIDs: {}",
+                    ids.len(),
+                    ids.join("; ")
+                ),
+            ))
+        }
+    }
+}
+
+/// `name` as a new local name. One that reads as a UUID is refused, since
+/// a UUID that names a Database is only ever its UUID.
+fn local_name(name: String) -> Result<DatabaseName, Refusal> {
+    if name.parse::<DatabaseId>().is_ok() {
+        return Err(invalid(format!(
+            "{name} reads as a UUID, so it can't be a database's local name"
+        )));
+    }
+    DatabaseName::new(name).map_err(invalid)
+}
+
+/// Refuses `name` as a local name for Database `id` if a Node uses it for
+/// another Database, which would make it ambiguous.
+fn name_free(config: &Config, name: &DatabaseName, id: DatabaseId) -> Result<(), Refusal> {
+    for (node, declared) in &config.databases {
+        if let Some(other) = declared.get(name).filter(|other| other.id != id) {
+            return Err(Refusal(
+                StatusCode::CONFLICT,
+                format!(
+                    "{node} already uses the name {name} for database {}; choose another local name",
+                    other.id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The edits of Database Declarations the API makes. Each names its
+/// Database by UUID or local name and its Node by node ID or machine name,
+/// as [`api`] describes. Each Node checks the edits of its own declarations
+/// against its config file.
+impl<T: LocalApi + Clone> Api<T> {
+    /// Makes the edits `edits` returns, after resolving names in them
+    /// against what the Nodes declare, each on the Node that declares the
+    /// Database. A Node that has left the tailnet edits nothing, so its
+    /// edits are left out of an edit that changes other Nodes too, and
+    /// refused otherwise; forgetting it removes its declarations.
+    async fn edit_databases<R>(
+        &self,
+        edits: impl FnOnce(&Config) -> Result<(Vec<(NodeId, DatabaseId, DatabaseChange)>, R), Refusal>,
+    ) -> Result<R, Refusal> {
+        let (me, edits, answer) = {
+            let db = self.db.lock().unwrap();
+            let (edits, answer) = edits(&db.config())?;
+            (db.node().clone(), edits, answer)
+        };
+        let mut by_node: BTreeMap<NodeId, Vec<(DatabaseId, DatabaseChange)>> = BTreeMap::new();
+        for (node, id, change) in edits {
+            by_node.entry(node).or_default().push((id, change));
+        }
+        let tailnet = if by_node.keys().any(|node| *node != me) {
+            Some(self.current_tailnet().await)
+        } else {
+            None
+        };
+        if let Some(Ok(net)) = &tailnet {
+            let (left, staying): (BTreeMap<_, _>, BTreeMap<_, _>) = by_node
+                .into_iter()
+                .partition(|(node, _)| net.has_departed(node));
+            if let Some(node) = left.keys().next()
+                && staying.is_empty()
+            {
+                return Err(Refusal(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{node} has left the Fleet, so its database declarations can only be removed, by forgetting it"
+                    ),
+                ));
+            }
+            by_node = staying;
+        }
+        let by_node = by_node
+            .into_iter()
+            .map(|(node, edits)| (node, Edits::Databases(edits)))
+            .collect();
+        let (made, failed) = self.edit_files(&me, by_node, tailnet.as_ref()).await;
+        self.made(made, failed)?;
+        Ok(answer)
+    }
+
+    /// Declares a new Database, under a local name no Node uses, with a
+    /// fresh UUID, or one no Node declares.
+    pub(super) async fn create_database(
+        &self,
+        create: CreateDatabase,
+    ) -> Result<DeclaredDatabase, Refusal> {
+        let name = local_name(create.name)?;
+        let node = self.node(create.node.as_deref(), true).await?;
+        let id = create.id.unwrap_or_else(DatabaseId::generate);
+        self.edit_databases(|config| {
+            if config.database_name(id).is_some() {
+                return Err(Refusal(
+                    StatusCode::CONFLICT,
+                    format!("a Node already declares database {id}; add it instead"),
+                ));
+            }
+            name_free(config, &name, id)?;
+            let declared = DeclaredDatabase {
+                id,
+                name: name.clone(),
+            };
+            Ok((vec![(node, id, DatabaseChange::Add(name))], declared))
+        })
+        .await
+    }
+
+    /// Declares a Database other Nodes declare on a Node, joining it by
+    /// UUID.
+    pub(super) async fn add_database(
+        &self,
+        database: &str,
+        add: AddDatabase,
+    ) -> Result<DeclaredDatabase, Refusal> {
+        let chosen = add.name.map(local_name).transpose()?;
+        let node = self.node(add.node.as_deref(), true).await?;
+        let by_id = database.parse::<DatabaseId>().is_ok();
+        self.edit_databases(|config| {
+            let id = self::database(config, database, None).map_err(|Refusal(status, error)| {
+                let hint = if by_id {
+                    "; check the UUID, or, if its last declaration was removed, create it with that UUID"
+                } else {
+                    ""
+                };
+                Refusal(status, format!("{error}{hint}"))
+            })?;
+            let name = match chosen {
+                Some(name) => name,
+                None if by_id => {
+                    let most = config.database_name(id).expect("a Node declares it");
+                    local_name(most.to_string()).map_err(|Refusal(status, error)| {
+                        Refusal(status, format!("{error}; choose a local name"))
+                    })?
+                }
+                None => local_name(database.to_owned())?,
+            };
+            name_free(config, &name, id)?;
+            let declared = DeclaredDatabase {
+                id,
+                name: name.clone(),
+            };
+            Ok((vec![(node, id, DatabaseChange::Add(name))], declared))
+        })
+        .await
+    }
+
+    /// Pauses or resumes a Database's replication on every Node that
+    /// declares it and whose declarations this version can read.
+    pub(super) async fn pause_database_everywhere(
+        &self,
+        database: &str,
+        paused: bool,
+    ) -> Result<(), Refusal> {
+        self.edit_databases(|config| {
+            let id = self::database(config, database, None)?;
+            let edits = config
+                .databases
+                .iter()
+                .filter(|(_, declared)| declared.values().any(|declared| declared.id == id))
+                .map(|(node, _)| (node.clone(), id, DatabaseChange::Pause(paused)))
+                .collect();
+            Ok((edits, ()))
+        })
+        .await
+    }
+
+    /// Pauses or resumes a Database's replication on one Node.
+    pub(super) async fn pause_database(
+        &self,
+        database: &str,
+        node: &str,
+        paused: bool,
+    ) -> Result<(), Refusal> {
+        self.edit_declaration(database, node, DatabaseChange::Pause(paused))
+            .await
+            .map(drop)
+    }
+
+    /// Removes a Node's declaration of a Database. The local Database
+    /// keeps its documents.
+    pub(super) async fn remove_database(
+        &self,
+        database: &str,
+        node: &str,
+    ) -> Result<RemovedDatabase, Refusal> {
+        let (id, name) = self
+            .edit_declaration(database, node, DatabaseChange::Remove)
+            .await?;
+        Ok(RemovedDatabase { id, name })
+    }
+
+    /// Makes `change` to a Node's declaration of a Database, and answers
+    /// with the Database's UUID and its local name there, if known.
+    async fn edit_declaration(
+        &self,
+        database: &str,
+        node: &str,
+        change: DatabaseChange,
+    ) -> Result<(DatabaseId, Option<DatabaseName>), Refusal> {
+        let node = self.node(Some(node), false).await?;
+        self.edit_databases(|config| {
+            let id = self::database(config, database, Some(&node))?;
+            let name = config.databases.get(&node).and_then(|declared| {
+                declared
+                    .iter()
+                    .find(|(_, declaration)| declaration.id == id)
+                    .map(|(name, _)| name.clone())
+            });
+            Ok((vec![(node, id, change)], (id, name)))
+        })
+        .await
+    }
+}
+
+async fn create_database<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    create: Result<Json<CreateDatabase>, JsonRejection>,
+) -> Answer<DeclaredDatabase> {
+    let Json(create) = create.map_err(rejected)?;
+    Ok(Json(api.create_database(create).await?))
+}
+
+async fn add_database<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Path(database): Path<String>,
+    add: Result<Json<AddDatabase>, JsonRejection>,
+) -> Answer<DeclaredDatabase> {
+    let Json(add) = add.map_err(rejected)?;
+    Ok(Json(api.add_database(&database, add).await?))
+}
+
+async fn pause_database_everywhere<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Path(database): Path<String>,
+    set: Result<Json<SetPaused>, JsonRejection>,
+) -> Answer<()> {
+    let Json(set) = set.map_err(rejected)?;
+    Ok(Json(
+        api.pause_database_everywhere(&database, set.paused).await?,
+    ))
+}
+
+async fn pause_database<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Path((database, node)): Path<(String, String)>,
+    set: Result<Json<SetPaused>, JsonRejection>,
+) -> Answer<()> {
+    let Json(set) = set.map_err(rejected)?;
+    Ok(Json(
+        api.pause_database(&database, &node, set.paused).await?,
+    ))
+}
+
+async fn remove_database<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Path((database, node)): Path<(String, String)>,
+) -> Answer<RemovedDatabase> {
+    Ok(Json(api.remove_database(&database, &node).await?))
+}
+
 async fn track<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
     track: Result<Json<Track>, JsonRejection>,
@@ -1197,7 +1552,17 @@ async fn node_edit<T: LocalApi + Clone>(
     edits: Result<Json<ReplicaEdits>, JsonRejection>,
 ) -> Answer<()> {
     let Json(ReplicaEdits { edits }) = edits.map_err(rejected)?;
-    Ok(Json(api.edit_for_another(&edits)?))
+    Ok(Json(api.edit_for_another(&Edits::Replicas(edits))?))
+}
+
+/// Edits this Node's Database Declarations for another Node (Node
+/// protocol).
+async fn node_database_edit<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    edits: Result<Json<DatabaseEdits>, JsonRejection>,
+) -> Answer<()> {
+    let Json(DatabaseEdits { edits }) = edits.map_err(rejected)?;
+    Ok(Json(api.edit_for_another(&Edits::Databases(edits))?))
 }
 
 /// This Node's Replicas' states, and how its part in Backups goes, for

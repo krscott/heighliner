@@ -434,7 +434,7 @@ async fn reads_only_a_whole_dump() {
     let garbled = lines[1].replacen(':', "", 1);
     let historyless = leaf(|leaf| drop(leaf.as_object_mut().unwrap().remove("_revisions")));
     let null_history = leaf(|leaf| leaf["_revisions"] = Value::Null);
-    let zero_start = leaf(|leaf| leaf["_revisions"]["start"] = json!(0));
+    let listed_history = leaf(|leaf| leaf["_revisions"] = json!([1, ["a"]]));
     let not_revision = "line 2 isn't a document revision";
     let corrupt = [
         (
@@ -448,8 +448,8 @@ async fn reads_only_a_whole_dump() {
         (with(1, Some(&garbled)), "line 2 isn't JSON"),
         (with(1, Some(&historyless)), not_revision),
         (with(1, Some(&null_history)), not_revision),
-        (with(1, Some(&zero_start)), not_revision),
         // serde would take an array of a struct's values for the struct.
+        (with(1, Some(&listed_history)), not_revision),
         (
             with(1, Some(r#"["a","1-a",{"start":1,"ids":["a"]}]"#)),
             not_revision,
@@ -475,10 +475,15 @@ async fn reads_only_a_whole_dump() {
     }
 
     // A header's errors don't say what it holds either.
-    let invalid = "line 1 doesn't give just the Database's UUID, a valid local name and a positive revs_limit";
+    let invalid =
+        "line 1 doesn't give the Database's UUID, a valid local name and a positive revs_limit";
     let headers = [
         (lines[1], "line 1 isn't a heighliner-couchdb-dump/1 header"),
         ("[]", "line 1 isn't a heighliner-couchdb-dump/1 header"),
+        (
+            r#"{"format":1}"#,
+            "line 1 isn't a heighliner-couchdb-dump/1 header",
+        ),
         (
             r#"{"format":"heighliner-couchdb-dump/hunter2"}"#,
             "line 1 is in a format other than heighliner-couchdb-dump/1, which this version can't read",
@@ -486,7 +491,7 @@ async fn reads_only_a_whole_dump() {
         (&lines[0].replace("1000", "0"), invalid),
         (&lines[0].replace(NOTES, "hunter2"), invalid),
         (&lines[0].replace(r#""notes""#, r#""Hunter2""#), invalid),
-        (&lines[0].replace('}', r#","hunter2":1}"#), invalid),
+        (&lines[0].replace(r#","revs_limit":1000"#, ""), invalid),
     ];
     for (header, error) in headers {
         assert_eq!(check(with(0, Some(header)).as_bytes()), Err(error.into()));

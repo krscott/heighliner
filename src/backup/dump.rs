@@ -4,7 +4,7 @@
 //! dump as it reads it back. The README's Backups section gives the dump
 //! format and what a dump holds.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Read};
 use std::num::NonZeroU64;
 use std::os::unix::fs::DirBuilderExt;
@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncWriteExt, BufWriter};
 
@@ -207,7 +206,6 @@ const _: () = assert!(crate::http::MAX_BODY <= LINE);
 
 /// What a dump's first line says, after its format.
 #[derive(Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Header {
     /// The Database dumped.
     pub database: DatabaseId,
@@ -222,16 +220,8 @@ pub struct Header {
 struct Revision {
     _id: String,
     _rev: String,
-    _revisions: History,
-}
-
-/// A revision's history.
-#[derive(Deserialize)]
-struct History {
-    #[serde(rename = "start")]
-    _start: NonZeroU64,
-    #[serde(rename = "ids")]
-    _ids: Vec<IgnoredAny>,
+    /// Its history, which CouchDB checks as it takes it back.
+    _revisions: HashMap<String, IgnoredAny>,
 }
 
 /// A dump's last line. A revision always has an `_id`, so isn't one.
@@ -335,7 +325,7 @@ fn read_line(input: &mut impl BufRead, number: u64) -> Result<Option<String>, St
     }
 }
 
-/// `T`, if `json` is an object that holds one: serde would also take the
+/// `T`, if `json` is an object that holds one: serde would also take an
 /// array of its fields' values.
 fn object<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {
     match json.trim_start().starts_with('{') {
@@ -347,20 +337,21 @@ fn object<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {
 /// The header a dump's first line, `line`, holds. Its errors don't say
 /// what the line holds, which may be anything.
 fn header(line: &str) -> Result<Header, String> {
-    let mut header: serde_json::Map<String, Value> =
-        object(line).ok_or_else(|| format!("isn't a {FORMAT} header"))?;
-    match header.remove("format") {
-        Some(Value::String(format)) if format == FORMAT => {}
-        Some(Value::String(_)) => {
+    #[derive(Deserialize)]
+    struct Format {
+        format: String,
+    }
+    match object(line) {
+        Some(Format { format }) if format == FORMAT => {}
+        Some(_) => {
             return Err(format!(
                 "is in a format other than {FORMAT}, which this version can't read"
             ));
         }
-        _ => return Err(format!("isn't a {FORMAT} header")),
+        None => return Err(format!("isn't a {FORMAT} header")),
     }
-    serde_json::from_value(Value::Object(header)).map_err(|_| {
-        "doesn't give just the Database's UUID, a valid local name and a positive revs_limit"
-            .to_owned()
+    object(line).ok_or_else(|| {
+        "doesn't give the Database's UUID, a valid local name and a positive revs_limit".to_owned()
     })
 }
 

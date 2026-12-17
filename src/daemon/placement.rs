@@ -55,8 +55,9 @@ fn parse_job_id(job: &str) -> Option<(NodeId, DatabaseId)> {
 
 /// Brings the local CouchDB in line with `config`, and records in `claimed`
 /// the names that may be served. A failed listing, read or removal of a
-/// job while stopping pulls ends the round with no name created. After that, each name and job
-/// succeeds or fails on its own. The next round retries what failed.
+/// job while stopping pulls ends the round with no name created. After
+/// that, each name and job succeeds or fails on its own. The next round
+/// retries what failed.
 pub(crate) async fn reconcile(
     couchdb: &Client,
     me: &NodeId,
@@ -130,9 +131,10 @@ pub(crate) async fn reconcile(
                     Ok(true) => continue,
                 },
             };
+            // Even a removal that seems to fail may have happened.
+            stopped = true;
             couchdb.remove(&saved).await?;
             tracing::info!("stopped pulling Database {id} from {source}, since {reason}");
-            stopped = true;
         }
         Ok(())
     };

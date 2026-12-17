@@ -57,8 +57,9 @@ firewall ports and works offline.
 
 The module generates a local password for the `heighliner` administrator
 and supplies it to both services as the systemd credential `couchdb-password`.
-Treat the Heighliner service user as a database administrator. This option
-is off by default.
+Treat the Heighliner service user as a database administrator. Every
+password is random, so CouchDB doesn't lock accounts after failed logins.
+This option is off by default.
 
 CouchDB pulls a Database from another Node through the daemons, never
 directly. A pull job's source is the daemon's forwarder at

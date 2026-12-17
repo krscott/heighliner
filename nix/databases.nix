@@ -53,6 +53,11 @@ let
     bind_address = 127.0.0.1
     port = ${toString port}
     require_valid_user = true
+
+    ; Every password is random, so locking an account after failed logins
+    ; would only let any local user lock out heighliner's.
+    [chttpd_auth_lockout]
+    mode = off
   '';
 
   clients = cfg.databases.clients;
@@ -75,9 +80,9 @@ in
       default = { };
       example = lib.literalExpression ''
         {
-          notes = {
+          notes-app = {
             database = "notes";
-            user = "notes";
+            user = "notes-app";
           };
         }
       '';
@@ -216,6 +221,8 @@ in
         StateDirectoryMode = "0700";
         RuntimeDirectory = "heighliner-couchdb-clients";
         RuntimeDirectoryMode = "0711";
+        # Applications keep their files while the passwords are replaced.
+        RuntimeDirectoryPreserve = "yes";
         UMask = "0077";
       };
       script = ''

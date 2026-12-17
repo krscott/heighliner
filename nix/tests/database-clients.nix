@@ -207,7 +207,10 @@ pkgs.testers.runNixOSTest {
         # A collision admits no one, and another Database isn't its own.
         for path in ["/taken", "/notes"]:
             assert status("bob", "other", path) == "403"
-        assert status("app", "notes", "/notes", password="printf wrong") == "401"
+        # Failed logins never lock an account.
+        for _ in range(6):
+            assert status("app", "notes", "/notes", password="printf wrong") == "401"
+        assert status("app", "notes", "/notes") == "200"
         assert json.loads(admin("/notes/doc"))["value"] == 1
         security = json.loads(admin("/notes/_security"))
         assert security["members"]["roles"] == ["_admin", f"heighliner-database:notes:{uuid}"], security

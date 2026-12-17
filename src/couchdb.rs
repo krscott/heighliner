@@ -41,7 +41,21 @@ const CLIENT_PREFIX: &str = "heighliner-client-";
 
 /// The member role that reaches Database `id` only where it's held as `name`.
 pub(crate) fn member_role(name: &DatabaseName, id: DatabaseId) -> String {
-    format!("heighliner-database:{name}:{id}")
+    format!("{}{id}", member_roles(name))
+}
+
+/// What the member roles of every Database held as `name` start with.
+pub(crate) fn member_roles(name: &DatabaseName) -> String {
+    format!("heighliner-database:{name}:")
+}
+
+/// The roles an account is given.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Roles {
+    Exactly(Vec<String>),
+    /// Only the roles it has that start with this, while which of them
+    /// it should have is unknown. A missing account isn't created.
+    Within(String),
 }
 
 #[derive(Debug)]
@@ -445,38 +459,30 @@ impl Client {
     /// roles.
     pub async fn ensure_replicator(&self) -> Result<(), Error> {
         let password = &self.replicator.password;
-        self.ensure_user(REPLICATOR, password, Some(Vec::new()))
+        self.ensure_user(REPLICATOR, password, Roles::Exactly(Vec::new()))
             .await
             .map(drop)
     }
 
     /// Creates `account` with `roles`, or gives it its password and
-    /// `roles`, keeping its roles when they're unknown. Returns whether
-    /// anything was written.
-    pub async fn ensure_account(
-        &self,
-        account: &Account,
-        roles: Option<Vec<String>>,
-    ) -> Result<bool, Error> {
+    /// `roles`. Returns whether anything was written.
+    pub async fn ensure_account(&self, account: &Account, roles: Roles) -> Result<bool, Error> {
         self.ensure_user(&account.user(), &account.password, roles)
             .await
     }
 
     /// Sets the password only if it no longer works, since setting it
     /// again ends the account's sessions.
-    async fn ensure_user(
-        &self,
-        name: &str,
-        password: &str,
-        roles: Option<Vec<String>>,
-    ) -> Result<bool, Error> {
+    async fn ensure_user(&self, name: &str, password: &str, roles: Roles) -> Result<bool, Error> {
         let path = user_path(name);
         let mut user = match self.get::<Value>(&path).await {
             // Kept whole, its password hash included.
             Ok(Value::Object(user)) => user,
             Ok(_) => return Err(Error::InvalidResponse),
             Err(Error::Status(StatusCode::NOT_FOUND)) => {
-                let roles = roles.unwrap_or_default();
+                let Roles::Exactly(roles) = roles else {
+                    return Ok(false);
+                };
                 let user =
                     json!({"name": name, "password": password, "roles": roles, "type": "user"});
                 self.request(Method::PUT, &path, Some(user)).await?;
@@ -484,10 +490,23 @@ impl Client {
             }
             Err(e) => return Err(e),
         };
-        let mut changed = false;
-        if let Some(roles) = roles.filter(|roles| user.get("roles") != Some(&json!(roles))) {
+        let roles = match roles {
+            Roles::Exactly(roles) => roles,
+            Roles::Within(prefix) => {
+                let held = user
+                    .get("roles")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten();
+                let held = held.filter_map(Value::as_str);
+                held.filter(|role| role.starts_with(&prefix))
+                    .map(str::to_owned)
+                    .collect()
+            }
+        };
+        let mut changed = user.get("roles") != Some(&json!(roles));
+        if changed {
             user.insert("roles".into(), json!(roles));
-            changed = true;
         }
         if !self.authenticates(name, password).await? {
             user.insert("password".into(), json!(password));
@@ -501,7 +520,9 @@ impl Client {
     }
 
     /// Whether CouchDB accepts `password` for account `name`. It caches
-    /// what it verified, so asking again costs little.
+    /// what it verified, so asking again costs little. An account locked
+    /// after failed logins doesn't count, since setting its password again
+    /// unlocks it.
     async fn authenticates(&self, name: &str, password: &str) -> Result<bool, Error> {
         #[derive(Deserialize)]
         struct Session {
@@ -522,7 +543,7 @@ impl Client {
                     serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)?;
                 Ok(session.user.name.as_deref() == Some(name))
             }
-            Err(Error::Status(StatusCode::UNAUTHORIZED)) => Ok(false),
+            Err(Error::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) => Ok(false),
             Err(e) => Err(e),
         }
     }

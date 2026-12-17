@@ -1471,10 +1471,8 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 delay = (delay * 2).min(Duration::from_secs(60));
             }
             // Before the first pull round, so a removed client or an old
-            // password stops working as soon as it can.
-            if let Err(error) = clients::reconcile(&couchdb, &me, None, &claimed).await {
-                tracing::warn!(%error, "can't update the Database Clients' accounts; retrying after the next pull round");
-            }
+            // password stops working as soon as it can. It logs failures.
+            let _ = clients::reconcile(&couchdb, &me, None, &claimed).await;
             loop {
                 // First after a pull round, failed or not, so that one
                 // that succeeds restores a lost state directory's records
@@ -1484,9 +1482,7 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
                 if let Err(error) = placement::reconcile(&couchdb, &me, &config, &claimed).await {
                     tracing::warn!(%error, "can't place Databases in the local CouchDB; retrying after the next pull round");
                 }
-                if let Err(error) = clients::reconcile(&couchdb, &me, Some(&config), &claimed).await {
-                    tracing::warn!(%error, "can't update the Database Clients' accounts; retrying after the next pull round");
-                }
+                let _ = clients::reconcile(&couchdb, &me, Some(&config), &claimed).await;
             }
         });
     }

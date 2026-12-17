@@ -39,7 +39,7 @@ fn roles(placement: &Placement, client: &str) -> Value {
     user(placement, client).unwrap()["roles"].clone()
 }
 
-fn member_roles(placement: &Placement, db: &str) -> Value {
+fn admitted_roles(placement: &Placement, db: &str) -> Value {
     placement.security(db)["members"]["roles"].clone()
 }
 
@@ -79,7 +79,7 @@ async fn clients_reach_only_the_database_declared_and_verified_under_their_name(
     let path = |db| format!("PUT /{db}/_security");
     assert_eq!(placement.take_writes(), [path("notes")]);
     assert_eq!(
-        member_roles(&placement, "notes"),
+        admitted_roles(&placement, "notes"),
         json!(["_admin", format!("heighliner-database:notes:{U}")])
     );
     // The collision admits no one.
@@ -223,5 +223,34 @@ async fn a_failed_admission_does_not_hold_up_accounts() {
     assert_eq!(
         roles(&placement, "other"),
         json!([format!("heighliner-database:broken:{V}")])
+    );
+}
+
+#[tokio::test]
+async fn unknown_declarations_keep_only_roles_for_the_clients_database() {
+    let placement = placement(&[("app=notes", APP), ("new=notes", IDLE)]).await;
+    let declared = config(&[("a", &[("notes", U, false), ("todo", V, false)])]);
+    round(&placement, Some(&declared)).await.unwrap();
+    let id = "org.couchdb.user:heighliner-client-new";
+    placement.couch.lock().unwrap().users.remove(id);
+    // The client moved from todo to notes while the daemon was stopped.
+    let held = json!([
+        format!("heighliner-database:todo:{V}"),
+        format!("heighliner-database:notes:{U}"),
+    ]);
+    let id = "org.couchdb.user:heighliner-client-app";
+    placement.couch.lock().unwrap().users.get_mut(id).unwrap().1["roles"] = held;
+
+    // A new client waits for its role rather than being made without one.
+    round(&placement, None).await.unwrap();
+    assert_eq!(
+        roles(&placement, "app"),
+        json!([format!("heighliner-database:notes:{U}")])
+    );
+    assert!(user(&placement, "new").is_none());
+    round(&placement, Some(&declared)).await.unwrap();
+    assert_eq!(
+        roles(&placement, "new"),
+        json!([format!("heighliner-database:notes:{U}")])
     );
 }

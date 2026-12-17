@@ -260,7 +260,8 @@ async fn the_replication_account_is_set_up_without_dropping_security_rules() {
         (404, Value::Null),
         created.clone(),
         (200, saved_replicator.clone()),
-        (401, Value::Null),
+        // Locked after failed logins: setting the password unlocks it.
+        (403, Value::Null),
         created.clone(),
         // A new Database is marked and granted in one write, whatever
         // reached it meanwhile.

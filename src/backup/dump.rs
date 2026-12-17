@@ -224,6 +224,24 @@ struct Revision<'a> {
     history: &'a RawValue,
 }
 
+/// A revision's history, newest first.
+#[derive(Deserialize)]
+struct History {
+    start: u64,
+    ids: Vec<String>,
+}
+
+impl Revision<'_> {
+    /// Whether its history ends in it. Given one that ends in another
+    /// revision, CouchDB saves that one instead, and says nothing.
+    fn whole(&self) -> bool {
+        object::<History>(self.history.get()).is_some_and(|History { start, ids }| {
+            ids.first()
+                .is_some_and(|id| self._rev == format!("{start}-{id}"))
+        })
+    }
+}
+
 /// A dump's last line. A revision always has an `_id`, so isn't one.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -284,7 +302,7 @@ impl<R: BufRead> Reader<R> {
         }
         let revision =
             RawValue::from_string(line).map_err(|_| format!("line {number} isn't JSON"))?;
-        if !object::<Revision>(revision.get()).is_some_and(|r| r.history.get().starts_with('{')) {
+        if !object::<Revision>(revision.get()).is_some_and(|r| r.whole()) {
             return Err(format!("line {number} isn't a document revision"));
         }
         self.revisions += 1;

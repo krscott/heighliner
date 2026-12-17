@@ -392,7 +392,7 @@ fn main() -> ExitCode {
             action: DbCommand::Restore { dump },
         } => match on {
             Some(_) => Err("db restore loads a dump into this Node's CouchDB only; run it on that Node, without --on".into()),
-            None => runtime().block_on(restore(&dump)),
+            None => runtime().block_on(restore_dump(&dump)),
         },
         command => runtime().block_on(run_command(command, port, tailscale_socket, on)),
     };
@@ -417,7 +417,7 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// Loads `dump` into a new database of the local CouchDB.
-async fn restore(dump: &Path) -> Result<(), String> {
+async fn restore_dump(dump: &Path) -> Result<(), String> {
     let couchdb = couchdb::Client::from_systemd(&[]).map_err(|error| {
         format!(
             "{error}; run db restore through systemd-run, as the README's Restoring a Database says"

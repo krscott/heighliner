@@ -692,11 +692,12 @@ password out of command lines, and once done delete it the same way, with
 
 ```sh
 sudo sh -c '(printf "user = heighliner:"; cat /var/lib/heighliner-couchdb-password/password) |
-  curl -fsS --config - "http://127.0.0.1:15984/heighliner-restore%24<rest of its name>/_all_docs?include_docs=true&conflicts=true"'
+  curl -fsS --config - "<the URL it printed>/_all_docs?include_docs=true&conflicts=true"'
 ```
 
-`_all_docs` leaves out deleted documents; `/<document ID>?revs=true&open_revs=all`
-on the database's URL gives every leaf of a document, deleted ones included.
+`_all_docs` leaves out deleted documents. `/<document ID>?revs=true&open_revs=all`
+on its URL, with `-H 'Accept: application/json'`, gives every leaf of a
+document, deleted ones included.
 Heighliner copies nothing back into the Database; that is up to you or its
 application.
 

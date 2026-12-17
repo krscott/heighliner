@@ -50,9 +50,8 @@ pub fn url(target: &str) -> String {
 /// errors say whether `target` was made, holding only part of the dump.
 pub async fn restore(couchdb: &Client, path: &Path, target: &str) -> Result<Restored, String> {
     let mut file = File::open(path).map_err(|error| format!("can't read it: {error}"))?;
-    // It's read again to load it, which a pipe can't be.
     file.rewind()
-        .map_err(|error| format!("can't read it again, as a file can be: {error}"))?;
+        .map_err(|error| format!("it must be a file, which is read twice: {error}"))?;
     let mut reader = Reader::new(BufReader::new(&file))?;
     let revisions = reader.by_ref().try_fold(0, |n, r| r.map(|_| n + 1))?;
     let header = reader.header;
@@ -191,8 +190,7 @@ async fn load(
             error.filter(code).unwrap_or_else(|| "refused".into()),
         );
     }
-    // Given a revision whose history ends in another, CouchDB saves that
-    // other one instead, and says nothing, so what it holds is checked.
+    // What it holds is checked too, as it may not say what it didn't take.
     let mut revs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (id, rev) in lines.keys() {
         revs.entry(id).or_default().push(rev);

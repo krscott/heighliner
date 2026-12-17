@@ -436,6 +436,9 @@ async fn reads_only_a_whole_dump() {
     let historyless = leaf(|leaf| drop(leaf.as_object_mut().unwrap().remove("_revisions")));
     let null_history = leaf(|leaf| leaf["_revisions"] = Value::Null);
     let listed_history = leaf(|leaf| leaf["_revisions"] = json!([1, ["a"]]));
+    // CouchDB would save the revision its history ends in instead.
+    let other_rev = leaf(|leaf| leaf["_rev"] = json!("2-hunter2"));
+    let no_history = leaf(|leaf| leaf["_revisions"]["ids"] = json!([]));
     let not_revision = "line 2 isn't a document revision";
     let corrupt = [
         (
@@ -450,6 +453,8 @@ async fn reads_only_a_whole_dump() {
         (with(1, Some(&historyless)), not_revision),
         (with(1, Some(&null_history)), not_revision),
         (with(1, Some(&listed_history)), not_revision),
+        (with(1, Some(&other_rev)), not_revision),
+        (with(1, Some(&no_history)), not_revision),
         // serde would take an array of a struct's values for the struct.
         (
             with(1, Some(r#"["a","1-a",{"start":1,"ids":["a"]}]"#)),
@@ -560,7 +565,7 @@ async fn restores_a_stale_dump_apart_from_the_live_database() {
     let piped = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&piped));
     let refused = restore::restore(&couch.client, Path::new(&piped), &target).await;
     let refused = refused.err().unwrap();
-    assert!(refused.starts_with("can't read it again"), "{refused}");
+    assert!(refused.starts_with("it must be a file"), "{refused}");
     assert_eq!(couch.text("/_all_dbs").await, databases);
 
     let restored = restore::restore(&couch.client, &path, &target)
@@ -645,14 +650,11 @@ async fn restores_design_documents_last_and_says_what_couchdb_refused() {
     let db = restore(&couch, &path).await;
     assert!(held(&db, &["_design/v", "a"]).await);
 
-    // A design document it refuses, though the same revision follows as
-    // one it takes, and a revision whose history makes it another, are
-    // told apart from what it takes.
-    let secret = r#","secret":"hunter2""#;
+    // A design document it refuses counts, though the same revision
+    // follows as one it takes, and what it takes is loaded.
     let revisions = [
         revision("_design/bad", "1-d", r#","views":"hunter2""#),
-        revision("m", "2-m", secret).replace(r#""start":2"#, r#""start":1"#),
-        revision("b", "1-b", secret),
+        revision("b", "1-b", r#","secret":"hunter2""#),
         revision("_design/bad", "1-d", r#","views":{}"#),
     ];
     dump_of(&path, &revisions);
@@ -664,7 +666,7 @@ async fn restores_design_documents_last_and_says_what_couchdb_refused() {
     assert_eq!(
         error,
         format!(
-            "the local CouchDB didn't take 2 of its 4 revisions, the first on line 2: invalid_design_doc. The new database {} holds only part of the dump, if any: read what it holds or delete it, as the README's Restoring a Database says",
+            "the local CouchDB didn't take 1 of its 3 revisions, the first on line 2: invalid_design_doc. The new database {} holds only part of the dump, if any: read what it holds or delete it, as the README's Restoring a Database says",
             restore::url(&target)
         )
     );

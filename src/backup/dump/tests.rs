@@ -562,10 +562,19 @@ async fn restores_a_stale_dump_apart_from_the_live_database() {
     // Nor is a FIFO, which can't be read more than once, waited on.
     let fifo = dir.path().join("fifo");
     rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
-    let refused = restore::restore(&couch.client, &fifo);
-    let refused = tokio::time::timeout(std::time::Duration::from_secs(5), refused);
+    // On a thread of its own, since a blocked open would block this one.
+    let (sent, refused) = std::sync::mpsc::channel();
+    let client = couch.client.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = sent.send(runtime.block_on(restore::restore(&client, &fifo)).err());
+    });
+    let refused = refused.recv_timeout(std::time::Duration::from_secs(5));
     let not_file = "it must be a regular file, which is read more than once";
-    assert_eq!(refused.await.unwrap().err().as_deref(), Some(not_file));
+    assert_eq!(refused.expect("it doesn't wait").as_deref(), Some(not_file));
     assert_eq!(couch.text("/_all_dbs").await, databases);
 
     let restored = restore::restore(&couch.client, &path).await.unwrap();

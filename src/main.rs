@@ -1,16 +1,17 @@
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use std::num::NonZeroU32;
 
+use heighliner::backup::dump::restore;
 use heighliner::daemon::{self, DEFAULT_PORT};
 use heighliner::database::{ClientName, DatabaseClient};
 use heighliner::tailscale::{self, DEFAULT_SOCKET};
 use heighliner::tv::{Action, Button, TvName};
-use heighliner::{api, cli, config_file};
+use heighliner::{api, cli, config_file, couchdb};
 
 /// A control plane for a Tailscale fleet: keeps directories replicated with
 /// Syncthing, moves Bluetooth Peripherals between Nodes, and takes Remote
@@ -248,6 +249,14 @@ enum DbCommand {
         /// The Node; this one if none.
         node: Option<String>,
     },
+    /// Load a Backup's dump of a Database into a new database of this
+    /// Node's CouchDB, which only its administrators can read and which is
+    /// never replicated. Needs the systemd credential couchdb-password; the
+    /// README's Restoring a Database says how to run it.
+    Restore {
+        /// The dump, as `restic dump` writes it.
+        dump: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -379,6 +388,12 @@ fn main() -> ExitCode {
             })
             .map_err(|error| error.to_string())
         }),
+        Command::Db {
+            action: DbCommand::Restore { dump },
+        } => match on {
+            Some(_) => Err("db restore loads a dump into this Node's CouchDB only; run it on that Node, without --on".into()),
+            None => runtime().block_on(restore(&dump)),
+        },
         command => runtime().block_on(run_command(command, port, tailscale_socket, on)),
     };
     match result {
@@ -399,6 +414,28 @@ fn runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .expect("a tokio runtime starts")
+}
+
+/// Loads `dump` into a new database of the local CouchDB.
+async fn restore(dump: &Path) -> Result<(), String> {
+    let couchdb = couchdb::Client::from_systemd(&[]).map_err(|error| {
+        format!(
+            "{error}; run db restore through systemd-run, as the README's Restoring a Database says"
+        )
+    })?;
+    let target = restore::target();
+    let restored = restore::restore(&couchdb, dump, &target)
+        .await
+        .map_err(|error| format!("can't restore {}: {error}", dump.display()))?;
+    let header = restored.header;
+    println!(
+        "Restored {} revisions of Database {}, dumped from {}, into the new local CouchDB database {target}, at http://127.0.0.1:15984/{}. Only the local CouchDB's administrators can read it, and it isn't replicated or backed up.",
+        restored.revisions,
+        header.database,
+        header.name,
+        target.replace('$', "%24"),
+    );
+    Ok(())
 }
 
 /// Runs a command against this Node's daemon.
@@ -504,6 +541,7 @@ async fn run_command(
                     .pause_database(&database, node.as_deref(), false)
                     .await
             }
+            DbCommand::Restore { .. } => unreachable!("run apart"),
             DbCommand::Remove { database, node } => {
                 let shown = node.as_deref().unwrap_or(client.name());
                 client

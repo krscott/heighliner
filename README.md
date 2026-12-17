@@ -581,11 +581,9 @@ Database's UUID and local name, and its `_revs_limit`. Each line after holds a
 leaf revision of a document, as `_bulk_get?revs=true&attachments=true` gives
 it: every conflict and deleted leaf, and design documents, each with its
 revision history and its attachments inline. The last line,
-`{"end":true,"revisions":<n>}`, tells a whole dump from one cut short. To
-restore one, make a new, empty database under a name no Database is declared
-under, so it isn't replicated, set its `_revs_limit` from the first line, then
-load the leaves with `_bulk_docs` and `"new_edits": false`, which keeps their
-revisions. Each document's leaves are read together, but documents are read
+`{"end":true,"revisions":<n>}`, tells a whole dump from one cut short.
+`heighliner db restore` loads one back, as [Restoring](#restoring) says.
+Each document's leaves are read together, but documents are read
 in batches, so a dump taken while apps write holds each document as it was at
 some moment during the dump, as replication would copy it, not the whole
 Database at one moment. Local documents (`_local/`), such as replication
@@ -661,6 +659,40 @@ user (`services.heighliner.user`, as with `sudo -u <user>`), with
 they belong. As another user, restic would leave files in the repository that
 heighliner can't read. No other Node can read the repository
 through the Receiver.
+
+A Database's dump is restored for inspection into a new database of a Node's
+local CouchDB, leaving the Database itself alone. Dump it to a private file
+(`restic ls` lists the dumps), then load it on that Node, not with `--on`,
+with the local CouchDB's administrator credential:
+
+```sh
+dump=$(mktemp)
+restic dump --retry-lock 1h latest --tag heighliner-backup=knowledge \
+  /var/lib/heighliner/couchdb-dumps/knowledge/notes.ndjson >"$dump"
+sudo systemd-run --pipe --wait --quiet --collect \
+  -p LoadCredential=couchdb-password:/var/lib/heighliner-couchdb-password/password \
+  heighliner db restore "$dump"
+```
+
+It reads the whole dump first, and makes nothing if it's cut short or isn't a
+dump. Then it makes a database named `heighliner-restore$<time>-<random>`,
+which no Database can be declared under, so the daemon never replicates it,
+backs it up or lets a Database Client reach it, and only the local CouchDB's
+administrators can read it. It loads every revision as it was dumped, with its
+history, and design documents last, so that their validation doesn't refuse
+the others. It prints the database's URL, and fails if the local CouchDB
+doesn't then hold every revision, naming the first line it didn't take; the
+new database then holds only part of the dump. Read it, keeping the password
+out of command lines, and once done delete it the same way, with `-X DELETE`
+on its URL:
+
+```sh
+sudo sh -c '(printf "user = heighliner:"; cat /var/lib/heighliner-couchdb-password/password) |
+  curl -fsS --config - "http://127.0.0.1:15984/heighliner-restore%24<rest of its name>/_all_docs?include_docs=true"'
+```
+
+Heighliner copies nothing back into the Database; that is up to you or its
+application.
 
 ## Partition limits
 

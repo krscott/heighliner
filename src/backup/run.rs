@@ -1191,17 +1191,17 @@ mod tests {
             .restic(&on_disk, &["dump", "latest", &notes_dump])
             .await
             .unwrap();
-        let mut dumped = dump::Reader::new(&output.stdout[..]).unwrap();
-        let leaves: Vec<_> = dumped.by_ref().collect::<Result<_, _>>().unwrap();
-        assert_eq!(dumped.header.database, notes_id);
-        let leaves: Vec<&str> = leaves.iter().map(|leaf| leaf.get()).collect();
-        assert_eq!(leaves.len(), 3);
-        couch.send(Method::PUT, "/restored", "").await;
-        let body = format!(r#"{{"new_edits":false,"docs":[{}]}}"#, leaves.join(","));
-        couch
-            .send(Method::POST, "/restored/_bulk_docs", &body)
-            .await;
-        let leaves = |db: &'static str| {
+        let extracted = dir.path().join("notes.ndjson");
+        fs::write(&extracted, &output.stdout).unwrap();
+        let target = dump::restore::target();
+        let restored = dump::restore::restore(&couch.client, &extracted, &target)
+            .await
+            .unwrap();
+        assert_eq!(
+            (restored.header.database, restored.revisions),
+            (notes_id, 3)
+        );
+        let leaves = |db: String| {
             let couch = &couch;
             async move {
                 let ids = r#"{"docs":[{"id":"c"},{"id":"_design/app"}]}"#;
@@ -1209,7 +1209,8 @@ mod tests {
                 couch.send(Method::POST, &path, ids).await
             }
         };
-        assert_eq!(leaves("restored").await, leaves("notes").await);
+        let target = crate::http::percent_encode(&target);
+        assert_eq!(leaves(target).await, leaves("notes".into()).await);
 
         // Mixed with paths, both are taken.
         let mut mixed = Backup::new(vec![abs(&data)], vec![nas.clone()]);

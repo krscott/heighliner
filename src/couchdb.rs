@@ -373,6 +373,18 @@ impl Client {
         path: &str,
         body: Option<Value>,
     ) -> Result<Bytes, Error> {
+        let body = body.map_or_else(String::new, |v| v.to_string());
+        self.request_as(self.authorization.clone(), method, path, body)
+            .await
+    }
+
+    /// Sends `body`, JSON as it is, so that no number in it is rounded.
+    pub(crate) async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: String,
+    ) -> Result<Bytes, Error> {
         self.request_as(self.authorization.clone(), method, path, body)
             .await
     }
@@ -382,7 +394,7 @@ impl Client {
         authorization: HeaderValue,
         method: Method,
         path: &str,
-        body: Option<Value>,
+        body: String,
     ) -> Result<Bytes, Error> {
         let exchange = async {
             let stream = TcpStream::connect(self.address)
@@ -393,9 +405,7 @@ impl Client {
                 .uri(path)
                 .header(AUTHORIZATION, authorization)
                 .header(CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from(
-                    body.map_or_else(String::new, |v| v.to_string()),
-                )))
+                .body(Full::new(Bytes::from(body)))
                 .map_err(|_| Error::Transport)?;
             http::send(stream, &self.address.to_string(), request)
                 .await
@@ -418,10 +428,12 @@ impl Client {
         serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)
     }
 
-    /// Returns whether this call created it. PUT is atomic even if another
-    /// caller creates the Database first.
-    async fn ensure_database(&self, name: &DatabaseName) -> Result<bool, Error> {
-        match self.request(Method::PUT, &format!("/{name}"), None).await {
+    /// Creates database `name`, any name CouchDB takes, and returns
+    /// whether this call created it. PUT is atomic even if another caller
+    /// creates it first.
+    pub(crate) async fn create_database(&self, name: &str) -> Result<bool, Error> {
+        let path = format!("/{}", http::percent_encode(name));
+        match self.request(Method::PUT, &path, None).await {
             Ok(_) => Ok(true),
             Err(Error::Status(StatusCode::PRECONDITION_FAILED)) => Ok(false),
             Err(e) => Err(e),
@@ -587,7 +599,7 @@ impl Client {
         }
         let as_user = basic(name, password)?;
         match self
-            .request_as(as_user, Method::GET, "/_session", None)
+            .request_as(as_user, Method::GET, "/_session", String::new())
             .await
         {
             Ok(body) => {
@@ -695,9 +707,10 @@ impl Client {
         }
         let path = format!("/{name}/_security");
         let (created, mut security): (_, Value) = match self.get(&path).await {
-            Err(Error::Status(StatusCode::NOT_FOUND)) => {
-                (self.ensure_database(name).await?, self.get(&path).await?)
-            }
+            Err(Error::Status(StatusCode::NOT_FOUND)) => (
+                self.create_database(name.as_str()).await?,
+                self.get(&path).await?,
+            ),
             security => (false, security?),
         };
         let security_object = security.as_object_mut().ok_or(Error::InvalidResponse)?;

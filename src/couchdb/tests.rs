@@ -119,17 +119,18 @@ async fn database_creation_tolerates_a_race_but_not_other_failures() {
         (409, Value::Null),
     ])
     .await;
-    let db = DatabaseName::new("notes-1").unwrap();
-    assert!(client.ensure_database(&db).await.unwrap());
-    assert!(!client.ensure_database(&db).await.unwrap());
+    // Any name CouchDB takes, as a path segment.
+    let db = "notes$1";
+    assert!(client.create_database(db).await.unwrap());
+    assert!(!client.create_database(db).await.unwrap());
     assert!(matches!(
-        client.ensure_database(&db).await,
+        client.create_database(db).await,
         Err(Error::Status(StatusCode::CONFLICT))
     ));
     for _ in 0..3 {
         assert_eq!(
             requests.recv().await.unwrap(),
-            (Method::PUT, "/notes-1".into(), Value::Null)
+            (Method::PUT, "/notes%241".into(), Value::Null)
         );
     }
 }

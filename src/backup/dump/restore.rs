@@ -1,0 +1,199 @@
+//! Loads a dump into a new database of the local CouchDB, for inspection.
+//! Its name is one no Database can be declared under, so the daemon never
+//! places, replicates or backs it up, and only CouchDB's administrators
+//! can read it.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufReader, Seek};
+use std::path::Path;
+
+use hyper::Method;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::{Header, Reader, Revision, object};
+use crate::couchdb::Client;
+use crate::hlc::Timestamp;
+use crate::http::percent_encode;
+
+/// The most a request to load revisions holds, unless one revision is more.
+const BATCH_BYTES: usize = 16 * 1024 * 1024;
+const BATCH: usize = 1000;
+
+/// What [`restore`] loaded.
+pub struct Restored {
+    pub header: Header,
+    pub revisions: u64,
+}
+
+/// A new database name, which `$` keeps from being a Database's local name.
+pub fn target() -> String {
+    let at = Timestamp::now().to_string().to_lowercase().replace(':', "");
+    let mut random = [0; 4];
+    openssl::rand::rand_bytes(&mut random).expect("OpenSSL has randomness");
+    let random: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("heighliner-restore${at}-{random}")
+}
+
+/// Loads the dump at `path` into the new database `target`. It reads the
+/// whole dump before making `target`, and fails if `target` exists. Its
+/// errors say whether `target` was made, holding only part of the dump.
+pub async fn restore(couchdb: &Client, path: &Path, target: &str) -> Result<Restored, String> {
+    let mut file = File::open(path).map_err(|error| format!("can't read it: {error}"))?;
+    let mut reader = Reader::new(BufReader::new(&file))?;
+    let revisions = reader.by_ref().try_fold(0, |n, r| r.map(|_| n + 1))?;
+    let header = reader.header;
+    let db = format!("/{}", percent_encode(target));
+    let error = |error: crate::couchdb::Error| error.to_string();
+    match couchdb.create_database(target).await.map_err(error)? {
+        true => {}
+        false => return Err(format!("the local CouchDB already has a database {target}")),
+    }
+    let partial = |error: String| {
+        format!(
+            "{error}. The new database {target} holds only part of the dump, if any: read what it holds or delete it, as the README's Restoring a Database says"
+        )
+    };
+    let admins = json!({"names": [], "roles": ["_admin"]});
+    let security = json!({"admins": admins, "members": admins}).to_string();
+    let limit = header.revs_limit.to_string();
+    for (path, body) in [("_security", security), ("_revs_limit", limit)] {
+        let path = format!("{db}/{path}");
+        couchdb
+            .send(Method::PUT, &path, body)
+            .await
+            .map_err(|e| partial(error(e)))?;
+    }
+    // Design documents go last, so their validation can't refuse the others.
+    let mut refused = Refused::default();
+    let mut loaded = 0;
+    for design in [false, true] {
+        file.rewind()
+            .map_err(|error| partial(format!("can't read it: {error}")))?;
+        let mut again = Reader::new(BufReader::new(&file)).map_err(partial)?;
+        let mut batch = Batch::default();
+        for (line, revision) in (2..).zip(again.by_ref()) {
+            let revision = revision.map_err(partial)?;
+            let Some(Revision { _id, _rev, .. }) = object(revision.get()) else {
+                return Err(partial(format!("line {line} isn't a document revision")));
+            };
+            if _id.starts_with("_design/") != design {
+                continue;
+            }
+            let full = batch.body.len() + revision.get().len() > BATCH_BYTES;
+            if !batch.lines.is_empty() && (full || batch.lines.len() == BATCH) {
+                let batch = std::mem::take(&mut batch);
+                load(couchdb, &db, batch, &mut refused)
+                    .await
+                    .map_err(partial)?;
+            }
+            batch
+                .body
+                .push_str(if batch.lines.is_empty() { "" } else { "," });
+            batch.body.push_str(revision.get());
+            batch.lines.insert((_id, _rev), line);
+            loaded += 1;
+        }
+        load(couchdb, &db, batch, &mut refused)
+            .await
+            .map_err(partial)?;
+        if again.header != header {
+            return Err(partial("it changed while it was restored".into()));
+        }
+    }
+    if loaded != revisions {
+        return Err(partial("it changed while it was restored".into()));
+    }
+    if let Some((line, why)) = refused.first {
+        return Err(partial(format!(
+            "the local CouchDB didn't take {} of its {revisions} revisions, the first on line {line}: {why}",
+            refused.count
+        )));
+    }
+    Ok(Restored { header, revisions })
+}
+
+/// Revisions to load at once, by document ID and revision, with their line.
+#[derive(Default)]
+struct Batch {
+    body: String,
+    lines: BTreeMap<(String, String), u64>,
+}
+
+/// The revisions the local CouchDB didn't take, and the first's line and why.
+#[derive(Default)]
+struct Refused {
+    count: usize,
+    first: Option<(u64, String)>,
+}
+
+/// Loads `batch` into database `db`, and adds to `refused` each revision
+/// that CouchDB refused or that it doesn't have after.
+async fn load(
+    couchdb: &Client,
+    db: &str,
+    batch: Batch,
+    refused: &mut Refused,
+) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Saved {
+        id: String,
+        rev: String,
+        error: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Missing {
+        missing: Vec<String>,
+    }
+    let (Some(first), Some(last)) = (batch.lines.values().min(), batch.lines.values().max()) else {
+        return Ok(());
+    };
+    let error =
+        |error: crate::couchdb::Error| format!("can't load lines {first} to {last}: {error}");
+    let invalid = || error(crate::couchdb::Error::InvalidResponse);
+    let body = format!(r#"{{"new_edits":false,"docs":[{}]}}"#, batch.body);
+    let path = format!("{db}/_bulk_docs");
+    let saved = couchdb
+        .send(Method::POST, &path, body)
+        .await
+        .map_err(error)?;
+    // With new_edits false, CouchDB lists only what it refused.
+    let saved: Vec<Saved> = serde_json::from_slice(&saved).map_err(|_| invalid())?;
+    let mut why = BTreeMap::new();
+    for Saved { id, rev, error } in saved {
+        // Its reason may quote the documents, and isn't shown.
+        let error = error.filter(|e| e.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        why.insert((id, rev), error.unwrap_or_else(|| "refused".into()));
+    }
+    // Given a revision whose history ends in another, CouchDB saves that
+    // other one instead, and says nothing, so what it holds is checked.
+    let mut revs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (id, rev) in batch.lines.keys() {
+        revs.entry(id).or_default().push(rev);
+    }
+    let path = format!("{db}/_revs_diff");
+    let diff = couchdb
+        .send(Method::POST, &path, json!(revs).to_string())
+        .await
+        .map_err(error)?;
+    let diff: BTreeMap<String, Missing> = serde_json::from_slice(&diff).map_err(|_| invalid())?;
+    for (id, missing) in diff {
+        for rev in missing.missing {
+            let key = (id.clone(), rev);
+            let line = *batch.lines.get(&key).ok_or_else(invalid)?;
+            let why = why
+                .remove(&key)
+                .unwrap_or_else(|| "it's missing after loading".into());
+            refused.count += 1;
+            if refused
+                .first
+                .as_ref()
+                .is_none_or(|(first, _)| line < *first)
+            {
+                refused.first = Some((line, why));
+            }
+        }
+    }
+    Ok(())
+}

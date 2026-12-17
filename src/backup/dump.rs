@@ -356,5 +356,6 @@ fn header(line: &str) -> Result<Header, String> {
     })
 }
 
+pub mod restore;
 #[cfg(test)]
 mod tests;

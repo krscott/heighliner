@@ -3,6 +3,7 @@
 //! page fetched again whenever the daemon signals a change over
 //! Server-Sent Events; without it, pages refresh on a timer.
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -24,6 +25,8 @@ use crate::api::{
     Replication, Status,
 };
 use crate::bluetooth;
+use crate::config::Config;
+use crate::database::{DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
 use crate::http::percent_encode;
 use crate::model::{Direction, ItemId, ReplicaState, Role};
@@ -34,6 +37,8 @@ use crate::tailscale::LocalApi;
 const ITEMS: &str = "/items";
 /// The Data page's Backups.
 const BACKUPS: &str = "/items#backups";
+/// The Data page's Databases.
+const DATABASES: &str = "/items#databases";
 
 /// This Node's Data Conflicts, in the Data app.
 const CONFLICTS: &str = "/conflicts";
@@ -912,6 +917,11 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
     let status = &status;
     let now = Timestamp::now();
+    // Only a Node that runs its local CouchDB holds its Databases.
+    let joinable = api
+        .database_health
+        .is_some()
+        .then(|| joinable(&api.db.lock().unwrap().config(), status));
     let main = html! {
         h1 { "Data" }
         @for alert in bar::alerts(status, &conflicts).iter().filter(|alert| alert.app == Some(App::Data)) {
@@ -954,9 +964,14 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                 }
             }
         }
-        @if !status.databases.is_empty() {
+        @if let Some(joinable) = &joinable {
+            @let here = node_name(status, &status.node);
             section #databases {
-                h2 { "Databases on " (node_name(status, &status.node)) }
+                h2 { "Databases on " (here) }
+                @if status.databases.is_empty() {
+                    p.note { "This Node declares no Databases." }
+                }
+                (database_forms(&here, joinable))
                 ul.cards {
                     @for database in &status.databases { (database_card(now, status, database)) }
                 }
@@ -965,6 +980,69 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     };
     let place = place(status, ITEMS);
     page(status, &api.here(), place, "Data", StatusCode::OK, main)
+}
+
+/// The Databases the Node answering `status` can join: those a Node still
+/// in the Fleet declares and it doesn't, each with the name most Nodes
+/// give it.
+fn joinable(config: &Config, status: &Status) -> Vec<(DatabaseId, DatabaseName)> {
+    let mine: BTreeSet<DatabaseId> = config
+        .databases
+        .get(&status.node)
+        .into_iter()
+        .flat_map(|declared| declared.values().map(|declaration| declaration.id))
+        .collect();
+    let mut joinable: Vec<_> = config
+        .databases
+        .iter()
+        .filter(|(node, _)| !status.departed(node))
+        .flat_map(|(_, declared)| declared.values().map(|declaration| declaration.id))
+        .filter(|id| !mine.contains(id))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|id| Some((id, config.database_name(id)?.clone())))
+        .collect();
+    joinable.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+    joinable
+}
+
+/// Declaring a Database on this Node, `here`: a new one, or one of
+/// `joinable`, which the form names by UUID.
+fn database_forms(here: &str, joinable: &[(DatabaseId, DatabaseName)]) -> Markup {
+    html! {
+        details.form {
+            summary { "Create a Database" }
+            form.stack method="post" action=(local(actions::CREATE_DATABASE)) {
+                p.note { "A new, empty Database on " (here) ". Other Nodes join it from their own Data page." }
+                label {
+                    "Local name "
+                    input name="name" required autocapitalize="none" spellcheck="false" placeholder="notes";
+                }
+                p.note { "Start with a-z and use only a-z, 0-9, _ and -." }
+                button { "Create" }
+            }
+        }
+        @if !joinable.is_empty() {
+            details.form {
+                summary { "Join a Database" }
+                form.stack method="post" action=(local(actions::JOIN_DATABASE)) {
+                    p.note { "Declare a Database other Nodes declare on " (here) " too, which then pulls its documents." }
+                    label {
+                        "Database "
+                        select name="database" required {
+                            option value="" { "Choose one" }
+                            @for (id, name) in joinable { option value=(id) { (name) " · " (id) } }
+                        }
+                    }
+                    label {
+                        "Local name "
+                        input name="name" autocapitalize="none" spellcheck="false" placeholder="the name most Nodes give it";
+                    }
+                    button { "Join" }
+                }
+            }
+        }
+    }
 }
 
 /// Pausing, resuming and removing `replica` of `item`, coming `back`.

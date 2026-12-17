@@ -8,12 +8,13 @@
 export function bar(signal) {
   if (typeof audio === "function") audio(signal);
 
-  // Keep wheel input from changing volume or a focused number field.
+  // Keep wheel input from changing volume or a focused number field or
+  // choice.
   function preventWheel(event) {
     if (event.target.matches(':focus, [type="range"]')) event.preventDefault();
   }
   function protectFields() {
-    for (const field of document.querySelectorAll('input[type="range"], input[type="number"]')) {
+    for (const field of document.querySelectorAll('input[type="range"], input[type="number"], select')) {
       field.addEventListener("wheel", preventWheel, { passive: false });
     }
   }

@@ -17,9 +17,13 @@ use axum::routing::post;
 use maud::html;
 use serde::Deserialize;
 
-use super::{CONFLICTS, ITEMS, PERIPHERALS, item_href, outcome_page};
-use crate::api::{self, AddReplica, Done, PeripheralAction, Resolve, Track};
+use super::{CONFLICTS, DATABASES, ITEMS, PERIPHERALS, item_href, outcome_page};
+use crate::api::{
+    self, AddDatabase, AddReplica, CreateDatabase, DeclaredDatabase, Done, PeripheralAction,
+    Resolve, Track,
+};
 use crate::daemon::api::{Api, Refusal};
+use crate::database::DatabaseId;
 use crate::http::percent_encode;
 use crate::model::ItemId;
 use crate::tailscale::LocalApi;
@@ -29,6 +33,8 @@ pub(super) const KEEP: &str = "/ui/conflicts/keep";
 pub(super) const SWAP: &str = "/ui/conflicts/swap";
 pub(super) const FORGET: &str = "/ui/forget";
 pub(super) const PERIPHERAL: &str = "/ui/peripherals";
+pub(super) const CREATE_DATABASE: &str = "/ui/databases";
+pub(super) const JOIN_DATABASE: &str = "/ui/databases/join";
 
 pub(super) fn item_paused(item: ItemId) -> String {
     format!("/ui/items/{item}/paused")
@@ -68,6 +74,8 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
         .route(SWAP, post(swap::<T>))
         .route(FORGET, post(forget::<T>))
         .route(PERIPHERAL, post(peripheral::<T>))
+        .route(CREATE_DATABASE, post(create_database::<T>))
+        .route(JOIN_DATABASE, post(join_database::<T>))
         .layer(middleware::from_fn(same_origin))
         .with_state(api)
 }
@@ -197,6 +205,73 @@ async fn track<T: LocalApi + Clone>(
     match tracked {
         Ok(id) => Redirect::to(&super::local(item_href(id))).into_response(),
         Err(refused) => done(&api, "track it", Err(refused), ITEMS.to_owned()).await,
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateDatabaseForm {
+    name: String,
+}
+
+/// Declares a new Database on this Node.
+async fn create_database<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    form: Result<Form<CreateDatabaseForm>, FormRejection>,
+) -> Response {
+    let created = async {
+        let create = CreateDatabase {
+            name: fields(form)?.name.trim().to_owned(),
+            node: None,
+            id: None,
+        };
+        api.create_database(create).await
+    }
+    .await;
+    declared(&api, "create the Database", created).await
+}
+
+#[derive(Deserialize)]
+struct JoinDatabaseForm {
+    /// Its UUID.
+    database: String,
+    #[serde(default)]
+    name: String,
+}
+
+/// Declares on this Node a Database other Nodes declare, by its UUID
+/// only: a local name could name another Database.
+async fn join_database<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    form: Result<Form<JoinDatabaseForm>, FormRejection>,
+) -> Response {
+    let joined = async {
+        let form = fields(form)?;
+        let id: DatabaseId = form.database.parse().map_err(|_| {
+            Refusal(
+                StatusCode::BAD_REQUEST,
+                "choose a Database to join from the list".to_owned(),
+            )
+        })?;
+        let add = AddDatabase {
+            node: None,
+            name: Some(form.name.trim().to_owned()).filter(|name| !name.is_empty()),
+        };
+        api.add_database(&id.to_string(), add).await
+    }
+    .await;
+    declared(&api, "join the Database", joined).await
+}
+
+/// Goes to the Data page's Databases once one is declared, or shows why
+/// `what` failed.
+async fn declared<T: LocalApi + Clone>(
+    api: &Api<T>,
+    what: &str,
+    result: Result<DeclaredDatabase, Refusal>,
+) -> Response {
+    match result {
+        Ok(_) => Redirect::to(&super::local(DATABASES)).into_response(),
+        Err(refused) => done(api, what, Err(refused), ITEMS.to_owned()).await,
     }
 }
 

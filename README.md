@@ -111,6 +111,8 @@ it couldn't write. Status shows no document bodies, and heighliner resolves no
 conflicts: an application picks the winner and deletes the other revisions.
 The web UI's Data page shows the same for the Node serving it, without
 first-seen times. Both name at most 10 conflicted documents per Database.
+When the Node runs its local CouchDB, the page also creates a Database there,
+or joins one other Nodes declare, chosen by name and submitted by UUID.
 
 #### Database Clients
 
@@ -214,7 +216,8 @@ Versions and Data Conflicts: removing a Replica or untracking an Item leaves its
 files in place, and `sync` refuses a path that already holds files unless you
 pass `--adopt`.
 
-The web UI does everything the CLI does but `db`. Open it from any of your
+The web UI does everything the CLI does, except that of `db` it only creates
+and joins Databases on the Node serving it. Open it from any of your
 devices, including a phone, at `http://<node>.<tailnet>.ts.net:7130/` or the Node's
 Tailscale IP. The short MagicDNS name isn't accepted. Open Apps to find Home,
 Data, Peripherals, KB/M (Remote Input) and TV Remote. Home shows the Nodes

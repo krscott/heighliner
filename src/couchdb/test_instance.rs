@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use http_body_util::Full;
 use hyper::Method;
+use hyper::body::Bytes;
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -132,6 +135,32 @@ impl CouchDb {
             "url": format!("http://{}/{name}", self.client.address),
             "auth": {"basic": {"username": "heighliner", "password": PASSWORD}},
         })
+    }
+
+    /// Sends `body`, JSON, to `path` by `method`, as the administrator,
+    /// and returns the reply's JSON.
+    pub(crate) async fn send(&self, method: Method, path: &str, body: &str) -> Value {
+        let stream = tokio::net::TcpStream::connect(self.client.address)
+            .await
+            .unwrap();
+        let request = hyper::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(AUTHORIZATION, self.client.authorization.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body.to_owned())))
+            .unwrap();
+        let address = self.client.address.to_string();
+        let (status, reply) = crate::http::send(stream, &address, request).await.unwrap();
+        let reply = String::from_utf8(reply.to_vec()).unwrap();
+        assert!(status.is_success(), "{path}: {status}: {reply}");
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    /// The text of the reply to a GET of `path`.
+    pub(crate) async fn text(&self, path: &str) -> String {
+        let reply = self.client.request(Method::GET, path, None).await.unwrap();
+        String::from_utf8(reply.to_vec()).unwrap()
     }
 }
 

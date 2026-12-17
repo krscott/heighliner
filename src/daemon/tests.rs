@@ -1744,7 +1744,7 @@ async fn backup_config_changes_signal_backups_on_reload_and_pull() {
         .await
         .unwrap();
     let _a_servers = a.listen().await.unwrap();
-    let backups = Backups::open(b_dir.path(), crate::backup::DEFAULT_PORT, None).unwrap();
+    let backups = Backups::open(b_dir.path(), crate::backup::DEFAULT_PORT, None, None).unwrap();
     let mut woke = backups.subscribe_config_changed();
     let b = Daemon::open(tailnet("127.0.0.2", &["127.0.0.1"]), b_dir.path(), port)
         .await

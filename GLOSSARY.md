@@ -95,7 +95,7 @@ _Avoid_: TTL, grace period
 ## Backups
 
 **Backup**:
-Snapshots of chosen paths on a Node, taken with restic on a schedule and kept
+Snapshots of chosen paths and Databases on a Node, taken with restic on a schedule and kept
 at each of its Destinations, where the Node can add snapshots but not delete
 them, for as long as its `keep` says. Declared in the Node's config file.
 _Avoid_: Archive, sync (a Backup keeps history; replication doesn't)

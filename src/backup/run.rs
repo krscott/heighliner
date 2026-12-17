@@ -14,8 +14,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 
+use super::dump::{self, Dumps};
 use super::sqlite::{self, Staged};
 use super::{Backup, BackupName, Destination, REPOSITORY_MARKER, schedule, snapshot_tag};
+use crate::couchdb;
+use crate::database::{DatabaseDeclaration, DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
 use crate::model::{AbsPath, NodeId};
 use crate::tailscale::Tailnet;
@@ -156,6 +159,11 @@ pub struct Runner {
     /// Where each Backup's database copies are made, in a directory named
     /// by the Backup, while it runs.
     copies_dir: PathBuf,
+    /// Where each Backup's Database dumps are made, in a directory named
+    /// by the Backup, while it runs.
+    dumps_dir: PathBuf,
+    /// The local CouchDB, if this Node runs one.
+    couchdb: Option<couchdb::Client>,
     state: Mutex<State>,
     /// Held while looking for a repository not yet found and making it, so
     /// two Backups sending to one don't both make it.
@@ -165,9 +173,11 @@ pub struct Runner {
 /// What a run's snapshots take, made ready once for all its Destinations.
 struct Prepared {
     /// The paths each snapshot takes: the Backup's, less its databases'
-    /// live files, and the directory of its database copies, if it has any.
+    /// live files, and the directories of its database copies and dumps,
+    /// if it has any.
     targets: Vec<String>,
     staged: Option<Staged>,
+    dumps: Option<Dumps>,
 }
 
 impl Runner {
@@ -182,19 +192,32 @@ impl Runner {
             Err(error) if error.kind() == io::ErrorKind::NotFound => State::default(),
             Err(error) => return Err(error),
         };
-        // Copies left by a run that was stopped with the daemon.
-        // As restic's ls names it: absolute, with no links or `..`.
-        let copies_dir = fs::canonicalize(state_dir)?.join("sqlite");
-        sqlite::remove(&copies_dir)?;
+        // As restic's ls names them: absolute, with no links or `..`.
+        let (copies_dir, dumps_dir) = {
+            let state_dir = fs::canonicalize(state_dir)?;
+            (state_dir.join("sqlite"), state_dir.join("couchdb-dumps"))
+        };
+        // Left by a run that was stopped with the daemon.
+        super::remove_dir(&copies_dir)?;
+        super::remove_dir(&dumps_dir)?;
         Ok(Self {
             password_file,
             port,
             state_file,
             cache_dir: state_dir.join("restic-cache"),
             copies_dir,
+            dumps_dir,
+            couchdb: None,
             state: Mutex::new(state),
             making: Arc::default(),
         })
+    }
+
+    /// Makes Backups dump their Databases from `couchdb`, if this Node runs
+    /// one.
+    pub fn with_couchdb(mut self, couchdb: Option<couchdb::Client>) -> Self {
+        self.couchdb = couchdb;
+        self
     }
 
     /// How each Backup last went at each destination.
@@ -301,12 +324,14 @@ impl Runner {
     /// Runs `backup`, named `name`, from this Node, `me`, at `destinations`,
     /// and keeps how it went at each as soon as it's known, so a run
     /// stopped partway keeps what it took. Its hook runs, and its
-    /// databases are copied, once, and only if a destination's receiver
-    /// answers, so a retry at one that is down doesn't redo them.
+    /// databases are copied and dumped, once, and only if a destination's
+    /// receiver answers, so a retry at one that is down doesn't redo them.
+    /// `databases` are this Node's Database Declarations.
     pub async fn run(
         &self,
         name: &BackupName,
         backup: &Backup,
+        databases: &BTreeMap<DatabaseName, DatabaseDeclaration>,
         destinations: &[Destination],
         me: &NodeId,
         tailnet: &Tailnet,
@@ -332,7 +357,7 @@ impl Runner {
         if answering.is_empty() {
             return tried;
         }
-        let prepared = self.prepare(name, backup).await;
+        let prepared = self.prepare(name, backup, databases).await;
         for (destination, addr) in answering {
             let taken = match &prepared {
                 Ok(prepared) => {
@@ -378,10 +403,24 @@ impl Runner {
         Ok(addr)
     }
 
-    /// Runs `backup`'s hook, then copies its databases, if it has any,
-    /// and works out what `name`'s snapshots take, failing if that's
-    /// nothing.
-    async fn prepare(&self, name: &BackupName, backup: &Backup) -> Result<Prepared, String> {
+    /// Runs `backup`'s hook, then copies its SQLite databases and dumps
+    /// its Databases, declared in `databases`, if it has any, and works out
+    /// what `name`'s snapshots take, failing if that's nothing.
+    async fn prepare(
+        &self,
+        name: &BackupName,
+        backup: &Backup,
+        databases: &BTreeMap<DatabaseName, DatabaseDeclaration>,
+    ) -> Result<Prepared, String> {
+        let selected = select(&backup.databases, databases)?;
+        let couchdb = match (&self.couchdb, selected.is_empty()) {
+            (_, true) => None,
+            (Some(couchdb), false) => Some(couchdb),
+            (None, false) => return Err(
+                "databases: this Node doesn't run heighliner's local CouchDB; enable services.heighliner.databases"
+                    .to_owned(),
+            ),
+        };
         if let Some(hook) = &backup.hook {
             run_hook(hook).await?;
         }
@@ -406,6 +445,15 @@ impl Runner {
         if let Some(staged) = staged.as_ref().filter(|staged| !staged.copies.is_empty()) {
             targets.push(staged.dir.to_string_lossy().into_owned());
         }
+        let dumps = match couchdb {
+            Some(couchdb) => {
+                let dir = self.dumps_dir.join(name.as_str());
+                let dumps = dump::stage(couchdb, &selected, dir).await?;
+                targets.push(dumps.dir.to_string_lossy().into_owned());
+                Some(dumps)
+            }
+            None => None,
+        };
         // Its paths are only databases, none of which it copied.
         if targets.is_empty() {
             let unread = staged.map(|staged| staged.unread.join("; "));
@@ -414,7 +462,11 @@ impl Runner {
                 None => "nothing to snapshot: its databases are gone".to_owned(),
             });
         }
-        Ok(Prepared { targets, staged })
+        Ok(Prepared {
+            targets,
+            staged,
+            dumps,
+        })
     }
 
     /// Keeps that `name`'s try at `destination` just took a snapshot,
@@ -587,10 +639,7 @@ impl Runner {
             Some(INCOMPLETE) => Some(restic_tail(&output)),
             _ => return Err(restic_tail(&output).into()),
         };
-        let left_out = match staged {
-            Some(staged) => self.copies_left_out(&repository, &output, staged).await,
-            None => None,
-        };
+        let left_out = self.left_out(&repository, &output, prepared).await;
         // Its own notes last, which shortening keeps.
         let unread = staged.into_iter().flat_map(|staged| &staged.unread);
         let missing: Vec<&str> = missing
@@ -602,20 +651,29 @@ impl Runner {
         Ok((!missing.is_empty()).then(|| shorten(&missing.join("; "))))
     }
 
-    /// What of `staged`'s copies the snapshot in `repository` that
-    /// `backup`, restic's output, says it took left out, as its excludes
-    /// may, if anything.
-    async fn copies_left_out(
+    /// What of `prepared`'s database copies and dumps the snapshot in
+    /// `repository` that `backup`, restic's output, says it took left out,
+    /// as its excludes may, if anything.
+    async fn left_out(
         &self,
         repository: &str,
         backup: &Output,
-        staged: &Staged,
+        prepared: &Prepared,
     ) -> Option<String> {
-        if staged.copies.is_empty() {
+        let staged = (prepared.staged.as_ref()).filter(|staged| !staged.copies.is_empty());
+        let dumps = prepared.dumps.as_ref();
+        let dirs: Vec<String> = (staged.map(|staged| &staged.dir).into_iter())
+            .chain(dumps.map(|dumps| &dumps.dir))
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .collect();
+        if dirs.is_empty() {
             return None;
         }
-        let unchecked =
-            |why: String| Some(format!("can't check its database copies are in it: {why}"));
+        let unchecked = |why: String| {
+            Some(format!(
+                "can't check the copies and dumps of its databases are in it: {why}"
+            ))
+        };
         let Some(snapshot) = String::from_utf8_lossy(&backup.stdout)
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -623,9 +681,8 @@ impl Runner {
         else {
             return unchecked("restic didn't say which snapshot it took".to_owned());
         };
-        let dir = staged.dir.to_string_lossy();
         // Waiting, as the snapshot did, for the receiver's retention.
-        let args = [
+        let mut args = vec![
             "ls",
             "--json",
             "--recursive",
@@ -633,8 +690,8 @@ impl Runner {
             "1h",
             &snapshot,
             "--",
-            &dir,
         ];
+        args.extend(dirs.iter().map(String::as_str));
         let listed = match self.restic(repository, &args).await {
             Ok(listed) if listed.status.success() => listed,
             Ok(listed) => return unchecked(restic_tail(&listed)),
@@ -647,19 +704,28 @@ impl Runner {
                 Some(node.get("path")?.as_str()?.to_owned())
             })
             .collect();
-        let left_out: Vec<String> = staged
-            .copies
-            .iter()
-            .filter(|copy| !taken.contains(copy.to_string_lossy().as_ref()))
-            .filter_map(|copy| copy.strip_prefix(&staged.dir).ok())
+        let is_taken = |path: &Path| taken.contains(path.to_string_lossy().as_ref());
+        let copies: Vec<String> = (staged.into_iter())
+            .flat_map(|staged| {
+                (staged.copies.iter())
+                    .filter(|copy| !is_taken(copy))
+                    .filter_map(|copy| copy.strip_prefix(&staged.dir).ok())
+            })
             .map(|database| format!("/{}", database.display()))
             .collect();
-        (!left_out.is_empty()).then(|| {
-            format!(
-                "it's missing the copies of its databases {}; do its excludes leave them out?",
-                left_out.join(", ")
-            )
-        })
+        let dumps: Vec<&str> = (dumps.into_iter())
+            .flat_map(|dumps| &dumps.files)
+            .filter(|(dump, _)| !is_taken(dump))
+            .map(|(_, database)| database.as_str())
+            .collect();
+        let left_out: Vec<String> = [("copies", copies.join(", ")), ("dumps", dumps.join(", "))]
+            .into_iter()
+            .filter(|(_, databases)| !databases.is_empty())
+            .map(|(what, databases)| {
+                format!("it's missing the {what} of its databases {databases}; do its excludes leave them out?")
+            })
+            .collect();
+        (!left_out.is_empty()).then(|| left_out.join("; "))
     }
 
     async fn restic(&self, repository: &str, args: &[&str]) -> Result<Output, String> {
@@ -803,6 +869,23 @@ async fn read_tail(pipe: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
         }
     }
     kept
+}
+
+/// The Databases named in `names`, each with the one `declared` under its
+/// name.
+fn select(
+    names: &[DatabaseName],
+    declared: &BTreeMap<DatabaseName, DatabaseDeclaration>,
+) -> Result<Vec<(DatabaseName, DatabaseId)>, String> {
+    names
+        .iter()
+        .map(|name| match declared.get(name) {
+            Some(declaration) => Ok((name.clone(), declaration.id)),
+            None => Err(format!(
+                "databases: this Node declares no Database named {name} in its databases"
+            )),
+        })
+        .collect()
 }
 
 /// Where the receiver of `destination`, which may be this Node, serves its
@@ -984,6 +1067,204 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn database_dumps_go_in_snapshots_and_restore() {
+        use crate::couchdb::test_instance::CouchDb;
+        use crate::database::DatabaseId;
+        use hyper::Method;
+
+        let notes_id: DatabaseId = "dd7d9254-577f-44a8-a71c-2b25ec016a71".parse().unwrap();
+        let tasks_id: DatabaseId = "0f8fad5b-d9cb-469f-a165-70867728950e".parse().unwrap();
+        let (notes, tasks) = (
+            DatabaseName::new("notes").unwrap(),
+            DatabaseName::new("tasks").unwrap(),
+        );
+        let couch = CouchDb::start().await;
+        for (name, id) in [(&notes, notes_id), (&tasks, tasks_id)] {
+            couch.client.claim(name, id).await.unwrap().unwrap();
+        }
+        let conflict = serde_json::json!({"new_edits": false, "docs": [
+            {"_id": "c", "_rev": "1-aaa", "v": 1},
+            {"_id": "c", "_rev": "1-bbb", "v": 2},
+            {"_id": "_design/app", "_rev": "1-ccc", "views": {}},
+        ]});
+        couch
+            .send(Method::POST, "/notes/_bulk_docs", &conflict.to_string())
+            .await;
+        couch
+            .send(Method::PUT, "/tasks/t", r#"{"done":false}"#)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, data, dest) = (
+            dir.path().join("s"),
+            dir.path().join("data"),
+            dir.path().join("dest"),
+        );
+        for dir in [&state, &data, &dest] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(data.join("file"), "kept").unwrap();
+        let password = dir.path().join("password");
+        fs::write(&password, "secret").unwrap();
+        let (dest, tailnet) = (abs(&dest), tailnet());
+        let alpha = tailnet.me().id.clone();
+        let receiver = Arc::new(Receiver::new(state.clone()));
+        receiver.serve(BTreeMap::from([(
+            dest.clone(),
+            BTreeSet::from([alpha.clone()]),
+        )]));
+        wait_for(&state.join("receiver-0.sock")).await;
+        let as_alpha = serve_as(&receiver, &alpha).await;
+        let open = |couchdb: Option<couchdb::Client>| {
+            Runner::open(&state, Some(password.clone()), as_alpha.port())
+                .unwrap()
+                .with_couchdb(couchdb)
+        };
+        let runner = open(Some(couch.client.clone()));
+        let nas: Destination = format!("nas:{dest}").parse().unwrap();
+        let declared = |pairs: &[(&DatabaseName, DatabaseId)]| -> BTreeMap<_, _> {
+            pairs
+                .iter()
+                .map(|(name, id)| {
+                    let declaration = DatabaseDeclaration {
+                        id: *id,
+                        paused: true,
+                    };
+                    ((*name).clone(), declaration)
+                })
+                .collect()
+        };
+        // Paused only stops replication: the Database is still backed up.
+        let databases = declared(&[(&notes, notes_id), (&tasks, tasks_id)]);
+        let name = BackupName::new("db").unwrap();
+        let mut only = Backup::new(Vec::new(), vec![nas.clone()]);
+        only.databases = vec![notes.clone(), tasks.clone()];
+        only.check().unwrap();
+        let at = std::slice::from_ref(&nas);
+        let run =
+            async |runner: &Runner,
+                   backup: &Backup,
+                   databases: &BTreeMap<DatabaseName, DatabaseDeclaration>| {
+                runner
+                    .run(&name, backup, databases, at, &alpha, &tailnet)
+                    .await
+                    .remove(&nas)
+                    .unwrap()
+            };
+        let taken = run(&runner, &only, &databases).await;
+        assert_eq!((taken.error, taken.missing), (None, None));
+        assert!(
+            !state.join("couchdb-dumps/db").exists(),
+            "the dumps are removed"
+        );
+
+        let on_disk = crate::backup::repository(&dest, &alpha);
+        let restic = |args: &'static [&'static str]| {
+            let (runner, on_disk) = (&runner, &on_disk);
+            async move {
+                let output = runner.restic(on_disk, args).await.unwrap();
+                assert!(output.status.success(), "{}", tail(&output));
+                String::from_utf8(output.stdout).unwrap()
+            }
+        };
+        let dumps = format!(
+            "{}/couchdb-dumps/db",
+            fs::canonicalize(&state).unwrap().display()
+        );
+        let files = |listed: String| -> BTreeSet<String> {
+            listed
+                .lines()
+                .filter(|line| line.ends_with(".ndjson") || line.contains("/data/"))
+                .map(str::to_owned)
+                .collect()
+        };
+        let (notes_dump, tasks_dump) = (
+            format!("{dumps}/notes.ndjson"),
+            format!("{dumps}/tasks.ndjson"),
+        );
+        assert_eq!(
+            files(restic(&["ls", "latest"]).await),
+            BTreeSet::from([notes_dump.clone(), tasks_dump.clone()])
+        );
+        // What the snapshot holds restores the Database as it was.
+        let output = runner
+            .restic(&on_disk, &["dump", "latest", &notes_dump])
+            .await
+            .unwrap();
+        let dumped = String::from_utf8(output.stdout).unwrap();
+        let mut lines: Vec<&str> = dumped.lines().collect();
+        let end: serde_json::Value = serde_json::from_str(lines.pop().unwrap()).unwrap();
+        let header: serde_json::Value = serde_json::from_str(lines.remove(0)).unwrap();
+        assert_eq!(header["database"], notes_id.to_string());
+        assert_eq!(end, serde_json::json!({"end": true, "revisions": 3}));
+        couch.send(Method::PUT, "/restored", "").await;
+        let body = format!(r#"{{"new_edits":false,"docs":[{}]}}"#, lines.join(","));
+        couch
+            .send(Method::POST, "/restored/_bulk_docs", &body)
+            .await;
+        let leaves = |db: &'static str| {
+            let couch = &couch;
+            async move {
+                let ids = r#"{"docs":[{"id":"c"},{"id":"_design/app"}]}"#;
+                let path = format!("/{db}/_bulk_get?revs=true");
+                couch.send(Method::POST, &path, ids).await
+            }
+        };
+        assert_eq!(leaves("restored").await, leaves("notes").await);
+
+        // Mixed with paths, both are taken.
+        let mut mixed = Backup::new(vec![abs(&data)], vec![nas.clone()]);
+        mixed.databases = vec![notes.clone()];
+        let taken = run(&runner, &mixed, &databases).await;
+        assert_eq!((taken.error, taken.missing), (None, None));
+        let data_file = format!("{}/file", data.display());
+        let listed = restic(&["ls", "latest"]).await;
+        assert!(listed.lines().any(|line| line == data_file), "{listed}");
+        assert!(listed.lines().any(|line| line == notes_dump), "{listed}");
+
+        // Excludes leaving out a dump take a snapshot that says so.
+        let mut excluding = mixed.clone();
+        excluding.excludes = vec!["*.ndjson".into()];
+        let taken = run(&runner, &excluding, &databases).await;
+        assert_eq!(
+            taken.missing.as_deref(),
+            Some("it's missing the dumps of its databases notes; do its excludes leave them out?")
+        );
+
+        // A Database that can't be dumped takes no snapshot.
+        let snapshots = || async {
+            let listed = restic(&["snapshots", "--json"]).await;
+            serde_json::from_str::<Vec<serde_json::Value>>(&listed)
+                .unwrap()
+                .len()
+        };
+        let before = snapshots().await;
+        let swapped = declared(&[(&notes, tasks_id), (&tasks, notes_id)]);
+        mixed.databases.push(tasks.clone());
+        for (runner, databases, error) in [
+            (
+                &runner,
+                declared(&[(&notes, notes_id)]),
+                "databases: this Node declares no Database named tasks in its databases".to_owned(),
+            ),
+            (
+                &runner,
+                swapped,
+                format!("can't dump the database notes: the local CouchDB has no database notes marked as holding Database {tasks_id}; the daemon's log says why it couldn't place it"),
+            ),
+            (
+                &open(None),
+                databases.clone(),
+                "databases: this Node doesn't run heighliner's local CouchDB; enable services.heighliner.databases".to_owned(),
+            ),
+        ] {
+            let taken = run(runner, &mixed, &databases).await;
+            assert_eq!(taken.error, Some(error));
+        }
+        assert_eq!(snapshots().await, before);
+    }
+
+    #[tokio::test]
     async fn snapshots_go_through_the_receiver_append_only() {
         let dir = tempfile::tempdir().unwrap();
         let (state, data) = (dir.path().join("s"), dir.path().join("data"));
@@ -1041,7 +1322,14 @@ mod tests {
                 (&runner, &name, &backup, &alpha, &tailnet);
             async move {
                 runner
-                    .run(name, backup, &destinations, alpha, tailnet)
+                    .run(
+                        name,
+                        backup,
+                        &BTreeMap::new(),
+                        &destinations,
+                        alpha,
+                        tailnet,
+                    )
                     .await
             }
         };
@@ -1068,7 +1356,9 @@ mod tests {
         let at = first[&nas].at;
         let due = runner.due(&name, &added, at).await.unwrap();
         assert_eq!(due, std::slice::from_ref(&new));
-        runner.run(&name, &added, &due, &alpha, &tailnet).await;
+        runner
+            .run(&name, &added, &BTreeMap::new(), &due, &alpha, &tailnet)
+            .await;
         assert_eq!(runner.last_runs()[&name][&laptop], first[&laptop]);
         // Taken out again, it is forgotten, so it's new if put back.
         runner.forget_others(&BTreeMap::from([(name.clone(), backup.clone())]), &alpha);
@@ -1089,7 +1379,14 @@ mod tests {
         let mut hooked = backup.clone();
         hooked.hook = Some("false".into());
         let third = runner
-            .run(&name, &hooked, std::slice::from_ref(&nas), &alpha, &tailnet)
+            .run(
+                &name,
+                &hooked,
+                &BTreeMap::new(),
+                std::slice::from_ref(&nas),
+                &alpha,
+                &tailnet,
+            )
             .await;
         assert_eq!(runner.last_runs()[&name][&laptop], second[&laptop]);
         let error = third[&nas].error.as_deref().unwrap();
@@ -1180,6 +1477,7 @@ mod tests {
             .run(
                 &name,
                 &excluding,
+                &BTreeMap::new(),
                 std::slice::from_ref(&nas),
                 &alpha,
                 &tailnet,
@@ -1208,6 +1506,7 @@ mod tests {
             .run(
                 &name,
                 &unmounted,
+                &BTreeMap::new(),
                 std::slice::from_ref(&nas),
                 &alpha,
                 &tailnet,
@@ -1226,6 +1525,7 @@ mod tests {
             .run(
                 &name,
                 &unreadable,
+                &BTreeMap::new(),
                 std::slice::from_ref(&nas),
                 &alpha,
                 &tailnet,
@@ -1366,7 +1666,14 @@ mod tests {
         let me = tailnet.me().id.clone();
         let name = BackupName::new("docs").unwrap();
         let runs = runner
-            .run(&name, &backup, &backup.destinations, &me, &tailnet)
+            .run(
+                &name,
+                &backup,
+                &BTreeMap::new(),
+                &backup.destinations,
+                &me,
+                &tailnet,
+            )
             .await;
         let run = &runs[&backup.destinations[0]];
         let error = run.error.as_deref().unwrap();
@@ -1416,7 +1723,14 @@ mod tests {
         let me = &online.me().id;
         for tries in 1..=2 {
             let runs = runner
-                .run(&name, &backup, &backup.destinations, me, &offline)
+                .run(
+                    &name,
+                    &backup,
+                    &BTreeMap::new(),
+                    &backup.destinations,
+                    me,
+                    &offline,
+                )
                 .await;
             let run = &runs[&dest];
             assert_eq!(run.failures, 0);
@@ -1431,7 +1745,14 @@ mod tests {
         assert!(runner.last_runs()[&name][&dest].waiting(false));
         for failures in 1..=2 {
             let runs = runner
-                .run(&name, &backup, &backup.destinations, me, &online)
+                .run(
+                    &name,
+                    &backup,
+                    &BTreeMap::new(),
+                    &backup.destinations,
+                    me,
+                    &online,
+                )
                 .await;
             assert_eq!(runs[&dest].failures, failures);
             assert!(!runs[&dest].waiting(false));
@@ -1450,7 +1771,14 @@ mod tests {
         let me = tailnet.me().id.clone();
         let name = BackupName::new("docs").unwrap();
         let runs = runner
-            .run(&name, &backup, &backup.destinations, &me, &tailnet)
+            .run(
+                &name,
+                &backup,
+                &BTreeMap::new(),
+                &backup.destinations,
+                &me,
+                &tailnet,
+            )
             .await;
         let error = runs[&backup.destinations[0]].error.as_deref().unwrap();
         assert!(error.contains("no restic password file"), "{error}");

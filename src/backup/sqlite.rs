@@ -14,6 +14,7 @@ use std::time::Duration;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
+use super::remove_dir;
 use crate::model::AbsPath;
 
 /// How long a copy waits for a database that another connection has locked
@@ -76,7 +77,7 @@ impl Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if let Err(error) = remove(&self.dir) {
+        if let Err(error) = remove_dir(&self.dir) {
             tracing::warn!(%error, path = %self.dir.display(), "can't remove a backup's database copies");
         }
     }
@@ -108,7 +109,7 @@ pub async fn stage(patterns: &[AbsPath], dir: PathBuf) -> Result<Staged, String>
             unread: Vec::new(),
         };
         let dir = &staged.dir;
-        remove(dir).map_err(|error| format!("can't clear {}: {error}", dir.display()))?;
+        remove_dir(dir).map_err(|error| format!("can't clear {}: {error}", dir.display()))?;
         copy_all(&patterns, &mut staged, &stopped)?;
         Ok(staged)
     })
@@ -358,14 +359,6 @@ fn escape(path: &str) -> String {
         escaped.push(c);
     }
     escaped
-}
-
-/// Removes the directory at `dir`, if there is one.
-pub(super) fn remove(dir: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(dir) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        removed => removed,
-    }
 }
 
 #[cfg(test)]

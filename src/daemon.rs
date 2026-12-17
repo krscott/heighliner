@@ -1360,18 +1360,24 @@ pub async fn run(options: Options) -> Result<(), Error> {
             RemoteInput::Off
         });
     daemon.https = options.https;
+    let couchdb = options
+        .databases
+        .as_deref()
+        .map(couchdb::Client::from_systemd)
+        .transpose()
+        .map_err(Error::Databases)?;
     let backups = Backups::open(
         &options.state_dir,
         options.backup_port,
         options.backup_password_file,
+        couchdb.clone(),
     )
     .map_err(|source| Error::State {
         path: options.state_dir.clone(),
         source,
     })?;
     daemon = daemon.with_backups(backups);
-    if let Some(clients) = &options.databases {
-        let couchdb = couchdb::Client::from_systemd(clients).map_err(Error::Databases)?;
+    if let Some(couchdb) = couchdb {
         daemon = daemon.with_databases(couchdb);
     }
     if !daemon.tailnet.me().caches_network_maps {

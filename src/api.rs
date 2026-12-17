@@ -160,6 +160,9 @@ pub struct BackupStatus {
     pub node_name: Option<String>,
     pub name: BackupName,
     pub paths: Vec<String>,
+    /// The Databases it dumps, by their names on its Node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<String>,
     pub schedule: String,
     /// Which snapshots its receivers keep, as "30 daily, 12 monthly".
     pub keep: String,
@@ -174,6 +177,21 @@ pub struct BackupStatus {
     /// Why its Node can't tell when it is due, if it can't.
     pub unscheduled: Option<String>,
     pub destinations: Vec<DestinationStatus>,
+}
+
+impl BackupStatus {
+    /// What its snapshots take: its paths, joined by `separator`, then its
+    /// Databases.
+    pub fn taken(&self, separator: &str) -> String {
+        let mut taken = self.paths.join(separator);
+        if !self.databases.is_empty() {
+            if !taken.is_empty() {
+                taken.push_str("; ");
+            }
+            taken.push_str(&format!("databases: {}", self.databases.join(", ")));
+        }
+        taken
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

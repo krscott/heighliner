@@ -615,7 +615,7 @@ pub fn format_status(status: &Status) -> String {
 /// The answering Node's Databases: how each is placed, each pull, and the
 /// documents whose conflicts its applications haven't resolved.
 fn format_databases(status: &Status, out: &mut String) {
-    use api::{Placement, PullState};
+    use api::{DocumentConflicts, Placement, PullState};
 
     let count = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     if !status.databases.is_empty() {
@@ -698,11 +698,7 @@ fn format_databases(status: &Status, out: &mut String) {
             "    {} with conflicts:\n",
             count(total, "document", "documents")
         ));
-        for doc in conflicts
-            .documents
-            .iter()
-            .take(api::DocumentConflicts::SHOWN)
-        {
+        for doc in conflicts.documents.iter().take(DocumentConflicts::SHOWN) {
             out.push_str(&format!(
                 "      {} ({} revisions, since {})\n",
                 quoted(&doc.id),
@@ -712,7 +708,7 @@ fn format_databases(status: &Status, out: &mut String) {
         }
         let more = conflicts
             .count
-            .saturating_sub(conflicts.documents.len().min(api::DocumentConflicts::SHOWN));
+            .saturating_sub(conflicts.documents.len().min(DocumentConflicts::SHOWN));
         if more > 0 {
             out.push_str(&format!("      and {more} more\n"));
         }

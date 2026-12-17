@@ -108,8 +108,8 @@ since the pull began and retries a document only once it changes again, so such
 a pull isn't shown caught up again; the local CouchDB's log names each document
 it couldn't write. Status shows no document bodies, and heighliner resolves no
 conflicts: an application picks the winner and deletes the other revisions.
-The web UI's Data page shows the same for the Node serving it, naming at most
-10 conflicted documents per Database.
+The web UI's Data page shows the same for the Node serving it, without
+first-seen times. Both name at most 10 conflicted documents per Database.
 
 ## Tailscale setup
 

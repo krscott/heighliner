@@ -596,7 +596,8 @@ fn count(n: u64, one: &str, many: &str) -> String {
 }
 
 /// A pull's state, as a badge with what it means, and whether its source
-/// is around. A pull caught up says nothing of the Database's other copies.
+/// is offline. A pull caught up says nothing of the Database's other
+/// copies.
 fn pull_state(status: &Status, pull: &PullStatus) -> Markup {
     html! {
         @match pull.state {
@@ -623,17 +624,14 @@ fn pull_state(status: &Status, pull: &PullStatus) -> Markup {
             PullState::Stopped => { span.badge.bad { "stopped" } " " span.note { "by CouchDB" } }
             PullState::Unknown => span.badge.unknown { "unknown" },
         }
-        @if status.departed(&pull.source) { " " span.badge.idle { "departed" } }
-        @else if status.offline(&pull.source) { " " span.note { "source offline" } }
+        @if status.offline(&pull.source) { " " span.note { "source offline" } }
     }
 }
 
-/// Of a Database's conflicted documents, how many the Data page names.
-const CONFLICTS_SHOWN: usize = 10;
-
 /// A Database's documents with unresolved conflicts, which its
-/// applications resolve, naming only their IDs.
-fn document_conflicts(now: Timestamp, conflicts: Option<&DocumentConflicts>) -> Markup {
+/// applications resolve, naming only their IDs. When each was first seen
+/// isn't shown, since that restarts with the daemon.
+fn document_conflicts(conflicts: Option<&DocumentConflicts>) -> Markup {
     html! {
         @match conflicts {
             None => p { span.badge.unknown { "conflicts unknown" } },
@@ -646,16 +644,14 @@ fn document_conflicts(now: Timestamp, conflicts: Option<&DocumentConflicts>) -> 
                     " " span.note { "for its applications to resolve" }
                 }
                 ul.replicas {
-                    @for doc in conflicts.documents.iter().take(CONFLICTS_SHOWN) {
+                    @for doc in conflicts.documents.iter().take(DocumentConflicts::SHOWN) {
                         li {
                             code { (crate::cli::quoted(&doc.id)) } " "
-                            span.note {
-                                (doc.revisions) " revisions, first seen " (time_ago(now, doc.first_seen))
-                            }
+                            span.note { (doc.revisions) " revisions" }
                         }
                     }
                 }
-                @let shown = conflicts.documents.len().min(CONFLICTS_SHOWN);
+                @let shown = conflicts.documents.len().min(DocumentConflicts::SHOWN);
                 @if conflicts.count > shown {
                     p.note { "and " (conflicts.count - shown) " more" }
                 }
@@ -697,12 +693,13 @@ fn database_card(now: Timestamp, status: &Status, database: &DatabaseStatus) -> 
                                 li {
                                     "from "
                                     (pull.source_name.clone().unwrap_or_else(|| node_name(status, &pull.source)))
+                                    @if status.departed(&pull.source) { " " span.badge.idle { "departed" } }
                                     " " (pull_state(status, pull))
                                 }
                             }
                         }
                     }
-                    (document_conflicts(now, checked.conflicts.as_ref()))
+                    (document_conflicts(checked.conflicts.as_ref()))
                     p.note { "Checked " (time_ago(now, checked.at)) }
                 }
             }

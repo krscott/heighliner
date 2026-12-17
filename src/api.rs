@@ -310,6 +310,8 @@ pub struct DocumentConflicts {
 
 impl DocumentConflicts {
     pub const LISTED: usize = 100;
+    /// Of those listed, how many the CLI and the web UI name.
+    pub const SHOWN: usize = 10;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

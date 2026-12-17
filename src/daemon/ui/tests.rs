@@ -2043,7 +2043,7 @@ fn database_cards_say_how_each_pull_and_conflict_stands() {
         "{html}"
     );
     // A pull that read every change but failed to write isn't caught up.
-    assert!(html.contains("every change read <span class=\"badge bad\">2 documents not written</span> <span class=\"note\">since the pull began</span> <span class=\"badge idle\">departed</span>"), "{html}");
+    assert!(html.contains("from old <span class=\"badge idle\">departed</span> <span class=\"badge busy\">running</span> every change read <span class=\"badge bad\">2 documents not written</span> <span class=\"note\">since the pull began</span></li>"), "{html}");
     // A source no longer on the tailnet goes by its node ID.
     assert!(
         html.contains("from n-gone <span class=\"badge bad\">failing</span> 4 errors in a row"),
@@ -2065,7 +2065,11 @@ fn database_cards_say_how_each_pull_and_conflict_stands() {
         html.contains("<code>doc-6</code>") && !html.contains("doc-7"),
         "{html}"
     );
-    assert!(html.contains("2 revisions, first seen <time"), "{html}");
+    // When each was first seen restarts with the daemon, so isn't shown.
+    assert!(
+        html.contains("<code>doc-0</code> <span class=\"note\">2 revisions</span></li>"),
+        "{html}"
+    );
     assert!(html.contains("and 2 more"), "{html}");
     assert!(
         !html.contains("paused") && !html.contains("unknown"),
@@ -2101,7 +2105,7 @@ fn database_cards_say_how_each_pull_and_conflict_stands() {
         html.contains("from phone <span class=\"badge unknown\">unknown</span>"),
         "{html}"
     );
-    assert!(html.contains(">no job<"), "{html}");
+    assert!(html.contains("from old <span class=\"badge idle\">departed</span> <span class=\"badge warn\">no job</span></li>"), "{html}");
     assert!(html.contains(">conflicts unknown<"), "{html}");
     assert!(!html.contains("caught up"), "{html}");
 

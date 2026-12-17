@@ -617,8 +617,6 @@ pub fn format_status(status: &Status) -> String {
 fn format_databases(status: &Status, out: &mut String) {
     use api::{Placement, PullState};
 
-    /// Of the conflicted documents the API lists, how many to show.
-    const SHOWN: usize = 10;
     let count = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     if !status.databases.is_empty() {
         out.push_str("Databases:\n");
@@ -700,7 +698,11 @@ fn format_databases(status: &Status, out: &mut String) {
             "    {} with conflicts:\n",
             count(total, "document", "documents")
         ));
-        for doc in conflicts.documents.iter().take(SHOWN) {
+        for doc in conflicts
+            .documents
+            .iter()
+            .take(api::DocumentConflicts::SHOWN)
+        {
             out.push_str(&format!(
                 "      {} ({} revisions, since {})\n",
                 quoted(&doc.id),
@@ -710,7 +712,7 @@ fn format_databases(status: &Status, out: &mut String) {
         }
         let more = conflicts
             .count
-            .saturating_sub(conflicts.documents.len().min(SHOWN));
+            .saturating_sub(conflicts.documents.len().min(api::DocumentConflicts::SHOWN));
         if more > 0 {
             out.push_str(&format!("      and {more} more\n"));
         }

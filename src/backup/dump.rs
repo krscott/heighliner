@@ -88,6 +88,10 @@ async fn dump(
     // and the instance is the same after, it held it all along.
     let instance = couchdb.instance(name).await.map_err(error)?;
     holds().await?;
+    let made_again = || {
+        format!("the local CouchDB database {name} was deleted or made again while it was dumped")
+    };
+    let instance = instance.ok_or_else(made_again)?;
     let revs_limit = couchdb.revs_limit(name).await.map_err(error)?;
     let file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -142,9 +146,10 @@ async fn dump(
             for leaf in leaves {
                 let leaf = leaf.get();
                 // JSON has line breaks only between tokens, where a space does.
-                match leaf.contains(['\n', '\r']) {
-                    true => out.line(leaf.replace(['\n', '\r'], " ").as_bytes()).await?,
-                    false => out.line(leaf.as_bytes()).await?,
+                if leaf.contains(['\n', '\r']) {
+                    out.line(leaf.replace(['\n', '\r'], " ").as_bytes()).await?;
+                } else {
+                    out.line(leaf.as_bytes()).await?;
                 }
                 revisions += 1;
             }
@@ -163,10 +168,8 @@ async fn dump(
     holds().await?;
     // Made again meanwhile, it may hold other documents, though its mark
     // is the same, and a read of the documents may have missed them.
-    if couchdb.instance(name).await.map_err(error)? != instance {
-        return Err(format!(
-            "the local CouchDB database {name} was deleted and made again while it was dumped"
-        ));
+    if couchdb.instance(name).await.map_err(error)? != Some(instance) {
+        return Err(made_again());
     }
     Ok(())
 }

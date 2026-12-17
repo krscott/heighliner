@@ -522,8 +522,9 @@ Backup fails naming it.
 
 Older versions can't read the record of a Backup with only `databases`, and
 while any Backup's record can't be read, a Receiver applies retention to none.
-So upgrade every Node that receives Backups before declaring one. A Backup with
-`paths` and `databases` reads as before on older versions.
+So upgrade every Node that receives Backups before declaring a Backup with
+only `databases`. A Backup with `paths` and `databases` reads as before on
+older versions.
 
 restic and the hook run as heighliner's user, in its service's sandbox, which
 can only reach the tailnet. Files that user can't read are left out of a

@@ -1846,18 +1846,25 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
             }
         }
     }
-    let post = Request::post("/via/n-desktop/ui/track")
-        .header(header::HOST, &host)
-        .header(header::ORIGIN, format!("https://{host}"))
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(Body::from("node=n-desktop&path=%2Fsrv%2Fphotos"))
-        .unwrap();
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(connect().await))
-            .await
+    let post = async |path: &str, form: &'static str| {
+        let post = Request::post(path)
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, format!("https://{host}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form))
             .unwrap();
-    tokio::spawn(connection);
-    let response = sender.send_request(post).await.unwrap();
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(connect().await))
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        sender.send_request(post).await.unwrap()
+    };
+    let response = post(
+        "/via/n-desktop/ui/track",
+        "node=n-desktop&path=%2Fsrv%2Fphotos",
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert!(
         response.headers()[header::LOCATION]
@@ -1868,18 +1875,7 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     assert_eq!(destination.db().lock().unwrap().config().items.len(), 1);
     assert!(entry.db().lock().unwrap().config().items.is_empty());
     assert!(items.contains(r#"action="/via/n-desktop/ui/databases""#));
-    let post = Request::post("/via/n-desktop/ui/databases")
-        .header(header::HOST, &host)
-        .header(header::ORIGIN, format!("https://{host}"))
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(Body::from("name=notes"))
-        .unwrap();
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(connect().await))
-            .await
-            .unwrap();
-    tokio::spawn(connection);
-    let response = sender.send_request(post).await.unwrap();
+    let response = post("/via/n-desktop/ui/databases", "name=notes").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         response.headers()[header::LOCATION],
@@ -1897,6 +1893,31 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     };
     assert!(declares(&destination, "n-desktop"));
     assert!(!declares(&entry, "n-laptop"));
+    // Pausing and removing it there go to the selected Node too.
+    let notes = destination
+        .db()
+        .lock()
+        .unwrap()
+        .config()
+        .databases
+        .values()
+        .flat_map(|declared| declared.values())
+        .next()
+        .unwrap()
+        .id;
+    let paused = format!("/via/n-desktop/ui/databases/{notes}/paused");
+    let remove = format!("/via/n-desktop/ui/databases/{notes}/remove");
+    let items = get("/via/n-desktop/items").await;
+    for (action, form, after) in [(&paused, "paused=true", Some(true)), (&remove, "", None)] {
+        assert!(items.contains(&format!(r#"action="{action}""#)), "{action}");
+        let response = post(action, form).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{action}");
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/via/n-desktop/items#databases"
+        );
+        assert_eq!(paused_on(&destination, "n-desktop", notes), after);
+    }
     for path in [
         "/via/n-desktop/node/hello",
         "/via/n-desktop/api/v1/status",
@@ -1957,11 +1978,12 @@ async fn data_shows_databases_only_when_this_node_runs_couchdb() {
     assert!(!body.contains("id=\"databases\""), "{body}");
     // Without its local CouchDB, a Node that declares Databases says so on
     // Home rather than list them as if known.
+    let notes = crate::database::DatabaseId::generate();
     let declared = crate::config_file::Declared {
         databases: [(
             crate::database::DatabaseName::new("notes".to_owned()).unwrap(),
             crate::database::DatabaseDeclaration {
-                id: crate::database::DatabaseId::generate(),
+                id: notes,
                 paused: false,
             },
         )]
@@ -1978,14 +2000,21 @@ async fn data_shows_databases_only_when_this_node_runs_couchdb() {
     assert!(!body.contains(actions::CREATE_DATABASE), "{body}");
     let (_, _, home) = get_page(&daemon, "/").await;
     assert!(home.contains("doesn't run its local CouchDB"), "{home}");
-    // A page left open from before can't declare one either.
+    // A page left open from before can't declare, pause or remove one
+    // either.
     for (path, form) in [
-        (actions::CREATE_DATABASE, "name=journal".to_owned()),
         (
-            actions::JOIN_DATABASE,
+            actions::CREATE_DATABASE.to_owned(),
+            "name=journal".to_owned(),
+        ),
+        (
+            actions::JOIN_DATABASE.to_owned(),
             format!("database={}", crate::database::DatabaseId::generate()),
         ),
+        (actions::database_paused(notes), "paused=true".to_owned()),
+        (actions::remove_database(notes), String::new()),
     ] {
+        let path = path.as_str();
         let (code, _, body) = post_form(&daemon, path, &form, OURS).await;
         assert_eq!(code, StatusCode::CONFLICT, "{body}");
         assert!(
@@ -1993,6 +2022,8 @@ async fn data_shows_databases_only_when_this_node_runs_couchdb() {
             "{body}"
         );
     }
+    assert_eq!(declared_here(&daemon), [("notes".to_owned(), notes)]);
+    assert_eq!(paused_on(&daemon, "n-laptop", notes), Some(false));
     // With it, the page lists them from the last check without asking
     // CouchDB, here one that can't be reached.
     let couchdb = crate::couchdb::Client::at(
@@ -2184,6 +2215,214 @@ async fn databases_are_created_and_joined_on_the_data_page() {
     assert!(!body.contains("This Node declares no Databases."), "{body}");
 }
 
+/// Whether Node `node` declares Database `id` paused, if it declares it.
+fn paused_on(daemon: &Daemon<Fake>, node: &str, id: crate::database::DatabaseId) -> Option<bool> {
+    let node = crate::model::NodeId::new(node).unwrap();
+    let config = daemon.db().lock().unwrap().config();
+    let declared = config.databases.get(&node)?;
+    let declaration = declared.values().find(|declaration| declaration.id == id)?;
+    Some(declaration.paused)
+}
+
+#[tokio::test]
+async fn databases_are_paused_and_removed_here_by_uuid() {
+    use crate::database::{DatabaseDeclaration, DatabaseId, DatabaseName};
+
+    let dir = tempfile::tempdir().unwrap();
+    let notes: DatabaseId = "4f0c2b1e-8a3d-4c5e-9f6a-7b8c9d0e1f2a".parse().unwrap();
+    let journal: DatabaseId = "9e8d7c6b-5a4f-4e3d-8c2b-1a0f9e8d7c6b".parse().unwrap();
+    let tasks: DatabaseId = "1b2c3d4e-5f60-4718-9a2b-3c4d5e6f7081".parse().unwrap();
+    // This Node backs up journal, which only it declares.
+    let file = format!(
+        "[databases.notes]\nid = \"{notes}\"\n\n[databases.journal]\nid = \"{journal}\"\n\n\
+         [backups.nightly]\npaths = [\"/srv/docs\"]\ndatabases = [\"journal\"]\ndestinations = [\"nas:/srv/backups\"]\n\n\
+         [backups.solo]\ndatabases = [\"journal\"]\ndestinations = [\"nas:/srv/backups\"]\n"
+    );
+    let path = dir.path().join(crate::config_file::DEFAULT_NAME);
+    std::fs::write(&path, file).unwrap();
+    let fake = Fake::new(device("laptop", UserId::new(1), "127.0.0.1"));
+    fake.add_device(device("nas", UserId::new(1), "127.0.0.2"));
+    let daemon = Daemon::open(fake, dir.path(), 1)
+        .await
+        .unwrap()
+        .with_databases(crate::couchdb::Client::at(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+            crate::couchdb::test_instance::PASSWORD,
+        ));
+    // The NAS declares notes too, and tasks, and backs up its own notes.
+    let nas = crate::model::NodeId::new("n-nas").unwrap();
+    let mut db = ConfigDb::new(nas, crate::record::Store::default());
+    let declaration = |id| DatabaseDeclaration { id, paused: false };
+    let name = |name: &str| DatabaseName::new(name.to_owned()).unwrap();
+    let mut backup =
+        crate::backup::Backup::new(Vec::new(), vec!["laptop:/srv/backups".parse().unwrap()]);
+    backup.databases = vec![name("notes")];
+    db.declare(
+        Timestamp::now(),
+        &crate::config_file::Declared {
+            databases: [
+                (name("notes"), declaration(notes)),
+                (name("tasks"), declaration(tasks)),
+            ]
+            .into(),
+            backups: [(crate::backup::BackupName::new("nas-copy").unwrap(), backup)].into(),
+            ..Default::default()
+        },
+    );
+    daemon
+        .db()
+        .lock()
+        .unwrap()
+        .merge(db.store(), Timestamp::now());
+
+    let (_, _, body) = get_page(&daemon, ITEMS).await;
+    for (id, name) in [(notes, "notes"), (journal, "journal")] {
+        let pause = format!(
+            r#"action="/ui/databases/{id}/paused"><input type="hidden" name="paused" value="true"><button aria-label="Pause replication of {name}">Pause replication</button>"#
+        );
+        assert!(body.contains(&pause), "{pause} in {body}");
+        let remove =
+            format!(r#"<summary class="danger" aria-label="Remove {name}">Remove</summary>"#);
+        assert!(body.contains(&remove), "{remove} in {body}");
+        assert!(
+            body.contains(&format!(r#"action="/ui/databases/{id}/remove""#)),
+            "{body}"
+        );
+    }
+    // Removing costs local applications their access, but no documents.
+    assert_eq!(
+        body.matches("stops replicating it, and once its Database Clients' accounts there are next updated, they can't make new requests to it. Nothing is deleted").count(),
+        2,
+        "{body}"
+    );
+    // Only journal, which no other Node declares, needs its UUID kept, and
+    // only this Node's Backup of it fails once it's removed.
+    assert_eq!(
+        body.matches("No other Node in the Fleet declares it")
+            .count(),
+        1
+    );
+    assert!(
+        body.contains(&format!(
+            "<code>heighliner db create journal laptop --id {journal}</code>"
+        )),
+        "{body}"
+    );
+    assert_eq!(
+        body.matches("<p class=\"callout\">Backup ").count(),
+        2,
+        "{body}"
+    );
+    assert!(
+        body.contains("Backup nightly on laptop dumps journal. Once journal is removed, every run of nightly fails, its paths included, until journal is taken out of its <code>databases</code> in laptop's config file."),
+        "{body}"
+    );
+    // A Backup of journal alone would take nothing without it.
+    assert!(
+        body.contains("every run of solo fails until solo is removed from laptop's config file."),
+        "{body}"
+    );
+    assert!(!body.contains("Backup nas-copy"), "{body}");
+
+    // Only the daemon's own pages can edit them.
+    for path in [
+        actions::database_paused(notes),
+        actions::remove_database(notes),
+    ] {
+        let (code, _, _) =
+            post_form(&daemon, &path, "paused=true", Some("http://evil.example")).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(paused_on(&daemon, "n-laptop", notes), Some(false));
+
+    // Pausing sets the state posted, here only.
+    for paused in [true, true, false] {
+        let form = format!("paused={paused}");
+        let (code, location, body) =
+            post_form(&daemon, &actions::database_paused(notes), &form, OURS).await;
+        assert_eq!(
+            (code, location.as_deref()),
+            (StatusCode::SEE_OTHER, Some("/items#databases")),
+            "{body}"
+        );
+        assert_eq!(paused_on(&daemon, "n-laptop", notes), Some(paused));
+        if paused {
+            let (_, _, page) = get_page(&daemon, ITEMS).await;
+            assert!(
+                page.contains("That alone doesn't change local access to it."),
+                "{page}"
+            );
+            assert!(
+                page.contains(r#"aria-label="Resume replication of notes">Resume replication<"#),
+                "{page}"
+            );
+        }
+    }
+    assert_eq!(paused_on(&daemon, "n-nas", notes), Some(false));
+    assert_eq!(paused_on(&daemon, "n-laptop", journal), Some(false));
+
+    // A Database is named by UUID only, and must be declared here.
+    for (database, code, says) in [
+        (
+            "notes".to_owned(),
+            StatusCode::BAD_REQUEST,
+            "isn't a Database's UUID".to_owned(),
+        ),
+        (
+            tasks.to_string(),
+            StatusCode::CONFLICT,
+            format!("doesn't declare database {tasks}"),
+        ),
+    ] {
+        for path in [
+            format!("/ui/databases/{database}/paused"),
+            format!("/ui/databases/{database}/remove"),
+        ] {
+            let (got, _, body) = post_form(&daemon, &path, "paused=true", OURS).await;
+            assert_eq!(got, code, "{path}: {body}");
+            assert!(body.contains(&says), "{body}");
+            assert!(body.contains(&crumbs(&[(ITEMS, "Data")])), "{body}");
+        }
+    }
+    assert_eq!(paused_on(&daemon, "n-nas", tasks), Some(false));
+
+    // Removing keeps the Backup as it was.
+    let (code, location, _) =
+        post_form(&daemon, &actions::remove_database(journal), "", OURS).await;
+    assert_eq!(
+        (code, location.as_deref()),
+        (StatusCode::SEE_OTHER, Some("/items#databases"))
+    );
+    assert_eq!(declared_here(&daemon), [("notes".to_owned(), notes)]);
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(file.contains("databases = [\"journal\"]"), "{file}");
+    assert_eq!(paused_on(&daemon, "n-nas", notes), Some(false));
+
+    // A page left open can't reach another Database given the same name.
+    let (code, _, _) = post_form(&daemon, actions::CREATE_DATABASE, "name=journal", OURS).await;
+    assert_eq!(code, StatusCode::SEE_OTHER);
+    let again = match &declared_here(&daemon)[..] {
+        [(name, id), _] if name == "journal" => *id,
+        other => panic!("{other:?}"),
+    };
+    for (path, what) in [
+        (actions::database_paused(journal), "pause or resume"),
+        (actions::remove_database(journal), "remove"),
+    ] {
+        let (code, _, body) = post_form(&daemon, &path, "paused=true", OURS).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+        assert!(
+            body.contains(&format!("Couldn't {what} the Database")),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!("no Node declares database {journal}")),
+            "{body}"
+        );
+    }
+    assert_eq!(paused_on(&daemon, "n-laptop", again), Some(false));
+}
+
 #[test]
 fn database_cards_say_how_each_pull_and_conflict_stands() {
     use crate::api::{ConflictedDocument, DatabaseCheck};
@@ -2218,7 +2457,8 @@ fn database_cards_say_how_each_pull_and_conflict_stands() {
     let id: crate::database::DatabaseId = "4f0c2b1e-8a3d-4c5e-9f6a-7b8c9d0e1f2a".parse().unwrap();
     let other: crate::database::DatabaseId =
         "11111111-2222-4333-8444-555555555555".parse().unwrap();
-    let card = |database: &DatabaseStatus| database_card(now, &status, database).into_string();
+    let card =
+        |database: &DatabaseStatus| database_card(now, &status, database, html! {}).into_string();
     let doc = |id: &str| ConflictedDocument {
         id: id.to_owned(),
         revisions: 2,

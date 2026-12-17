@@ -112,7 +112,10 @@ conflicts: an application picks the winner and deletes the other revisions.
 The web UI's Data page shows the same for the Node serving it, without
 first-seen times. Both name at most 10 conflicted documents per Database.
 When the Node runs its local CouchDB, the page also creates a Database there,
-or joins one other Nodes declare, chosen by name and submitted by UUID.
+or joins one other Nodes declare, chosen by name and submitted by UUID. Each
+Database's card pauses or resumes its replication there, or removes its
+declaration there, by UUID. Removing warns of the Node's Backups that dump it,
+which fail until they're edited.
 
 #### Database Clients
 
@@ -221,8 +224,8 @@ Open the web UI from any of your devices, including a phone, at
 MagicDNS name isn't accepted. Open Apps to find Home, Data, Peripherals, KB/M
 (Remote Input) and TV Remote. Home shows the Nodes and anything needing your
 attention. Data lists Items, Backups, the Node's Databases and Data Conflicts.
-The Data page lets you create or join a Database on the Node serving it. Use
-`heighliner db` for the other Database operations.
+The Data page lets you create, join, pause, resume or remove a Database on the
+Node serving it. Use `heighliner db` for the other Database operations.
 
 To install Heighliner on a phone, choose a Node that stays online. Enable
 [MagicDNS and HTTPS certificates](https://tailscale.com/docs/how-to/set-up-https-certificates)

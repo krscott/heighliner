@@ -5,8 +5,8 @@
 //! so the same ownership check authorizes every request (ADR-0003). Items
 //! are named by ID or, when only one has it, by name, Databases by UUID
 //! or by local name, a named Node's own or else one only one Database has
-//! on any Node, and Nodes by node ID or machine name. A path is absolute or starts with `~`, the home of
-//! the daemon's user on the path's Node.
+//! on any Node, and Nodes by node ID or machine name. A path is absolute
+//! or starts with `~`, the home of the daemon's user on the path's Node.
 
 use std::net::IpAddr;
 use std::num::NonZeroU32;
@@ -70,7 +70,8 @@ pub fn replica(item: &str, node: &str) -> String {
     format!("{}/{}", replicas(item), crate::http::percent_encode(node))
 }
 
-/// Databases: POST declares a new one on a Node, with a fresh UUID.
+/// Databases: POST declares a new one on a Node, with a fresh UUID or one
+/// no Node declares.
 pub const DATABASES: &str = "/api/v1/databases";
 
 /// A Database, by UUID or local name: PATCH pauses or resumes it on every
@@ -344,9 +345,8 @@ pub struct CreateDatabase {
     pub name: String,
     /// Its Node; this one if none.
     pub node: Option<String>,
-    /// Its UUID, which no Node may declare, as for a Database whose last
-    /// declaration was removed; a fresh one if none.
-    #[serde(default)]
+    /// Its UUID, one no Node declares any more, to bring back a Database
+    /// whose last declaration was removed; a fresh one if none.
     pub id: Option<DatabaseId>,
 }
 
@@ -365,6 +365,12 @@ pub struct AddDatabase {
 pub struct DeclaredDatabase {
     pub id: DatabaseId,
     pub name: DatabaseName,
+}
+
+/// A Database Declaration just removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedDatabase {
+    pub id: DatabaseId,
 }
 
 /// Pauses or resumes an Item or a Replica, or a Database's replication.

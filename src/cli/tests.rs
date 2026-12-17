@@ -490,7 +490,8 @@ async fn the_cli_declares_databases_through_the_daemon() {
         .unwrap();
     assert_eq!(paused(&daemon, &laptop_id), Some(true));
     assert_eq!(paused(&daemon, &nas_id), Some(false));
-    client.remove_database(&id, "laptop").await.unwrap();
+    let removed = client.remove_database(&id, "laptop").await.unwrap();
+    assert_eq!(removed.id, brain.id);
     assert_eq!(paused(&daemon, &laptop_id), None);
     assert_eq!(paused(&nas, &nas_id), Some(false));
 }

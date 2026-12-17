@@ -2099,10 +2099,17 @@ async fn databases_join_by_uuid_under_any_name_and_survive_their_last_declaratio
     let refused = a.api().create_database(again(Some(brain.id))).await;
     assert_eq!(refused.unwrap_err().0, StatusCode::CONFLICT);
     a.api().remove_database(&id, "127.0.0.1").await.unwrap();
-    // Joining needs a Node that declares it, so a mistyped UUID is refused.
+    // Joining needs a Node that declares it, so a mistyped UUID is refused,
+    // saying how to declare it again.
     for name in [None, Some("brain")] {
         let refused = a.api().add_database(&id, add(None, name)).await;
-        assert_eq!(refused.unwrap_err().0, StatusCode::NOT_FOUND);
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.0, StatusCode::NOT_FOUND, "{}", refused.1);
+        assert!(
+            refused.1.contains("create it with its UUID"),
+            "{}",
+            refused.1
+        );
     }
     let restored = a
         .api()

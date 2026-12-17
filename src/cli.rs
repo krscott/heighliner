@@ -373,7 +373,11 @@ impl Client {
             .await
     }
 
-    pub async fn remove_database(&self, database: &str, node: &str) -> Result<(), Error> {
+    pub async fn remove_database(
+        &self,
+        database: &str,
+        node: &str,
+    ) -> Result<api::RemovedDatabase, Error> {
         let path = api::database_node(database, node);
         self.call(Method::DELETE, &path, None::<&()>).await
     }

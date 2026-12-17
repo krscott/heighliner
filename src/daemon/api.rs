@@ -15,8 +15,8 @@ use super::conflicts::{ActionError, Conflicts};
 use super::{Changes, Declarations, Remote, Replicas, StateFile, signal};
 use crate::api::{
     self, AddDatabase, AddReplica, BackupStatus, Conflict, CreateDatabase, DeclaredDatabase,
-    DestinationStatus, ItemStatus, NodeStatus, Reach, Refused, ReplicaStatus, Replication, Resolve,
-    SetPaused, Status, Subject, Track, Tracked,
+    DestinationStatus, ItemStatus, NodeStatus, Reach, Refused, RemovedDatabase, ReplicaStatus,
+    Replication, Resolve, SetPaused, Status, Subject, Track, Tracked,
 };
 use crate::backup::{BackupStates, Backups};
 use crate::bluetooth::Bluetooth;
@@ -1327,13 +1327,23 @@ impl<T: LocalApi + Clone> Api<T> {
     ) -> Result<DeclaredDatabase, Refusal> {
         let chosen = add.name.map(local_name).transpose()?;
         let node = self.node(add.node.as_deref(), true).await?;
+        let by_id = database.parse::<DatabaseId>().is_ok();
         self.edit_databases(|config| {
-            let id = self::database(config, database, None)?;
+            let id = self::database(config, database, None).map_err(|Refusal(status, error)| {
+                let hint = if by_id {
+                    "; to declare it again once no Node does, create it with its UUID"
+                } else {
+                    ""
+                };
+                Refusal(status, format!("{error}{hint}"))
+            })?;
             let name = match chosen {
                 Some(name) => name,
-                None if database.parse::<DatabaseId>().is_ok() => {
+                None if by_id => {
                     let most = config.database_name(id).expect("a Node declares it");
-                    local_name(most.to_string())?
+                    local_name(most.to_string()).map_err(|Refusal(status, error)| {
+                        Refusal(status, format!("{error}; choose a local name"))
+                    })?
                 }
                 None => local_name(database.to_owned())?,
             };
@@ -1376,26 +1386,34 @@ impl<T: LocalApi + Clone> Api<T> {
     ) -> Result<(), Refusal> {
         self.edit_declaration(database, node, DatabaseChange::Pause(paused))
             .await
+            .map(drop)
     }
 
     /// Removes a Node's declaration of a Database. The local Database
     /// keeps its documents.
-    pub(super) async fn remove_database(&self, database: &str, node: &str) -> Result<(), Refusal> {
-        self.edit_declaration(database, node, DatabaseChange::Remove)
-            .await
+    pub(super) async fn remove_database(
+        &self,
+        database: &str,
+        node: &str,
+    ) -> Result<RemovedDatabase, Refusal> {
+        let id = self
+            .edit_declaration(database, node, DatabaseChange::Remove)
+            .await?;
+        Ok(RemovedDatabase { id })
     }
 
-    /// Makes `change` to a Node's declaration of a Database.
+    /// Makes `change` to a Node's declaration of a Database, and answers
+    /// with the Database's UUID.
     async fn edit_declaration(
         &self,
         database: &str,
         node: &str,
         change: DatabaseChange,
-    ) -> Result<(), Refusal> {
+    ) -> Result<DatabaseId, Refusal> {
         let node = self.node(Some(node), false).await?;
         self.edit_databases(|config| {
             let id = self::database(config, database, Some(&node))?;
-            Ok((vec![(node, id, change)], ()))
+            Ok((vec![(node, id, change)], id))
         })
         .await
     }
@@ -1443,7 +1461,7 @@ async fn pause_database<T: LocalApi + Clone>(
 async fn remove_database<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
     Path((database, node)): Path<(String, String)>,
-) -> Answer<()> {
+) -> Answer<RemovedDatabase> {
     Ok(Json(api.remove_database(&database, &node).await?))
 }
 

@@ -191,15 +191,16 @@ enum Command {
 
 #[derive(Subcommand)]
 enum DbCommand {
-    /// Declare a new Database, with a fresh UUID.
+    /// Declare a new Database, with a fresh UUID or one no Node declares.
     Create {
         /// Its local CouchDB name, which no Node may use for another
         /// Database.
         name: String,
         /// Its Node; this one if none.
         node: Option<String>,
-        /// Declare it with this UUID, which no Node may declare, as to
-        /// bring back a Database whose last declaration was removed.
+        /// Its UUID, one no Node declares any more, to bring back a
+        /// Database whose last declaration was removed; a fresh one if
+        /// none.
         #[arg(long)]
         id: Option<heighliner::database::DatabaseId>,
     },
@@ -493,9 +494,16 @@ async fn run_command(
                     .await
             }
             DbCommand::Remove { database, node } => {
+                let shown = node.as_deref().unwrap_or(client.name()).to_owned();
                 client
                     .remove_database(&database, node.as_deref().unwrap_or(&me))
                     .await
+                    .map(|removed| {
+                        let id = removed.id;
+                        println!(
+                            "Removed database {id} from {shown}; its documents stay. Once no Node declares it, `heighliner db create <name> --id {id}` declares it again."
+                        );
+                    })
             }
         },
         Command::Status => client.status().await.map(|status| {

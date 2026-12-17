@@ -354,8 +354,9 @@ other Nodes declare by its UUID, so the same name elsewhere never joins
 unrelated data. Commands name a Database by UUID, or by a local name: the
 named Node's, or one only one Database has on any Node. They refuse a local
 name another Node uses for another Database, or one that reads as a UUID.
-After removing a Database's last declaration, `db create <name> --id <UUID>`
-declares it again. A Node that has left the tailnet keeps its declarations
+`db remove` prints the UUID. After removing a Database's last declaration,
+`db create <name> --id <UUID>` declares it again; under the local name it had,
+a Node uses the documents it kept. A Node that has left the tailnet keeps its declarations
 until it's forgotten.
 
 An Item's name, excludes and retention come from its Replicas, and its
@@ -574,7 +575,8 @@ Heighliner tolerates partitions only as far as Tailscale does:
 
 Each Node's Replicas and Database Declarations are edited in its own config
 file, so an edit made from another Node fails while that Node can't be
-reached; edit its file directly instead. A Node's edits reach the others when they reconnect.
+reached; edit its file directly instead. A Node's edits reach the others
+when they reconnect.
 
 ## Retiring a Node
 

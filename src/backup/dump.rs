@@ -4,14 +4,13 @@
 //! dump as it reads it back. The README's Backups section gives the dump
 //! format and what a dump holds.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{BufRead, Read};
 use std::num::NonZeroU64;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncWriteExt, BufWriter};
 
@@ -217,11 +216,12 @@ pub struct Header {
 
 /// What every revision in a dump has, as `_bulk_get?revs=true` gives it.
 #[derive(Deserialize)]
-struct Revision {
+struct Revision<'a> {
     _id: String,
     _rev: String,
     /// Its history, which CouchDB checks as it takes it back.
-    _revisions: HashMap<String, IgnoredAny>,
+    #[serde(borrow, rename = "_revisions")]
+    history: &'a RawValue,
 }
 
 /// A dump's last line. A revision always has an `_id`, so isn't one.
@@ -284,8 +284,9 @@ impl<R: BufRead> Reader<R> {
         }
         let revision =
             RawValue::from_string(line).map_err(|_| format!("line {number} isn't JSON"))?;
-        object::<Revision>(revision.get())
-            .ok_or_else(|| format!("line {number} isn't a document revision"))?;
+        if !object::<Revision>(revision.get()).is_some_and(|r| r.history.get().starts_with('{')) {
+            return Err(format!("line {number} isn't a document revision"));
+        }
         self.revisions += 1;
         Ok(Some(revision))
     }

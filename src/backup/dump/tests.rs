@@ -448,8 +448,8 @@ async fn reads_only_a_whole_dump() {
         (with(1, Some(&garbled)), "line 2 isn't JSON"),
         (with(1, Some(&historyless)), not_revision),
         (with(1, Some(&null_history)), not_revision),
-        // serde would take an array of a struct's values for the struct.
         (with(1, Some(&listed_history)), not_revision),
+        // serde would take an array of a struct's values for the struct.
         (
             with(1, Some(r#"["a","1-a",{"start":1,"ids":["a"]}]"#)),
             not_revision,

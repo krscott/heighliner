@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use crate::config::Config;
-use crate::couchdb::{Client, Error, Roles, member_role, member_roles};
+use crate::couchdb::{Client, Error, Roles, member_role, member_role_prefix};
 use crate::model::NodeId;
 
 use super::placement::Claimed;
@@ -69,7 +69,7 @@ pub(crate) async fn reconcile(
             Some(id) => {
                 Roles::Exactly(id.map(|id| member_role(database, id)).into_iter().collect())
             }
-            None => Roles::Within(member_roles(database)),
+            None => Roles::Within(member_role_prefix(database)),
         };
         match couchdb.ensure_account(account, roles).await {
             Ok(true) if declared == Some(None) => tracing::warn!(

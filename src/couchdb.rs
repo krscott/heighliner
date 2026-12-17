@@ -41,11 +41,11 @@ const CLIENT_PREFIX: &str = "heighliner-client-";
 
 /// The member role that reaches Database `id` only where it's held as `name`.
 pub(crate) fn member_role(name: &DatabaseName, id: DatabaseId) -> String {
-    format!("{}{id}", member_roles(name))
+    format!("{}{id}", member_role_prefix(name))
 }
 
 /// What the member roles of every Database held as `name` start with.
-pub(crate) fn member_roles(name: &DatabaseName) -> String {
+pub(crate) fn member_role_prefix(name: &DatabaseName) -> String {
     format!("heighliner-database:{name}:")
 }
 
@@ -464,8 +464,8 @@ impl Client {
             .map(drop)
     }
 
-    /// Creates `account` with `roles`, or gives it its password and
-    /// `roles`. Returns whether anything was written.
+    /// Gives `account` its password and `roles`, creating it unless they're
+    /// [`Roles::Within`]. Returns whether anything was written.
     pub async fn ensure_account(&self, account: &Account, roles: Roles) -> Result<bool, Error> {
         self.ensure_user(&account.user(), &account.password, roles)
             .await

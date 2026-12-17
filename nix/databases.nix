@@ -107,7 +107,7 @@ in
               };
               user = lib.mkOption {
                 type = lib.types.str;
-                example = "notes";
+                example = "notes-app";
                 description = "The local user, defined in users.users, who alone can read the password file.";
               };
               url = lib.mkOption {
@@ -221,7 +221,8 @@ in
         StateDirectoryMode = "0700";
         RuntimeDirectory = "heighliner-couchdb-clients";
         RuntimeDirectoryMode = "0711";
-        # Applications keep their files while the passwords are replaced.
+        # Applications keep their password files while this unit restarts,
+        # as on a switch, and the script removes stale ones.
         RuntimeDirectoryPreserve = "yes";
         UMask = "0077";
       };

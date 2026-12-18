@@ -22,6 +22,8 @@ stdenvNoCC.mkDerivation {
   ];
   buildInputs = [ stdenv.cc.cc.lib ];
   dontStrip = true;
+  # The trait-conflict checker locates rustlib relative to librustc_driver,
+  # so copy the driver into this sysroot alongside the rustlib link.
   installPhase = ''
     runHook preInstall
     mkdir -p "$out/lib"

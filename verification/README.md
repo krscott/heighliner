@@ -6,7 +6,7 @@ Normal builds do not require Verus.
 
 To upgrade, replace the `verus-bin` URL in [flake.nix](../flake.nix) with
 the new [x86 Linux release](https://github.com/verus-lang/verus/releases)
-ZIP URL, keeping the `tarball+` prefix. Run `nix flake lock` and `just verify`.
+ZIP URL. Run `nix flake lock` and `just verify`.
 The release specifies its Rust version. If the pinned overlay lacks that
 version, run `nix flake update rust-overlay` and retry verification.
 

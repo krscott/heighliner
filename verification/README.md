@@ -41,4 +41,5 @@ The traversal uses numeric stand-ins for record keys and clock readings.
 It assumes cloning preserves values, key ordering agrees with equality,
 and serialized content has a deterministic order with equal tie-break keys
 identifying equal content. The Rust tests cover the concrete types, JSON
-serialization, and filters that can reject versions.
+serialization, and filters that can reject versions. In particular, the proof
+does not cover the clock drift filter in `ConfigDb::merge` or its rejection count.

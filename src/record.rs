@@ -408,7 +408,7 @@ mod tests {
         out
     }
 
-    // The flat view used by the Verus merge specification.
+    // Every version's tie-break key, by record and reading.
     fn flat(store: &Store) -> BTreeMap<(&RecordKey, &Hlc), String> {
         store
             .records()

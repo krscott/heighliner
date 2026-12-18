@@ -93,8 +93,8 @@ impl Clock {
         &self.node
     }
 
-    /// Takes a reading later than every earlier reading and every observed one,
-    /// unless both wall time and counter are exhausted.
+    /// Until the clock first exhausts both wall time and counter, each tick
+    /// is later than every earlier reading taken or observed.
     pub fn tick(&mut self, now: Timestamp) -> Hlc {
         self.last = step::tick(self.last, now.as_millis());
         self.last()
@@ -111,7 +111,7 @@ impl Clock {
         }
     }
 
-    /// Records a reading seen elsewhere, so the next tick is later than it.
+    /// Records a reading seen elsewhere for the next [`Self::tick`].
     pub fn observe(&mut self, seen: &Hlc) {
         self.last = step::observe(self.last, (seen.wall.as_millis(), seen.counter));
     }

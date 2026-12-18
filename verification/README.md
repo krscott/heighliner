@@ -26,23 +26,19 @@ verus --crate-type lib --no-external-by-default verification/verus.rs
 verus --crate-type lib --no-external-by-default verification/merge.rs
 ```
 
-[The merge proof](merge.rs) treats each (record key, HLC) pair as one map
-key. Its value is the rank of the serialized content among the inputs. This
-assumes that serialization is deterministic and equal keys for breaking ties
-identify equal content. A tombstone participates like any other content.
+[The proof](merge.rs) models each record as a map from clock readings to
+the ranks of serialized contents. Missing records have empty maps. The
+greatest rank wins a collision, including when a tombstone participates.
+This rule is commutative, associative and idempotent.
 
-For merges accepting all versions, Verus proves commutativity, associativity,
-idempotence and stability under repeated delivery. Induction over a sequence
-of keys shows that visiting every incoming version, in any order and with
-possible repeats, implements the pointwise maximum.
+Verus checks the [production loops and updates](../src/record/update.rs)
+using its standard BTreeMap contracts. For valid stores and a predicate that
+accepts every version, the loops terminate, preserve nonempty records and
+implement the merge rule for every record. Both loop invariants track the
+entries remaining in the iterator.
 
-Verus checks both levels of the [production map update](../src/record/update.rs)
-using its standard BTreeMap contracts. Starting from valid maps with nonempty
-records, insertion preserves those invariants and implements the flat update.
-The proof assumes key ordering agrees with equality. It uses a numeric HLC
-stand-in for the outer update and replaces each content with its rank. The
-inner update is generic over ordered keys.
-
-The actual merge loops, filtering, rejection count, JSON ordering and concrete
-key implementations remain outside the proof. Keep the production property
-tests to cover the connection between those loops and the model.
+The traversal uses numeric stand-ins for record keys and clock readings.
+It assumes cloning preserves values, key ordering agrees with equality,
+and serialized content has a deterministic order with equal tie-break keys
+identifying equal content. The Rust tests cover the concrete types, JSON
+serialization, and filters that can reject versions.

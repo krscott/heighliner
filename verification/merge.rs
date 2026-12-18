@@ -1,5 +1,6 @@
-//! View a store as a map from (record key, HLC) to the rank of its serialized
-//! content. Ranks preserve the order of distinct tie-break keys in the inputs.
+#![feature(proc_macro_hygiene)]
+//! Each record is a map from clock readings to the ranks of serialized contents.
+//! Missing records have empty maps. The merge laws apply independently to each row.
 use std::collections::BTreeMap;
 use vstd::prelude::*;
 use vstd::std_specs::btree::btree_map_inv;
@@ -9,8 +10,10 @@ mod update;
 
 verus! {
 
+#[derive(Clone)]
 struct Content { rank: usize }
 type Hlc = u64;
+type RecordKey = u32;
 struct Record { versions: BTreeMap<Hlc, Content> }
 
 spec fn ranks<K>(m: &BTreeMap<K, Content>) -> Map<K, int> {
@@ -23,7 +26,7 @@ impl Content {
     { self.rank }
 }
 
-type Store<K> = Map<K, int>;
+type Versions<K> = Map<K, int>;
 
 spec fn winner(a: Option<int>, b: Option<int>) -> Option<int> {
     match (a, b) {
@@ -33,18 +36,18 @@ spec fn winner(a: Option<int>, b: Option<int>) -> Option<int> {
     }
 }
 
-spec fn lookup<K>(s: Store<K>, k: K) -> Option<int> {
+spec fn lookup<K>(s: Versions<K>, k: K) -> Option<int> {
     if s.contains_key(k) { Some(s[k]) } else { None }
 }
 
-spec fn merge<K>(a: Store<K>, b: Store<K>) -> Store<K> {
+spec fn merge<K>(a: Versions<K>, b: Versions<K>) -> Versions<K> {
     Map::new(
         a.dom().union(b.dom()),
         |k: K| winner(lookup(a, k), lookup(b, k)).unwrap(),
     )
 }
 
-proof fn laws<K>(a: Store<K>, b: Store<K>, c: Store<K>)
+proof fn laws<K>(a: Versions<K>, b: Versions<K>, c: Versions<K>)
     ensures
         merge(a, b) == merge(b, a),
         merge(merge(a, b), c) == merge(a, merge(b, c)),
@@ -58,41 +61,8 @@ proof fn laws<K>(a: Store<K>, b: Store<K>, c: Store<K>)
 }
 
 // One accepted insertion, including the vacant case.
-spec fn insert<K>(s: Store<K>, k: K, v: int) -> Store<K> {
+spec fn insert<K>(s: Versions<K>, k: K, v: int) -> Versions<K> {
     s.insert(k, winner(lookup(s, k), Some(v)).unwrap())
-}
-
-// Flatten the nested record/version traversal into a sequence of keys.
-spec fn apply<K>(a: Store<K>, b: Store<K>, keys: Seq<K>) -> Store<K>
-    decreases keys.len(),
-{
-    if keys.len() == 0 { a }
-    else { insert(apply(a, b, keys.drop_last()), keys.last(), b[keys.last()]) }
-}
-
-proof fn traversal<K>(a: Store<K>, b: Store<K>, keys: Seq<K>)
-    requires keys.to_set() == b.dom(),
-    ensures apply(a, b, keys) == merge(a, b),
-{
-    prefix(a, b, keys);
-    assert(b.restrict(keys.to_set()) =~= b);
-}
-
-proof fn prefix<K>(a: Store<K>, b: Store<K>, keys: Seq<K>)
-    requires keys.to_set().subset_of(b.dom()),
-    ensures apply(a, b, keys) == merge(a, b.restrict(keys.to_set())),
-    decreases keys.len(),
-{
-    if keys.len() == 0 {
-        assert(a =~= merge(a, b.restrict(keys.to_set())));
-    } else {
-        let rest = keys.drop_last();
-        let k = keys.last();
-        assert(keys == rest.push(k));
-        assert(keys.to_set() =~= rest.to_set().insert(k));
-        prefix(a, b, rest);
-        assert(insert(apply(a, b, rest), k, b[k]) =~= merge(a, b.restrict(keys.to_set())));
-    }
 }
 
 // Each record has at least one retained version.
@@ -101,7 +71,7 @@ spec fn valid<K: Ord>(m: &BTreeMap<K, Record>) -> bool {
         btree_map_inv(&m@[k].versions) && !m@[k].versions@.dom().is_empty())
 }
 
-spec fn row<K>(m: &BTreeMap<K, Record>, k: K) -> Store<Hlc> {
+spec fn row<K>(m: &BTreeMap<K, Record>, k: K) -> Versions<Hlc> {
     if m@.contains_key(k) { ranks(&m@[k].versions) } else { Map::empty() }
 }
 
@@ -112,32 +82,69 @@ spec fn updated<K>(before: &BTreeMap<K, Record>, after: &BTreeMap<K, Record>,
     &&& forall|k: K| k != key ==> #[trigger] row(after, k) == row(before, k)
 }
 
-// Relate a nested map to the flat store without constructing a second map.
-spec fn represents<K>(m: &BTreeMap<K, Record>, s: Store<(K, Hlc)>) -> bool {
-    forall|k: K, h: Hlc| #[trigger] lookup(s, (k, h)) == lookup(row(m, k), h)
+type Records = BTreeMap<RecordKey, Record>;
+
+spec fn done(a: &Records, b: &Records, dst: &Records) -> bool {
+    forall|k: RecordKey| #[trigger] row(dst, k) =~= merge(row(a, k), row(b, k))
 }
 
-proof fn empty_store<K: Ord>(m: &BTreeMap<K, Record>)
-    requires btree_map_inv(m), m@ == Map::empty(),
-    ensures valid(m), represents(m, Map::empty()),
-{}
+spec fn pending<K,V>(m: &BTreeMap<K,V>, rest: Seq<(&K,&V)>, k: K) -> bool {
+    m@.contains_key(k) && rest.contains((&k, &m@[k]))
+}
 
-proof fn update_refines_insert<K>(
-    before: &BTreeMap<K, Record>, after: &BTreeMap<K, Record>,
-    s: Store<(K, Hlc)>, key: K, hlc: Hlc, rank: int,
-)
-    requires represents(before, s), updated(before, after, key, hlc, rank),
-    ensures represents(after, insert(s, (key, hlc), rank)),
+spec fn sound<K,V>(m: &BTreeMap<K,V>, rest: Seq<(&K,&V)>) -> bool {
+    rest.no_duplicates() && forall|i:int| #![trigger rest[i]] 0 <= i < rest.len() ==> (
+        m@.contains_key(*rest[i].0) && m@[*rest[i].0] == *rest[i].1)
+}
+
+// Rows still in the iterator are unchanged. All other rows are merged.
+spec fn outer(a: &Records, b: &Records, dst: &Records, rest: Seq<(&RecordKey,&Record)>) -> bool {
+    &&& sound(b, rest)
+    &&& forall|k: RecordKey| #[trigger] row(dst, k) =~= if pending(b, rest, k) {
+        row(a, k)
+    } else { merge(row(a, k), row(b, k)) }
+}
+// Within the current row, exclude versions still in the iterator.
+spec fn inner(a: &Records, b: &Records, dst: &Records, rest: Seq<(&RecordKey,&Record)>,
+              key: RecordKey, vs: Seq<(&Hlc,&Content)>) -> bool {
+    &&& sound(&b@[key].versions, vs)
+    &&& forall|k: RecordKey| k != key ==> #[trigger] row(dst, k) =~= if pending(b, rest, k) {
+        row(a, k)
+    } else { merge(row(a, k), row(b, k)) }
+    &&& row(dst,key) =~= merge(row(a,key), row(b,key).restrict(
+        row(b,key).dom().filter(|h: Hlc| !pending(&b@[key].versions, vs, h))))
+
+}
+}
+
+verus! {
+pub(crate) broadcast proof fn advance<K,V>(s: Seq<(&K,&V)>)
+    requires s.len() > 0, s.no_duplicates(),
+    ensures
+        (#[trigger] s.drop_first()).no_duplicates(),
+        !s.drop_first().contains(s[0]),
+        forall|x: (&K,&V)| #[trigger] s.contains(x) == (x == s[0] || s.drop_first().contains(x)),
 {
-    let next = insert(s, (key, hlc), rank);
-    assert forall|k: K, h: Hlc| #[trigger] lookup(next, (k, h)) == lookup(row(after, k), h) by {
-        assert(lookup(s, (k, h)) == lookup(row(before, k), h));
-        if k == key && h == hlc {
-            assert(lookup(next, (k, h)) == winner(lookup(s, (k, h)), Some(rank)));
-        } else {
-            assert(lookup(next, (k, h)) == lookup(s, (k, h)));
-            assert(lookup(row(after, k), h) == lookup(row(before, k), h));
+    let t = s.drop_first();
+    assert forall|x: (&K,&V)| s.contains(x) == (x == s[0] || t.contains(x)) by {
+        if s.contains(x) {
+            let i = s.index_of(x);
+            if i != 0 { assert(t[i-1] == x); }
         }
+        if t.contains(x) { assert(s[t.index_of(x)+1] == x); }
     }
+    if t.contains(s[0]) { assert(s[t.index_of(s[0])+1] == s[0]); }
+    assert forall|i:int,j:int| 0 <= i < j < t.len() implies t[i] != t[j] by {
+        assert(s[i+1] != s[j+1]);
+    }
+}
+}
+
+verus! {
+fn merge_all(dst: &mut Records, src: &Records)
+    requires valid(old(dst)), valid(src),
+    ensures valid(final(dst)), done(old(dst), src, final(dst)),
+{
+    update::merge(dst, src, |_h: &Hlc| -> (b: bool) ensures b, { true });
 }
 }

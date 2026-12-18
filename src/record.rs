@@ -128,17 +128,7 @@ impl Store {
     /// Adds every version from `other` that `accept` accepts, and returns how
     /// many it didn't.
     pub fn merge(&mut self, other: &Store, accept: impl Fn(&Hlc) -> bool) -> usize {
-        let mut rejected = 0;
-        for (key, record) in &other.records {
-            for (hlc, content) in &record.versions {
-                if accept(hlc) {
-                    self.insert(key.clone(), hlc.clone(), content.clone());
-                } else {
-                    rejected += 1;
-                }
-            }
-        }
-        rejected
+        update::merge(&mut self.records, &other.records, accept)
     }
 
     /// The latest [`Hlc`] of any retained version.

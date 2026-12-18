@@ -37,7 +37,25 @@
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "rust-overlay": "rust-overlay",
+        "verus-bin": "verus-bin"
+      }
+    },
+    "rust-overlay": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797580610,
+        "narHash": "sha256-yTvztENzFoHl44aZNdsOdNxVQ5RQfOhcO7C7+hGAviA=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "7fa794cf6ea35b7d64455be9972fdd967d5748d5",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
       }
     },
     "systems": {
@@ -53,6 +71,19 @@
         "owner": "nix-systems",
         "repo": "default",
         "type": "github"
+      }
+    },
+    "verus-bin": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797251787,
+        "narHash": "sha256-omtfw/x1kzRUwiTkFeX+03YXXDQ90w8cmpnWN8cvfmM=",
+        "type": "tarball",
+        "url": "https://github.com/verus-lang/verus/releases/download/release/0.2026.12.13.c2ee748/verus-0.2026.12.13.c2ee748-x86-linux.zip"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://github.com/verus-lang/verus/releases/download/release/0.2026.12.13.c2ee748/verus-0.2026.12.13.c2ee748-x86-linux.zip"
       }
     }
   },

@@ -4,6 +4,12 @@ Run `just verify` from the development shell on x86_64 Linux. Nix supplies
 [Verus and its matching Rust libraries](../nix/verus.nix) on demand.
 Normal builds do not require Verus.
 
+To upgrade, replace the `verus-bin` URL in [flake.nix](../flake.nix) with
+the new [x86 Linux release](https://github.com/verus-lang/verus/releases)
+ZIP URL, keeping the `tarball+` prefix. Run `nix flake lock` and `just verify`.
+The release specifies its Rust version. If the pinned overlay lacks that
+version, run `nix flake update rust-overlay` and retry verification.
+
 ## Hybrid logical clock
 
 The clock proof uses the transitions in [step.rs](../src/hlc/step.rs).

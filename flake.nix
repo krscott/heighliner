@@ -1,5 +1,13 @@
 {
   inputs = {
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      flake = false;
+    };
+    verus-bin = {
+      url = "tarball+https://github.com/verus-lang/verus/releases/download/release/0.2026.12.13.c2ee748/verus-0.2026.12.13.c2ee748-x86-linux.zip";
+      flake = false;
+    };
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
   };
@@ -8,6 +16,8 @@
     {
       nixpkgs,
       flake-utils,
+      rust-overlay,
+      verus-bin,
       ...
     }:
     let
@@ -63,7 +73,10 @@
           default = package;
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          verus = pkgs.callPackage ./nix/verus.nix { };
+          verus = pkgs.callPackage ./nix/verus.nix {
+            inherit verus-bin;
+            inherit (pkgs.extend (import rust-overlay)) rust-bin;
+          };
         };
 
         checks.package = package;

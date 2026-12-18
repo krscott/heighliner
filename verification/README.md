@@ -1,5 +1,9 @@
 # Verification
 
+Run `just verify` from the development shell on x86_64 Linux. Nix supplies
+[Verus and its matching Rust libraries](../nix/verus.nix) on demand.
+Normal builds do not require Verus.
+
 ## Hybrid logical clock
 
 The clock proof uses the transitions in [step.rs](../src/hlc/step.rs).
@@ -10,21 +14,7 @@ The proofs cover one observe/tick pair with arbitrary inputs. Node identity,
 clock persistence and the conversion to and from timestamps remain outside
 the proofs.
 
-Run each command from the repository root with the standalone
-verifier on PATH. Verus is not needed for normal builds.
-
-```sh
-verus --crate-type lib --no-external-by-default verification/verus.rs
-```
-
-- [Verus 0.2026.12.13.c2ee748](https://github.com/verus-lang/verus/releases/tag/release/0.2026.12.13.c2ee748)
-  uses Rust 1.100.1. The contracts on the transitions are enabled by Verus.
-
 ## Record merging
-
-```sh
-verus --crate-type lib --no-external-by-default verification/merge.rs
-```
 
 [The proof](merge.rs) models each record as a map from clock readings to
 the ranks of serialized contents. Missing records have empty maps. The

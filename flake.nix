@@ -61,6 +61,9 @@
         packages = {
           "heighliner" = package;
           default = package;
+        }
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          verus = pkgs.callPackage ./nix/verus.nix { };
         };
 
         checks.package = package;

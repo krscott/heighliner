@@ -760,6 +760,9 @@ package, use `nix build` or `nix run`.
 files. Formatting and shell checks cover tracked files; stage new files with
 `git add` to include them.
 
+On x86_64 Linux, `just verify` runs the [Verus proofs](verification/README.md)
+for the clock and record merging. CI runs this separately from `just check`.
+
 Install the formatting hook with `just install-hooks`. It formats fully staged
 files and leaves partially staged files alone.
 

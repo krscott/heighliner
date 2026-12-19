@@ -11,8 +11,9 @@
 //! states) is part of the protocol between Nodes, so changing it needs a new
 //! major protocol version.
 
+mod update;
+
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -54,12 +55,6 @@ pub struct Record {
 }
 
 impl Record {
-    fn new(hlc: Hlc, content: Content) -> Self {
-        Self {
-            versions: BTreeMap::from([(hlc, content)]),
-        }
-    }
-
     /// The winning version.
     pub fn latest(&self) -> (&Hlc, &Content) {
         self.versions
@@ -70,19 +65,6 @@ impl Record {
     /// Every retained version, oldest first.
     pub fn versions(&self) -> impl DoubleEndedIterator<Item = (&Hlc, &Content)> {
         self.versions.iter()
-    }
-
-    fn insert(&mut self, hlc: Hlc, content: Content) {
-        match self.versions.entry(hlc) {
-            Entry::Vacant(entry) => {
-                entry.insert(content);
-            }
-            Entry::Occupied(mut entry) => {
-                if content.tie_break_key() > entry.get().tie_break_key() {
-                    entry.insert(content);
-                }
-            }
-        }
     }
 
     /// Drops expired versions, and returns whether anything is left.
@@ -140,28 +122,13 @@ impl Store {
 
     /// Adds one version. If it is the latest, it becomes the record's value.
     pub fn insert(&mut self, key: RecordKey, hlc: Hlc, content: Content) {
-        match self.records.entry(key) {
-            Entry::Vacant(entry) => {
-                entry.insert(Record::new(hlc, content));
-            }
-            Entry::Occupied(mut entry) => entry.get_mut().insert(hlc, content),
-        }
+        update::insert(&mut self.records, key, hlc, content);
     }
 
     /// Adds every version from `other` that `accept` accepts, and returns how
     /// many it didn't.
     pub fn merge(&mut self, other: &Store, accept: impl Fn(&Hlc) -> bool) -> usize {
-        let mut rejected = 0;
-        for (key, record) in &other.records {
-            for (hlc, content) in &record.versions {
-                if accept(hlc) {
-                    self.insert(key.clone(), hlc.clone(), content.clone());
-                } else {
-                    rejected += 1;
-                }
-            }
-        }
-        rejected
+        update::merge(&mut self.records, &other.records, accept)
     }
 
     /// The latest [`Hlc`] of any retained version.
@@ -441,7 +408,30 @@ mod tests {
         out
     }
 
+    // Every version's tie-break key, by record and reading.
+    fn flat(store: &Store) -> BTreeMap<(&RecordKey, &Hlc), String> {
+        store
+            .records()
+            .flat_map(|(key, record)| {
+                record
+                    .versions()
+                    .map(move |(hlc, content)| ((key, hlc), content.tie_break_key()))
+            })
+            .collect()
+    }
+
     proptest! {
+        #[test]
+        fn merge_keeps_the_greatest_content_at_each_version(a in arb_store(), b in arb_store()) {
+            let left = flat(&a);
+            let right = flat(&b);
+            let result = merged(&a, &b);
+            let actual = flat(&result);
+            for key in left.keys().chain(right.keys()).chain(actual.keys()) {
+                prop_assert_eq!(actual.get(key), left.get(key).max(right.get(key)));
+            }
+        }
+
         #[test]
         fn merge_is_commutative(a in arb_store(), b in arb_store()) {
             prop_assert_eq!(merged(&a, &b), merged(&b, &a));

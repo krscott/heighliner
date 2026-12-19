@@ -1,5 +1,7 @@
 //! Hybrid logical clocks, which version every replicated record.
 
+mod step;
+
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -79,33 +81,22 @@ pub struct Hlc {
 pub struct Clock {
     node: NodeId,
     /// The latest reading taken or observed, as wall time and counter.
-    last: (Timestamp, u32),
+    last: step::Reading,
 }
 
 impl Clock {
     pub fn new(node: NodeId) -> Self {
-        Self {
-            node,
-            last: (Timestamp(0), 0),
-        }
+        Self { node, last: (0, 0) }
     }
 
     pub fn node(&self) -> &NodeId {
         &self.node
     }
 
-    /// Takes a reading later than every earlier reading and every observed one.
+    /// Until the clock first exhausts both wall time and counter, each tick
+    /// is later than every earlier reading taken or observed.
     pub fn tick(&mut self, now: Timestamp) -> Hlc {
-        let (last_wall, last_counter) = self.last;
-        let (wall, counter) = if now > last_wall {
-            (now, 0)
-        } else {
-            match last_counter.checked_add(1) {
-                Some(counter) => (last_wall, counter),
-                None => (last_wall.saturating_add(Duration::from_millis(1)), 0),
-            }
-        };
-        self.last = (wall, counter);
+        self.last = step::tick(self.last, now.as_millis());
         self.last()
     }
 
@@ -114,15 +105,15 @@ impl Clock {
     pub fn last(&self) -> Hlc {
         let (wall, counter) = self.last;
         Hlc {
-            wall,
+            wall: Timestamp::from_millis(wall),
             counter,
             node: self.node.clone(),
         }
     }
 
-    /// Records a reading seen elsewhere, so the next tick is later than it.
+    /// Records a reading seen elsewhere for the next [`Self::tick`].
     pub fn observe(&mut self, seen: &Hlc) {
-        self.last = self.last.max((seen.wall, seen.counter));
+        self.last = step::observe(self.last, (seen.wall.as_millis(), seen.counter));
     }
 }
 

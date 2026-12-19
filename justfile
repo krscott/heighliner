@@ -88,6 +88,11 @@ lint:
     done < <(git ls-files -z)
     cargo clippy --locked --all-targets -- -D warnings
 
+# Verify the clock and record merge proofs on x86_64 Linux.
+verify:
+    nix run --no-update-lock-file .#verus -- --crate-type lib --no-external-by-default verification/verus.rs
+    nix run --no-update-lock-file .#verus -- --crate-type lib --no-external-by-default verification/merge.rs
+
 # Run non-mutating formatting, lint, and Nix checks.
 check: format-check lint
     nix flake check -L --no-update-lock-file

@@ -36,6 +36,7 @@ rustPlatform.buildRustPackage {
         ./flake.nix
         ./justfile
         ./nix
+        ./verification
       ]
     );
   };

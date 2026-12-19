@@ -42,6 +42,9 @@ jobs:
       - name: Format and lint
         run: nix develop --no-update-lock-file -c bash -euo pipefail -c 'just format-check && just lint'
 
+      - name: Verify clock and record merge proofs
+        run: nix develop --no-update-lock-file -c just verify
+
       - name: Test
         run: nix develop --no-update-lock-file -c just test
 

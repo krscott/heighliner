@@ -124,7 +124,7 @@ with subtest("A container on a Node can't call another Node"):
     assert "Connection refused" in refused, refused
     beta.succeed("ip netns delete guest")
 
-with subtest("The rule outlives the firewall reloading, restarting and stopping"):
+with subtest("The rule is back whenever the firewall is loaded again"):
     call = "curl -s -o /dev/null --max-time 10 http://alpha.tailnet:7130/"
     for action in ["reload", "restart", "stop", "start"]:
         beta.succeed(f"systemctl {action} nftables.service")
@@ -133,6 +133,26 @@ with subtest("The rule outlives the firewall reloading, restarting and stopping"
         code, _ = beta.execute(f"runuser -u bob -- {call}")
         assert code == 7, f"after {action}, curl exited {code}"
         beta.succeed(f"runuser -u alice -- {call}")
+
+with subtest("A connection opened while the rule was missing ends once it's back"):
+    # Connects, waits for the rule, then asks for a page.
+    ask = shlex.quote(
+        f"exec 3<>/dev/tcp/{alpha_ip}/7130; touch /tmp/$USER-open;"
+        " until test -e /tmp/loaded; do sleep 0.1; done;"
+        " printf 'GET / HTTP/1.1\\r\\nHost: alpha.tailnet:7130\\r\\n\\r\\n' >&3;"
+        " timeout 5 head -c 8 <&3 >/tmp/$USER-answer"
+    )
+    # Stopping succeeds with the table already gone.
+    beta.succeed("nft delete table inet heighliner", "systemctl stop heighliner-callers.service")
+    for user in ["alice", "bob"]:
+        beta.succeed(f"systemd-run --unit=ask-{user} --uid={user} -E USER={user} -E PATH=$PATH bash -c {ask}")
+        beta.wait_until_succeeds(f"test -e /tmp/{user}-open", timeout=10)
+    beta.succeed("systemctl start heighliner-callers.service", "touch /tmp/loaded")
+    beta.wait_until_succeeds("grep -q HTTP/1.1 /tmp/alice-answer", timeout=10)
+    beta.wait_until_fails("systemctl is-active ask-bob.service", timeout=20)
+    beta.succeed("test -e /tmp/bob-answer && ! test -s /tmp/bob-answer")
+    # Without the nftables backend, its service isn't half-defined.
+    alpha.fail("systemctl cat nftables.service")
 
 with subtest("Remote Input sent from another Node reaches the kernel"):
     name = "heighliner Remote Input"

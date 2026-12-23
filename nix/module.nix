@@ -77,33 +77,36 @@ let
   # are containers and VMs, whose forwarded traffic may leave with this
   # Node's address.
   #
-  # A new connection is refused unless its user is known to be heighliner's:
-  # some, such as an SMC socket's, have no user to match. The rejection is
-  # ICMP, from this machine: Tailscale's own firewall drops a TCP reset,
-  # which would come from the other Node's address.
-  newCall = "tcp dport { ${
+  # Some sockets, such as SMC's, have no user to match, and neither do the
+  # last packets of a closed one, so a packet with no user is refused only
+  # if it opens a connection. The rejection is ICMP, from this machine:
+  # Tailscale's own firewall drops a TCP reset, which would come from the
+  # other Node's address.
+  ports = "{ ${
     lib.concatMapStringsSep ", " toString [
       cfg.port
       cfg.backups.port
       cfg.https.port
     ]
-  } } tcp flags & (syn | ack) == syn";
+  } }";
   callers = pkgs.writeText "heighliner-callers.nft" ''
     table inet heighliner
     delete table inet heighliner
     table inet heighliner {
       chain output {
         type filter hook output priority filter; policy accept;
+        ip daddr 100.64.0.0/10 tcp dport ${ports} jump local
+        ip6 daddr fd7a:115c:a1e0::/48 tcp dport ${ports} jump local
+      }
+      chain local {
         meta skuid "${cfg.user}" accept
-        jump refuse
+        meta skuid != "${cfg.user}" reject with icmpx port-unreachable
+        tcp flags & (syn | ack) == syn reject with icmpx port-unreachable
       }
       chain forward {
         type filter hook forward priority filter; policy accept;
-        jump refuse
-      }
-      chain refuse {
-        ip daddr 100.64.0.0/10 ${newCall} reject with icmpx port-unreachable
-        ip6 daddr fd7a:115c:a1e0::/48 ${newCall} reject with icmpx port-unreachable
+        ip daddr 100.64.0.0/10 tcp dport ${ports} reject with icmpx port-unreachable
+        ip6 daddr fd7a:115c:a1e0::/48 tcp dport ${ports} reject with icmpx port-unreachable
       }
     }
   '';
@@ -354,15 +357,17 @@ in
         RemainAfterExit = true;
         ExecStart = loadCallers;
         ExecReload = loadCallers;
-        ExecStop = "${lib.getExe pkgs.nftables} destroy table inet heighliner";
+        ExecStop = "${lib.getExe pkgs.nftables} 'table inet heighliner; delete table inet heighliner'";
       };
     };
     # nftables.service may flush every table when it loads its own. A
     # failure here, which heighliner-callers would report, mustn't take the
     # firewall down.
-    systemd.services.nftables.serviceConfig = lib.mkIf config.networking.nftables.enable {
-      ExecStartPost = lib.mkAfter [ "-${loadCallers}" ];
-      ExecReload = lib.mkAfter [ "-${loadCallers}" ];
+    systemd.services.nftables = lib.mkIf config.networking.nftables.enable {
+      serviceConfig = {
+        ExecStartPost = lib.mkAfter [ "-${loadCallers}" ];
+        ExecReload = lib.mkAfter [ "-${loadCallers}" ];
+      };
     };
 
     # Only the daemon gets the supplementary group. Keep the key outside

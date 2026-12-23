@@ -309,8 +309,13 @@ in
         message = "services.heighliner needs services.tailscale.enable: Nodes only reach each other over Tailscale.";
       }
       {
-        assertion = config.users.users ? ${cfg.user};
-        message = "services.heighliner.user names ${cfg.user}, who isn't in users.users.";
+        # With nftables, a missing user would keep the Node's whole firewall from loading.
+        assertion =
+          let
+            user = config.users.users.${cfg.user} or null;
+          in
+          user != null && user.enable && user.name == cfg.user;
+        message = "services.heighliner.user names ${cfg.user}, who must be an enabled account in users.users under that same name.";
       }
     ];
 

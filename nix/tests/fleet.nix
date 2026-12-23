@@ -6,6 +6,7 @@
 # retention says, Remote Input sent from one reaches the other's kernel, and
 # a Database declared on both Nodes, under different names, is placed in
 # each Node's private CouchDB and pulled both ways, through the daemons alone.
+# Only heighliner's user can call either Node.
 {
   pkgs,
   module,
@@ -19,6 +20,41 @@ let
       -subj '/CN=headscale' -addext 'subjectAltName=DNS:headscale'
     mkdir -p $out
     cp cert.pem key.pem $out
+  '';
+
+  # Connects an SMC socket, which Python's own sockets can't address.
+  smc = pkgs.writeText "smc.py" ''
+    import ctypes, os, socket, struct, sys
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    ip, port = sys.argv[1], int(sys.argv[2])
+    AF_SMC = 43
+    fd = libc.socket(AF_SMC, socket.SOCK_STREAM, 0)
+    address = struct.pack("=H", socket.AF_INET) + struct.pack("!H", port) + socket.inet_aton(ip) + bytes(8)
+    if fd < 0 or libc.connect(fd, address, len(address)) != 0:
+        sys.exit(os.strerror(ctypes.get_errno()))
+  '';
+
+  # Opens hundreds of connections a second, and notes if any is made.
+  attempt = pkgs.writeText "attempt.py" ''
+    import pathlib, socket, sys, time
+
+    address = (sys.argv[1], int(sys.argv[2]))
+    opened = []
+    while True:
+        attempt = socket.socket()
+        attempt.setblocking(False)
+        attempt.connect_ex(address)
+        opened.append(attempt)
+        time.sleep(0.001)
+        if len(opened) == 100:
+            pathlib.Path("/tmp/attempting").touch()
+            try:
+                opened[0].getpeername()
+                pathlib.Path("/tmp/entered").touch()
+            except OSError:
+                pass
+            opened.pop(0).close()
   '';
 
   node = {
@@ -37,6 +73,7 @@ let
     }
     // pkgs.lib.optionalAttrs (package != null) { inherit package; };
     users.users.alice.isNormalUser = true;
+    users.users.bob.isNormalUser = true;
     environment.etc.heighliner-restic = {
       text = "correct horse battery staple";
       user = "alice";
@@ -44,6 +81,7 @@ let
     };
     environment.systemPackages = [
       pkgs.curl
+      pkgs.nftables
       pkgs.websocat
     ];
   };
@@ -61,6 +99,12 @@ pkgs.testers.runNixOSTest {
     };
     beta = {
       imports = [ node ];
+      # alpha keeps the default, iptables. Flushing drops every table,
+      # heighliner's included.
+      networking.nftables = {
+        enable = true;
+        flushRuleset = true;
+      };
       # The default config file is a symlink into a checkout of the user's
       # configuration, which doesn't hold the file yet, as Home Manager
       # would link it.
@@ -118,16 +162,22 @@ pkgs.testers.runNixOSTest {
     };
   };
 
-  # fleet.py writes @stdbuf@ and @evtest@ where it needs these commands' store paths.
+  # fleet.py writes these names where it needs the files' store paths.
   testScript =
     builtins.replaceStrings
       [
         "@stdbuf@"
         "@evtest@"
+        "@python@"
+        "@smc@"
+        "@attempt@"
       ]
       [
         "${pkgs.coreutils}/bin/stdbuf"
         "${pkgs.evtest}/bin/evtest"
+        (pkgs.lib.getExe pkgs.python3)
+        "${smc}"
+        "${attempt}"
       ]
       (builtins.readFile ./fleet.py);
 }

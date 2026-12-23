@@ -80,7 +80,7 @@ impl fmt::Display for Error {
             Self::NoAddress => f.write_str("the device has no Tailscale address; is Tailscale up?"),
             Self::Connect { addr, source } => write!(
                 f,
-                "can't reach this Node's daemon at {addr}: {source}; is it running?"
+                "can't reach this Node's daemon at {addr}: {source}; is it running, and are you running this as heighliner's user?"
             ),
             Self::Http { addr, source } => write!(f, "talking to the daemon at {addr}: {source}"),
             Self::Timeout { addr } => write!(f, "the daemon at {addr} didn't answer in time"),

@@ -70,6 +70,43 @@ let
       --no-upgrade
   '';
 
+  # Nodes authorize the calling device, not the local account on it, so
+  # each Node keeps its other accounts, root included, from calling any
+  # Node. A system service that makes requests for others, such as a Nix
+  # build or a proxy, runs as another account and is refused too, and so
+  # are containers and VMs, whose forwarded traffic may leave with this
+  # Node's address.
+  #
+  # Some sockets, such as SMC's, have no user to match, and neither do the
+  # last packets of a closed one, so a packet with no user is refused only
+  # if it opens a connection. The rejection is ICMP, from this machine:
+  # Tailscale's own firewall drops a TCP reset, which would come from the
+  # other Node's address.
+  ports = "{ ${
+    lib.concatMapStringsSep ", " toString [
+      cfg.port
+      cfg.backups.port
+      cfg.https.port
+    ]
+  } }";
+  callers = ''
+    chain output {
+      type filter hook output priority filter; policy accept;
+      ip daddr 100.64.0.0/10 tcp dport ${ports} jump local
+      ip6 daddr fd7a:115c:a1e0::/48 tcp dport ${ports} jump local
+    }
+    chain local {
+      meta skuid "${cfg.user}" accept
+      meta skuid != "${cfg.user}" reject with icmpx port-unreachable
+      tcp flags & (syn | ack) == syn reject with icmpx port-unreachable
+    }
+    chain forward {
+      type filter hook forward priority filter; policy accept;
+      ip daddr 100.64.0.0/10 tcp dport ${ports} reject with icmpx port-unreachable
+      ip6 daddr fd7a:115c:a1e0::/48 tcp dport ${ports} reject with icmpx port-unreachable
+    }
+  '';
+
   service = {
     User = cfg.user;
     Group = config.users.users.${cfg.user}.group;
@@ -131,7 +168,8 @@ in
       description = ''
         The user whose directories this Node replicates. Heighliner and
         Syncthing run as this user, so they can read and write the
-        replicas, and only this user's Tailscale devices can use them.
+        replicas, and only this user's Tailscale devices can use them. On
+        this Node, no other account can call heighliner, on any Node.
       '';
     };
 
@@ -155,7 +193,9 @@ in
         type = lib.types.port;
         default = 7132;
         description = ''
-          Port for the HTTPS UI on this Node's Tailscale addresses.
+          Port for the HTTPS UI on this Node's Tailscale addresses. Set the
+          same one on every Node of a Fleet, even those without HTTPS: each
+          keeps its other accounts from calling this port on any Node.
           Choose a port the service user can bind. The module does not
           grant permission to bind privileged ports such as 443.
         '';
@@ -269,8 +309,13 @@ in
         message = "services.heighliner needs services.tailscale.enable: Nodes only reach each other over Tailscale.";
       }
       {
-        assertion = config.users.users ? ${cfg.user};
-        message = "services.heighliner.user names ${cfg.user}, who isn't in users.users.";
+        # With nftables, a missing user would keep the Node's whole firewall from loading.
+        assertion =
+          let
+            user = config.users.users.${cfg.user} or null;
+          in
+          user != null && user.enable && user.name == cfg.user;
+        message = "services.heighliner.user names ${cfg.user}, who must be an enabled account in users.users under that same name.";
       }
     ];
 
@@ -289,6 +334,55 @@ in
       syncthingPort
     ]
     ++ lib.optional cfg.https.enable cfg.https.port;
+
+    # NixOS's nftables firewall replaces all its tables in one step, so a
+    # reload never leaves this one out, even when it flushes every table.
+    networking.nftables = lib.mkIf config.networking.nftables.enable {
+      tables.heighliner = {
+        family = "inet";
+        content = callers;
+      };
+      # The build sandbox, which checks the rules, doesn't have the user.
+      preCheckRuleset = ''
+        sed -i 's/skuid \(!= \)\?"${cfg.user}"/skuid \1"nobody"/' ruleset.conf
+      '';
+    };
+    # With the iptables firewall, or none, a service loads the table.
+    systemd.services.heighliner-callers = lib.mkIf (!config.networking.nftables.enable) (
+      let
+        nft = lib.getExe pkgs.nftables;
+        load = "${nft} -f ${pkgs.writeText "heighliner-callers.nft" ''
+          table inet heighliner
+          delete table inet heighliner
+          table inet heighliner {
+            ${callers}
+          }
+        ''}";
+      in
+      {
+        description = "Let only ${cfg.user} call heighliner's Nodes";
+        wantedBy = [ "multi-user.target" ];
+        wants = [ "network-pre.target" ];
+        before = [
+          "network-pre.target"
+          "shutdown.target"
+        ];
+        after = [ "sysinit.target" ];
+        # As for the firewall's own services: start before the network
+        # without waiting for basic.target, which could make a cycle.
+        unitConfig.DefaultDependencies = false;
+        conflicts = [ "shutdown.target" ];
+        # Replaces the table in one step, never leaving it out.
+        reloadIfChanged = true;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = load;
+          ExecReload = load;
+          ExecStop = "${nft} 'table inet heighliner; delete table inet heighliner'";
+        };
+      }
+    );
 
     # Only the daemon gets the supplementary group. Keep the key outside
     # user-writable directories and replace the key and chain together.

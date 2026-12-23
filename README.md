@@ -47,6 +47,14 @@ can use them. The module opens heighliner's ports (7130, 7131 for
 [nix/module.nix](nix/module.nix) for the other options, such as
 `retentionDays`.
 
+On a Node, only processes running as `user` can call heighliner, on that Node
+or any other. Every other account, root included, and containers and VMs with
+their own network get a refused connection. Run the CLI, a browser for the UI,
+and restic against a Receiver as `user`. If you change heighliner's ports, change
+them on every Node, since each Node refuses only the ports it is configured
+with. This covers only Nodes: any program on your other devices, such as a phone,
+can still call heighliner.
+
 ### Local CouchDB
 
 Set `services.heighliner.databases.enable = true;` on a Node to provision
@@ -618,7 +626,8 @@ Backups use. A Node's repository at a Destination is
 `<path>/<node ID>`, where the node ID is the Node's Tailscale ID,
 `tailscale status --json | jq -r .Self.ID` on it. While one of a Node's Backups
 names a Destination, the Receiver lets that Node read its repository there, at
-the Receiver's full MagicDNS name or Tailscale address, so on that Node:
+the Receiver's full MagicDNS name or Tailscale address, so on that Node, as
+heighliner's user:
 
 ```sh
 export RESTIC_REPOSITORY=rest:http://nas.<tailnet>.ts.net:7131/srv/backups/<node ID>/

@@ -6,6 +6,7 @@
 # retention says, Remote Input sent from one reaches the other's kernel, and
 # a Database declared on both Nodes, under different names, is placed in
 # each Node's private CouchDB and pulled both ways, through the daemons alone.
+# Only heighliner's user can call either Node.
 {
   pkgs,
   module,
@@ -37,6 +38,7 @@ let
     }
     // pkgs.lib.optionalAttrs (package != null) { inherit package; };
     users.users.alice.isNormalUser = true;
+    users.users.bob.isNormalUser = true;
     environment.etc.heighliner-restic = {
       text = "correct horse battery staple";
       user = "alice";
@@ -61,6 +63,12 @@ pkgs.testers.runNixOSTest {
     };
     beta = {
       imports = [ node ];
+      # alpha keeps the default, iptables. Flushing drops every table,
+      # heighliner's included.
+      networking.nftables = {
+        enable = true;
+        flushRuleset = true;
+      };
       # The default config file is a symlink into a checkout of the user's
       # configuration, which doesn't hold the file yet, as Home Manager
       # would link it.

@@ -20,6 +20,11 @@ A **Node** that no longer appears among the owner's tailnet devices.
 An offline **Node** that still appears there remains a Fleet member.
 _Avoid_: Removed node, dead node
 
+**Guest**:
+A tailnet device that may use only the controls the owner has granted it, such
+as one **TV** or **Remote Input** on one **Node**. It is not a **Node**.
+_Avoid_: User, client, friend
+
 ## Data
 
 **Item**:

@@ -74,12 +74,36 @@ with subtest("Both Nodes see the item fully replicated"):
 
 with subtest("The web UI answers at the Node's MagicDNS name, from another Node"):
     beta.wait_until_succeeds(
-        "curl -sf http://alpha.tailnet:7130/items"
+        "runuser -u alice -- curl -sf http://alpha.tailnet:7130/items"
         " | grep -qF '<span class=\"badge good\">fully replicated</span>'",
         timeout=60,
     )
-    page = beta.succeed("curl -sf http://alpha.tailnet:7130/items")
+    page = beta.succeed("runuser -u alice -- curl -sf http://alpha.tailnet:7130/items")
     assert ">docs</a>" in page, page
+
+with subtest("Only heighliner's user can call a Node, from another Node or its own"):
+    # Refused at once, as by a closed port: curl exits with 7.
+    ipv6 = {machine: machine.succeed("tailscale ip -6").strip() for machine in [alpha, beta]}
+    for target in ["alpha.tailnet", "beta.tailnet", f"[{ipv6[alpha]}]", f"[{ipv6[beta]}]"]:
+        for path in [":7130/", ":7131/"]:
+            call = f"curl -gs -o /dev/null --max-time 10 'http://{target}{path}'"
+            beta.succeed(f"runuser -u alice -- {call}")
+            for user in ["bob", "root"]:
+                code, _ = beta.execute(f"runuser -u {user} -- {call}")
+                assert code == 7, f"{user}: {call} exited {code}"
+    # tailscaled dials for any local user, but as itself.
+    ask = "printf 'GET / HTTP/1.0\\r\\nHost: alpha.tailnet:7130\\r\\n\\r\\n'"
+    _, answer = beta.execute(f"{ask} | timeout 10 runuser -u bob -- tailscale nc alpha 7130")
+    assert "HTTP/1" not in answer, answer
+
+with subtest("The rule outlives the firewall reloading and restarting"):
+    call = "curl -s -o /dev/null --max-time 10 http://alpha.tailnet:7130/"
+    for action in ["reload", "restart"]:
+        beta.succeed(f"systemctl {action} nftables.service")
+        beta.wait_until_succeeds("nft list table inet heighliner", timeout=30)
+        code, _ = beta.execute(f"runuser -u bob -- {call}")
+        assert code == 7, f"after {action}, curl exited {code}"
+        beta.succeed(f"runuser -u alice -- {call}")
 
 with subtest("Remote Input sent from another Node reaches the kernel"):
     name = "heighliner Remote Input"
@@ -106,7 +130,7 @@ with subtest("Remote Input sent from another Node reaches the kernel"):
         # The URL first: -H takes every argument after it. Without -E,
         # websocat sends Close on stdin EOF and waits for the server to
         # finish closing rather than exiting with unread frames.
-        f" | websocat {url} -H 'Origin: http://alpha.tailnet:7130'",
+        f" | runuser -u alice -- websocat {url} -H 'Origin: http://alpha.tailnet:7130'",
         timeout=30,
     )
     for seen in [
@@ -123,13 +147,13 @@ with subtest("Remote Input sent from another Node reaches the kernel"):
         alpha.wait_until_succeeds(f"grep -qF '{seen}' /tmp/events", timeout=30)
 
     # Another site's page can't open the connection.
-    beta.fail(f"echo '{messages[0]}' | websocat -E {url} -H 'Origin: http://evil.example'")
+    beta.fail(f"echo '{messages[0]}' | runuser -u alice -- websocat -E {url} -H 'Origin: http://evil.example'")
 
-    page = beta.succeed("curl -sf http://beta.tailnet:7130/input")
+    page = beta.succeed("runuser -u alice -- curl -sf http://beta.tailnet:7130/input")
     assert "Remote Input is off on this Node" in page, page
-    page = beta.succeed("curl -sf http://alpha.tailnet:7130/input")
+    page = beta.succeed("runuser -u alice -- curl -sf http://alpha.tailnet:7130/input")
     assert 'data-socket="/ui/input"' in page, page
-    menu = beta.succeed("curl -sf http://alpha.tailnet:7130/ui/peripheral-menu")
+    menu = beta.succeed("runuser -u alice -- curl -sf http://alpha.tailnet:7130/ui/peripheral-menu")
     assert '<a href="/peripherals">Manage</a>' in menu, menu
 
 with subtest("A Backup keeps snapshots on the Node it names, which only adds to them"):
@@ -164,7 +188,7 @@ with subtest("A Backup keeps snapshots on the Node it names, which only adds to 
     beta.succeed(f"{restic} -r {repository} snapshots --json | grep -qF '{snapshot}'")
     # beta, whose Backups don't send there, can't reach it.
     code = beta.succeed(
-        f"curl -s -o /dev/null -w '%{{http_code}}' http://{beta_ip}:7131{repository}/config"
+        f"runuser -u alice -- curl -s -o /dev/null -w '%{{http_code}}' http://{beta_ip}:7131{repository}/config"
     )
     assert code == "403", code
     # alpha restores through beta, as the README says.
@@ -393,7 +417,7 @@ with subtest("Database Declarations place each Node's copy and pull it from the 
     retry(lambda _: job_id(alpha, reused) in jobs(alpha), timeout=datetime.timedelta(seconds=60))
     time.sleep(10)
     code = alpha.succeed(
-        f"curl -s -o /dev/null -w '%{{http_code}}' http://beta.tailnet:7130/node/v1/databases/{reused}/"
+        f"runuser -u alice -- curl -s -o /dev/null -w '%{{http_code}}' http://beta.tailnet:7130/node/v1/databases/{reused}/"
     )
     assert code == "403", code
     assert jobs(beta) == {}, jobs(beta)
@@ -419,9 +443,13 @@ with subtest("Database Declarations place each Node's copy and pull it from the 
         assert code == "401", code
     source = f"http://alpha.tailnet:7130/node/v1/databases/{reused}"
     for path in ["/_all_docs", "/_security", "/../_users/_all_docs"]:
-        code = beta.succeed(f"curl -s -o /dev/null -w '%{{http_code}}' --path-as-is {source}{path}")
+        code = beta.succeed(
+            f"runuser -u alice -- curl -s -o /dev/null -w '%{{http_code}}' --path-as-is {source}{path}"
+        )
         assert code in ["403", "404"], (path, code)
-    code = beta.succeed(f"curl -s -o /dev/null -w '%{{http_code}}' -X DELETE {source}/in-other")
+    code = beta.succeed(
+        f"runuser -u alice -- curl -s -o /dev/null -w '%{{http_code}}' -X DELETE {source}/in-other"
+    )
     assert code == "403", code
     for machine in [alpha, beta]:
         machine.fail("ss -ltn | grep -v 127.0.0.1 | grep -qE ':1598[45] '")

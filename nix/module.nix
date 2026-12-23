@@ -70,6 +70,34 @@ let
       --no-upgrade
   '';
 
+  # Nodes authorize the calling device, not the local account on it, so
+  # each Node keeps its other accounts, root included, from calling any
+  # Node. A system service that makes requests for others, such as a Nix
+  # build or a proxy, runs as another account and is refused too.
+  # The rejection is ICMP, from this machine: Tailscale's own firewall drops
+  # a TCP reset, which would come from the other Node's address.
+  callers = pkgs.writeText "heighliner-callers.nft" ''
+    table inet heighliner
+    delete table inet heighliner
+    table inet heighliner {
+      chain output {
+        type filter hook output priority filter; policy accept;
+        ip daddr 100.64.0.0/10 jump callers
+        ip6 daddr fd7a:115c:a1e0::/48 jump callers
+      }
+      chain callers {
+        tcp dport { ${
+          lib.concatMapStringsSep ", " toString [
+            cfg.port
+            cfg.backups.port
+            cfg.https.port
+          ]
+        } } meta skuid != "${cfg.user}" reject with icmpx port-unreachable
+      }
+    }
+  '';
+  loadCallers = "${lib.getExe pkgs.nftables} -f ${callers}";
+
   service = {
     User = cfg.user;
     Group = config.users.users.${cfg.user}.group;
@@ -289,6 +317,30 @@ in
       syncthingPort
     ]
     ++ lib.optional cfg.https.enable cfg.https.port;
+
+    # In a table of its own, so it works with either NixOS firewall backend,
+    # or none.
+    systemd.services.heighliner-callers = {
+      description = "Let only ${cfg.user} call heighliner's Nodes";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "network-pre.target" ];
+      before = [ "network-pre.target" ];
+      after = [ "sysinit.target" ] ++ lib.optional config.networking.nftables.enable "nftables.service";
+      # nftables.service may flush every table when it loads its own.
+      unitConfig = lib.mkIf config.networking.nftables.enable {
+        PartOf = [ "nftables.service" ];
+        ReloadPropagatedFrom = [ "nftables.service" ];
+      };
+      # Replaces the table in one step, never leaving it out.
+      reloadIfChanged = true;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = loadCallers;
+        ExecReload = loadCallers;
+        ExecStop = "${lib.getExe pkgs.nftables} delete table inet heighliner";
+      };
+    };
 
     # Only the daemon gets the supplementary group. Keep the key outside
     # user-writable directories and replace the key and chain together.

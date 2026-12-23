@@ -134,25 +134,32 @@ with subtest("The rule is back whenever the firewall is loaded again"):
         assert code == 7, f"after {action}, curl exited {code}"
         beta.succeed(f"runuser -u alice -- {call}")
 
+with subtest("Reloading the firewall never lets another user in"):
+    # bob opens connections all the while nftables flushes and reloads.
+    beta.succeed(f"systemd-run --unit=attempt --uid=bob @python@ @attempt@ {alpha_ip} 7130")
+    beta.wait_until_succeeds("test -e /tmp/attempting", timeout=10)
+    for _ in range(20):
+        beta.succeed("systemctl reload nftables.service")
+    beta.succeed("systemctl is-active attempt.service", "systemctl stop attempt.service")
+    beta.fail("test -e /tmp/entered")
+
 with subtest("A connection opened while the rule was missing ends once it's back"):
     # Connects, waits for the rule, then asks for a page.
     ask = shlex.quote(
-        f"exec 3<>/dev/tcp/{alpha_ip}/7130; touch /tmp/$USER-open;"
+        f"exec 3<>/dev/tcp/{beta_ip}/7130; touch /tmp/$USER-open;"
         " until test -e /tmp/loaded; do sleep 0.1; done;"
-        " printf 'GET / HTTP/1.1\\r\\nHost: alpha.tailnet:7130\\r\\n\\r\\n' >&3;"
+        " printf 'GET / HTTP/1.1\\r\\nHost: beta.tailnet:7130\\r\\n\\r\\n' >&3;"
         " timeout 5 head -c 8 <&3 >/tmp/$USER-answer"
     )
     # Stopping succeeds with the table already gone.
-    beta.succeed("nft delete table inet heighliner", "systemctl stop heighliner-callers.service")
+    alpha.succeed("nft delete table inet heighliner", "systemctl stop heighliner-callers.service")
     for user in ["alice", "bob"]:
-        beta.succeed(f"systemd-run --unit=ask-{user} --uid={user} -E USER={user} -E PATH=$PATH bash -c {ask}")
-        beta.wait_until_succeeds(f"test -e /tmp/{user}-open", timeout=10)
-    beta.succeed("systemctl start heighliner-callers.service", "touch /tmp/loaded")
-    beta.wait_until_succeeds("grep -q HTTP/1.1 /tmp/alice-answer", timeout=10)
-    beta.wait_until_fails("systemctl is-active ask-bob.service", timeout=20)
-    beta.succeed("test -e /tmp/bob-answer && ! test -s /tmp/bob-answer")
-    # Without the nftables backend, its service isn't half-defined.
-    alpha.fail("systemctl cat nftables.service")
+        alpha.succeed(f"systemd-run --unit=ask-{user} --uid={user} -E USER={user} -E PATH=$PATH bash -c {ask}")
+        alpha.wait_until_succeeds(f"test -e /tmp/{user}-open", timeout=10)
+    alpha.succeed("systemctl start heighliner-callers.service", "touch /tmp/loaded")
+    alpha.wait_until_succeeds("grep -q HTTP/1.1 /tmp/alice-answer", timeout=10)
+    alpha.wait_until_fails("systemctl is-active ask-bob.service", timeout=20)
+    alpha.succeed("test -e /tmp/bob-answer && ! test -s /tmp/bob-answer")
 
 with subtest("Remote Input sent from another Node reaches the kernel"):
     name = "heighliner Remote Input"

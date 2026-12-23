@@ -89,28 +89,23 @@ let
       cfg.https.port
     ]
   } }";
-  callers = pkgs.writeText "heighliner-callers.nft" ''
-    table inet heighliner
-    delete table inet heighliner
-    table inet heighliner {
-      chain output {
-        type filter hook output priority filter; policy accept;
-        ip daddr 100.64.0.0/10 tcp dport ${ports} jump local
-        ip6 daddr fd7a:115c:a1e0::/48 tcp dport ${ports} jump local
-      }
-      chain local {
-        meta skuid "${cfg.user}" accept
-        meta skuid != "${cfg.user}" reject with icmpx port-unreachable
-        tcp flags & (syn | ack) == syn reject with icmpx port-unreachable
-      }
-      chain forward {
-        type filter hook forward priority filter; policy accept;
-        ip daddr 100.64.0.0/10 tcp dport ${ports} reject with icmpx port-unreachable
-        ip6 daddr fd7a:115c:a1e0::/48 tcp dport ${ports} reject with icmpx port-unreachable
-      }
+  callers = ''
+    chain output {
+      type filter hook output priority filter; policy accept;
+      ip daddr 100.64.0.0/10 tcp dport ${ports} jump local
+      ip6 daddr fd7a:115c:a1e0::/48 tcp dport ${ports} jump local
+    }
+    chain local {
+      meta skuid "${cfg.user}" accept
+      meta skuid != "${cfg.user}" reject with icmpx port-unreachable
+      tcp flags & (syn | ack) == syn reject with icmpx port-unreachable
+    }
+    chain forward {
+      type filter hook forward priority filter; policy accept;
+      ip daddr 100.64.0.0/10 tcp dport ${ports} reject with icmpx port-unreachable
+      ip6 daddr fd7a:115c:a1e0::/48 tcp dport ${ports} reject with icmpx port-unreachable
     }
   '';
-  loadCallers = "${lib.getExe pkgs.nftables} -f ${callers}";
 
   service = {
     User = cfg.user;
@@ -335,40 +330,54 @@ in
     ]
     ++ lib.optional cfg.https.enable cfg.https.port;
 
-    # In a table of its own, so it works with either NixOS firewall backend,
-    # or none.
-    systemd.services.heighliner-callers = {
-      description = "Let only ${cfg.user} call heighliner's Nodes";
-      wantedBy = [ "multi-user.target" ];
-      wants = [ "network-pre.target" ];
-      before = [
-        "network-pre.target"
-        "shutdown.target"
-      ];
-      after = [ "sysinit.target" ] ++ lib.optional config.networking.nftables.enable "nftables.service";
-      # As for the firewall's own services: start before the network without
-      # waiting for basic.target, which could make a cycle.
-      unitConfig.DefaultDependencies = false;
-      conflicts = [ "shutdown.target" ];
-      # Replaces the table in one step, never leaving it out.
-      reloadIfChanged = true;
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        ExecStart = loadCallers;
-        ExecReload = loadCallers;
-        ExecStop = "${lib.getExe pkgs.nftables} 'table inet heighliner; delete table inet heighliner'";
+    # NixOS's nftables firewall replaces all its tables in one step, so a
+    # reload never leaves this one out, even when it flushes every table.
+    networking.nftables = lib.mkIf config.networking.nftables.enable {
+      tables.heighliner = {
+        family = "inet";
+        content = callers;
       };
+      # The build sandbox, which checks the rules, doesn't have the user.
+      preCheckRuleset = ''
+        sed -i 's/skuid \(!= \)\?"${cfg.user}"/skuid \1"nobody"/' ruleset.conf
+      '';
     };
-    # nftables.service may flush every table when it loads its own. A
-    # failure here, which heighliner-callers would report, mustn't take the
-    # firewall down.
-    systemd.services.nftables = lib.mkIf config.networking.nftables.enable {
-      serviceConfig = {
-        ExecStartPost = lib.mkAfter [ "-${loadCallers}" ];
-        ExecReload = lib.mkAfter [ "-${loadCallers}" ];
-      };
-    };
+    # With the iptables firewall, or none, a service loads the table.
+    systemd.services.heighliner-callers = lib.mkIf (!config.networking.nftables.enable) (
+      let
+        nft = lib.getExe pkgs.nftables;
+        load = "${nft} -f ${pkgs.writeText "heighliner-callers.nft" ''
+          table inet heighliner
+          delete table inet heighliner
+          table inet heighliner {
+            ${callers}
+          }
+        ''}";
+      in
+      {
+        description = "Let only ${cfg.user} call heighliner's Nodes";
+        wantedBy = [ "multi-user.target" ];
+        wants = [ "network-pre.target" ];
+        before = [
+          "network-pre.target"
+          "shutdown.target"
+        ];
+        after = [ "sysinit.target" ];
+        # As for the firewall's own services: start before the network
+        # without waiting for basic.target, which could make a cycle.
+        unitConfig.DefaultDependencies = false;
+        conflicts = [ "shutdown.target" ];
+        # Replaces the table in one step, never leaving it out.
+        reloadIfChanged = true;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = load;
+          ExecReload = load;
+          ExecStop = "${nft} 'table inet heighliner; delete table inet heighliner'";
+        };
+      }
+    );
 
     # Only the daemon gets the supplementary group. Keep the key outside
     # user-writable directories and replace the key and chain together.

@@ -35,6 +35,28 @@ let
         sys.exit(os.strerror(ctypes.get_errno()))
   '';
 
+  # Opens hundreds of connections a second, and notes if any is made.
+  attempt = pkgs.writeText "attempt.py" ''
+    import pathlib, socket, sys, time
+
+    address = (sys.argv[1], int(sys.argv[2]))
+    opened = []
+    while True:
+        attempt = socket.socket()
+        attempt.setblocking(False)
+        attempt.connect_ex(address)
+        opened.append(attempt)
+        time.sleep(0.001)
+        if len(opened) == 100:
+            pathlib.Path("/tmp/attempting").touch()
+            try:
+                opened[0].getpeername()
+                pathlib.Path("/tmp/entered").touch()
+            except OSError:
+                pass
+            opened.pop(0).close()
+  '';
+
   node = {
     imports = [ module ];
     security.pki.certificateFiles = [ "${certificates}/cert.pem" ];
@@ -59,6 +81,7 @@ let
     };
     environment.systemPackages = [
       pkgs.curl
+      pkgs.nftables
       pkgs.websocat
     ];
   };
@@ -147,12 +170,14 @@ pkgs.testers.runNixOSTest {
         "@evtest@"
         "@python@"
         "@smc@"
+        "@attempt@"
       ]
       [
         "${pkgs.coreutils}/bin/stdbuf"
         "${pkgs.evtest}/bin/evtest"
         (pkgs.lib.getExe pkgs.python3)
         "${smc}"
+        "${attempt}"
       ]
       (builtins.readFile ./fleet.py);
 }

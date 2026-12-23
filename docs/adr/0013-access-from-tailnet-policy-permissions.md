@@ -24,8 +24,8 @@ Desktop.
 - **Guests listed in each Node's config file**: the policy must already let
   the device reach the Node, so the two would have to be kept in step.
 - **Trusting Nodes less, by authorizing what one Node may ask of another**:
-  Nodes edit each other's Replicas and Backups for the owner, so the
-  permissions would have to be split across the whole Node protocol.
+  Nodes edit each other's Replicas and Database Declarations for the owner,
+  so the permissions would have to be split across the whole Node protocol.
 
 ## Consequences
 

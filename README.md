@@ -48,11 +48,12 @@ can use them. The module opens heighliner's ports (7130, 7131 for
 `retentionDays`.
 
 On a Node, only processes running as `user` can call heighliner, on that Node
-or any other. Other accounts, root included, get a refused connection to ports
-7130, 7131 and 7132 at Tailscale's addresses, whether or not HTTPS is enabled.
-Run the CLI, a browser for the UI, and restic against a Receiver as `user`. The
-`heighliner-callers` service loads the rule. It covers only Nodes: any program
-on your other devices, such as a phone, can still call heighliner.
+or any other. Every other account, root included, and containers and VMs with
+their own network get a refused connection. Run the CLI, a browser for the UI,
+and restic against a Receiver as `user`. If you change heighliner's ports, change
+them on every Node, since each Node refuses only the ports it is configured
+with. This covers only Nodes: any program on your other devices, such as a phone,
+can still call heighliner.
 
 ### Local CouchDB
 

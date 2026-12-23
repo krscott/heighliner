@@ -73,26 +73,37 @@ let
   # Nodes authorize the calling device, not the local account on it, so
   # each Node keeps its other accounts, root included, from calling any
   # Node. A system service that makes requests for others, such as a Nix
-  # build or a proxy, runs as another account and is refused too.
-  # The rejection is ICMP, from this machine: Tailscale's own firewall drops
-  # a TCP reset, which would come from the other Node's address.
+  # build or a proxy, runs as another account and is refused too, and so
+  # are containers and VMs, whose forwarded traffic may leave with this
+  # Node's address.
+  #
+  # A new connection is refused unless its user is known to be heighliner's:
+  # some, such as an SMC socket's, have no user to match. The rejection is
+  # ICMP, from this machine: Tailscale's own firewall drops a TCP reset,
+  # which would come from the other Node's address.
+  newCall = "tcp dport { ${
+    lib.concatMapStringsSep ", " toString [
+      cfg.port
+      cfg.backups.port
+      cfg.https.port
+    ]
+  } } tcp flags & (syn | ack) == syn";
   callers = pkgs.writeText "heighliner-callers.nft" ''
     table inet heighliner
     delete table inet heighliner
     table inet heighliner {
       chain output {
         type filter hook output priority filter; policy accept;
-        ip daddr 100.64.0.0/10 jump callers
-        ip6 daddr fd7a:115c:a1e0::/48 jump callers
+        meta skuid "${cfg.user}" accept
+        jump refuse
       }
-      chain callers {
-        tcp dport { ${
-          lib.concatMapStringsSep ", " toString [
-            cfg.port
-            cfg.backups.port
-            cfg.https.port
-          ]
-        } } meta skuid != "${cfg.user}" reject with icmpx port-unreachable
+      chain forward {
+        type filter hook forward priority filter; policy accept;
+        jump refuse
+      }
+      chain refuse {
+        ip daddr 100.64.0.0/10 ${newCall} reject with icmpx port-unreachable
+        ip6 daddr fd7a:115c:a1e0::/48 ${newCall} reject with icmpx port-unreachable
       }
     }
   '';
@@ -159,7 +170,8 @@ in
       description = ''
         The user whose directories this Node replicates. Heighliner and
         Syncthing run as this user, so they can read and write the
-        replicas, and only this user's Tailscale devices can use them.
+        replicas, and only this user's Tailscale devices can use them. On
+        this Node, no other account can call heighliner, on any Node.
       '';
     };
 
@@ -183,7 +195,9 @@ in
         type = lib.types.port;
         default = 7132;
         description = ''
-          Port for the HTTPS UI on this Node's Tailscale addresses.
+          Port for the HTTPS UI on this Node's Tailscale addresses. Set the
+          same one on every Node of a Fleet, even those without HTTPS: each
+          keeps its other accounts from calling this port on any Node.
           Choose a port the service user can bind. The module does not
           grant permission to bind privileged ports such as 443.
         '';
@@ -324,13 +338,15 @@ in
       description = "Let only ${cfg.user} call heighliner's Nodes";
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-pre.target" ];
-      before = [ "network-pre.target" ];
+      before = [
+        "network-pre.target"
+        "shutdown.target"
+      ];
       after = [ "sysinit.target" ] ++ lib.optional config.networking.nftables.enable "nftables.service";
-      # nftables.service may flush every table when it loads its own.
-      unitConfig = lib.mkIf config.networking.nftables.enable {
-        PartOf = [ "nftables.service" ];
-        ReloadPropagatedFrom = [ "nftables.service" ];
-      };
+      # As for the firewall's own services: start before the network without
+      # waiting for basic.target, which could make a cycle.
+      unitConfig.DefaultDependencies = false;
+      conflicts = [ "shutdown.target" ];
       # Replaces the table in one step, never leaving it out.
       reloadIfChanged = true;
       serviceConfig = {
@@ -338,8 +354,15 @@ in
         RemainAfterExit = true;
         ExecStart = loadCallers;
         ExecReload = loadCallers;
-        ExecStop = "${lib.getExe pkgs.nftables} delete table inet heighliner";
+        ExecStop = "${lib.getExe pkgs.nftables} destroy table inet heighliner";
       };
+    };
+    # nftables.service may flush every table when it loads its own. A
+    # failure here, which heighliner-callers would report, mustn't take the
+    # firewall down.
+    systemd.services.nftables.serviceConfig = lib.mkIf config.networking.nftables.enable {
+      ExecStartPost = lib.mkAfter [ "-${loadCallers}" ];
+      ExecReload = lib.mkAfter [ "-${loadCallers}" ];
     };
 
     # Only the daemon gets the supplementary group. Keep the key outside

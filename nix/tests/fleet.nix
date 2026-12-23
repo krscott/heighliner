@@ -22,6 +22,19 @@ let
     cp cert.pem key.pem $out
   '';
 
+  # Connects an SMC socket, which Python's own sockets can't address.
+  smc = pkgs.writeText "smc.py" ''
+    import ctypes, os, socket, struct, sys
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    ip, port = sys.argv[1], int(sys.argv[2])
+    AF_SMC = 43
+    fd = libc.socket(AF_SMC, socket.SOCK_STREAM, 0)
+    address = struct.pack("=H", socket.AF_INET) + struct.pack("!H", port) + socket.inet_aton(ip) + bytes(8)
+    if fd < 0 or libc.connect(fd, address, len(address)) != 0:
+        sys.exit(os.strerror(ctypes.get_errno()))
+  '';
+
   node = {
     imports = [ module ];
     security.pki.certificateFiles = [ "${certificates}/cert.pem" ];
@@ -126,16 +139,20 @@ pkgs.testers.runNixOSTest {
     };
   };
 
-  # fleet.py writes @stdbuf@ and @evtest@ where it needs these commands' store paths.
+  # fleet.py writes these names where it needs the files' store paths.
   testScript =
     builtins.replaceStrings
       [
         "@stdbuf@"
         "@evtest@"
+        "@python@"
+        "@smc@"
       ]
       [
         "${pkgs.coreutils}/bin/stdbuf"
         "${pkgs.evtest}/bin/evtest"
+        (pkgs.lib.getExe pkgs.python3)
+        "${smc}"
       ]
       (builtins.readFile ./fleet.py);
 }

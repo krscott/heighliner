@@ -14,22 +14,24 @@ use tokio::sync::Notify;
 use super::conflicts::{ActionError, Conflicts};
 use super::{Changes, Declarations, Remote, Replicas, StateFile, signal};
 use crate::api::{
-    self, AddDatabase, AddReplica, BackupStatus, Conflict, CreateDatabase, DeclaredDatabase,
-    DestinationStatus, ItemStatus, NodeStatus, Reach, Refused, RemovedDatabase, ReplicaStatus,
-    Replication, Resolve, SetPaused, Status, Subject, Track, Tracked,
+    self, AddDatabase, AddReplica, AppStatus, BackupStatus, Conflict, CreateDatabase,
+    DeclaredDatabase, DestinationStatus, ItemStatus, MenuStatus, NodeStatus, Reach, Refused,
+    RemovedDatabase, ReplicaStatus, Replication, Resolve, SetPaused, Status, Subject, Track,
+    Tracked,
 };
+use crate::app::{AppState, NodeMenu};
 use crate::backup::{BackupStates, Backups};
 use crate::bluetooth::Bluetooth;
 use crate::config::{
     BACKUP_KIND, Change, Config, ConfigDb, Edit, EditError, Problem, REPLICA_KIND,
 };
-use crate::config_file::{self, Edits};
+use crate::config_file::{self, ConfigFile, Declared, Edits};
 use crate::daemon::placement::health::Health;
 use crate::database::{DatabaseChange, DatabaseDeclaration, DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
 use crate::input::RemoteInput;
 use crate::model::{AbsPath, ExcludePattern, ItemId, NodeId, Replica, ReplicaState, Role};
-use crate::protocol::{self, DatabaseEdits, NodeState, NodeStates, ReplicaEdits};
+use crate::protocol::{self, DatabaseEdits, NodeApps, NodeState, NodeStates, ReplicaEdits};
 use crate::syncthing::conflicts::DataConflict;
 use crate::tailscale::{self, LocalApi, Tailnet};
 use crate::tv::Tvs;
@@ -58,6 +60,7 @@ pub(super) struct Api<T> {
     /// This Node's part in Backups, if it takes part.
     pub(super) backups: Option<Arc<Backups>>,
     pub(super) tvs: Arc<Tvs>,
+    pub(super) apps: super::apps::Here,
     /// What the local CouchDB last said of this Node's Databases, if it
     /// replicates them.
     pub(super) database_health: Option<Arc<Mutex<Health>>>,
@@ -81,6 +84,7 @@ impl<T: Clone> Clone for Api<T> {
             remote_input: self.remote_input.clone(),
             backups: self.backups.clone(),
             tvs: self.tvs.clone(),
+            apps: self.apps.clone(),
             database_health: self.database_health.clone(),
         }
     }
@@ -291,6 +295,37 @@ pub(super) fn backup_status(
     }
     backups.sort_by(|a, b| (&a.node_name, &a.node, &a.name).cmp(&(&b.node_name, &b.node, &b.name)));
     (backups, problems)
+}
+
+/// What `node`, which is `device`, puts in the Apps menu, as its config
+/// file declares it in `menu`, serving its Apps as `served` says, if known.
+fn menu_status(
+    node: &NodeStatus,
+    menu: &NodeMenu,
+    served: Option<&NodeApps>,
+    device: Option<&tailscale::Device>,
+) -> MenuStatus {
+    let apps = menu.apps.iter().map(|(name, app)| {
+        let state = served.and_then(|served| served.states.get(name).cloned());
+        // Another program may answer at the address of one that isn't served.
+        let url = served
+            .zip(device)
+            .filter(|_| matches!(state, Some(AppState::Running | AppState::NotRunning)))
+            .and_then(|(served, device)| super::apps::url(served.https, device, app.port));
+        AppStatus {
+            name: name.clone(),
+            url,
+            local_port: app.local_port,
+            state,
+        }
+    });
+    MenuStatus {
+        node: node.node.clone(),
+        node_name: node.name.clone(),
+        live: !node.offline && matches!(node.reach, Reach::Here | Reach::Live { .. }),
+        apps: apps.collect(),
+        links: menu.links.clone(),
+    }
 }
 
 /// A refused request: its status, and why, as a sentence.
@@ -527,6 +562,23 @@ impl<T: LocalApi + Clone> Api<T> {
             };
             key(a).cmp(&key(b))
         });
+        let own_apps = self.own_apps();
+        let menus = nodes
+            .iter()
+            .filter(|node| !node.departed)
+            .filter_map(|node| {
+                let menu = config.menus.get(&node.node)?;
+                let here = node.node == me;
+                let read = remote.states.get(&node.node);
+                let served = if here {
+                    Some(&own_apps)
+                } else {
+                    read.and_then(|(_, read)| read.apps.as_ref())
+                };
+                let device = devices.get(&node.node);
+                Some(menu_status(node, menu, served, device.copied()))
+            })
+            .collect();
         let mine = self.backups.as_ref().map(|backups| backups.states());
         let (backups, backup_problems) = backup_status(
             &config,
@@ -562,6 +614,7 @@ impl<T: LocalApi + Clone> Api<T> {
             items,
             backups,
             databases,
+            menus,
             problems: file_error
                 .into_iter()
                 .chain(couchdb_problem)
@@ -829,6 +882,16 @@ impl<T: LocalApi + Clone> Api<T> {
 
     /// Makes `edits` in this Node's config file.
     fn edit_here(&self, edits: &Edits) -> Result<(), Refusal> {
+        self.edit_file(edits.what(), |file, text| file.edit(text, edits))
+    }
+
+    /// Makes `edit`, of this Node's `what`, in its config file, given its
+    /// text.
+    pub(super) fn edit_file(
+        &self,
+        what: &str,
+        edit: impl FnOnce(&ConfigFile, &str) -> Result<Declared, config_file::Error>,
+    ) -> Result<(), Refusal> {
         let conflict = |message: String| Refusal(StatusCode::CONFLICT, message);
         let mut declarations = self.declarations.lock().unwrap();
         if let Some(error) = declarations.error() {
@@ -839,11 +902,11 @@ impl<T: LocalApi + Clone> Api<T> {
         if declarations.awaiting_pull() {
             return Err(conflict(format!(
                 "this Node started without its config file, so its {} can be edited once it has pulled the other Nodes' records and written the file",
-                edits.what()
+                what
             )));
         }
         let mut db = self.db.lock().unwrap();
-        declarations.edit(&mut db, edits).map_err(|error| {
+        declarations.edit(&mut db, edit).map_err(|error| {
             let status = match error {
                 config_file::Error::Read { .. } | config_file::Error::Write { .. } => {
                     StatusCode::INTERNAL_SERVER_ERROR
@@ -855,7 +918,10 @@ impl<T: LocalApi + Clone> Api<T> {
                 | config_file::Error::Undeclared(_)
                 | config_file::Error::NameTaken { .. }
                 | config_file::Error::DatabaseDeclared { .. }
-                | config_file::Error::DatabaseUndeclared(_) => StatusCode::CONFLICT,
+                | config_file::Error::DatabaseUndeclared(_)
+                | config_file::Error::AppDeclared { .. }
+                | config_file::Error::NoAppPort => StatusCode::CONFLICT,
+                config_file::Error::AppUndeclared(_) => StatusCode::NOT_FOUND,
             };
             Refusal(status, error.to_string())
         })
@@ -869,7 +935,7 @@ impl<T: LocalApi + Clone> Api<T> {
     }
 
     /// Has an edit applied by a round now, shown, and saved.
-    fn applied(&self) -> Result<(), Refusal> {
+    pub(super) fn applied(&self) -> Result<(), Refusal> {
         self.edited.notify_one();
         signal(&self.changes);
         self.save()
@@ -1158,7 +1224,7 @@ impl<T: LocalApi + Clone> Api<T> {
     pub(super) async fn forget(&self, request: &api::Forget) -> Result<(), Refusal> {
         if !request.confirm {
             return Err(invalid(
-                "confirm removal of this Node's replicas, database declarations and backups",
+                "confirm removal of this Node's replicas, database declarations, backups, apps and links",
             ));
         }
         let node = &request.node;
@@ -1572,10 +1638,11 @@ async fn node_database_edit<T: LocalApi + Clone>(
     Ok(Json(api.edit_for_another(&Edits::Databases(edits))?))
 }
 
-/// This Node's Replicas' states, and how its part in Backups goes, for
-/// the other Nodes (Node protocol).
+/// This Node's Replicas' states, and how its part in Backups and its Apps
+/// go, for the other Nodes (Node protocol).
 async fn node_states<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Json<NodeStates> {
     let backups = api.backups.as_ref().map(|backups| backups.states());
+    let apps = Some(api.own_apps());
     let replicas = api.replicas.lock().unwrap();
     let states = replicas
         .states
@@ -1591,7 +1658,11 @@ async fn node_states<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Json<Nod
             Some((*item, read))
         })
         .collect();
-    Json(NodeStates { states, backups })
+    Json(NodeStates {
+        states,
+        backups,
+        apps,
+    })
 }
 
 async fn conflicts<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Json<api::Conflicts> {

@@ -3,6 +3,7 @@
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::header::HOST;
+use hyper::upgrade::OnUpgrade;
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -33,6 +34,19 @@ where
         .await?
         .to_bytes();
     Ok((status, body))
+}
+
+/// Relays between two connections once both have changed protocols, as to
+/// WebSockets, until either closes or `ended`.
+pub(crate) async fn tunnel(a: OnUpgrade, b: OnUpgrade, ended: impl Future<Output = ()>) {
+    let (Ok(a), Ok(b)) = tokio::join!(a, b) else {
+        return;
+    };
+    let (mut a, mut b) = (TokioIo::new(a), TokioIo::new(b));
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {}
+        () = ended => {}
+    }
 }
 
 /// Percent-encodes everything but unreserved characters, as a query value

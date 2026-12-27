@@ -362,6 +362,17 @@ impl<T: LocalApi> Recheck<T> {
     pub async fn authorize(&self) -> Result<(), Denied> {
         self.authorizer.authorize(self.addr).await.map(drop)
     }
+
+    /// Completes once the caller is no longer authorized, checked every
+    /// [`RECHECK_EVERY`].
+    pub(crate) async fn revoked(self) {
+        loop {
+            tokio::time::sleep(RECHECK_EVERY).await;
+            if self.authorize().await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 /// Refuses requests to `router` whose `Host` isn't one of `hosts`, in

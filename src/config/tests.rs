@@ -1161,3 +1161,46 @@ fn the_owner_removes_stale_databases_even_after_a_tombstone_expires() {
     b.merge(a.store(), later);
     assert!(b.config().databases.is_empty());
 }
+
+#[test]
+fn a_nodes_menu_reaches_the_others_until_it_is_forgotten() {
+    let (mut a, mut b) = (db("a"), db("b"));
+    let declared: Declared = Declared {
+        menu: serde_json::from_value(json!({
+            "apps": {"gallery": {"port": 7241, "local_port": 8000}},
+            "links": {"Wiki": "https://wiki.example/"},
+        }))
+        .unwrap(),
+        ..Declared::default()
+    };
+    assert!(a.declare(t(1), &declared));
+    assert!(!a.declare(t(2), &declared));
+    assert_eq!(a.own(), declared);
+    sync(&mut a, &mut b, t(3));
+    assert_eq!(
+        b.config().menus,
+        BTreeMap::from([(node("a"), declared.menu.clone())])
+    );
+    assert!(b.knows_node(&node("a")));
+
+    b.forget(t(4), &node("a")).unwrap();
+    assert!(b.config().menus.is_empty());
+
+    // One this version can't read isn't lost by recovering the rest.
+    assert_eq!(a.recover().unwrap(), declared);
+    a.write(t(5), menu_key(&node("a")), &json!({"apps": {"gallery": 1}}));
+    assert!(a.config().menus.is_empty());
+    assert!(a.recover().is_err());
+    let newer = json!({
+        "apps": {"gallery": {"port": 7241, "local_port": 8000, "icon": "x"}},
+        "links": {},
+    });
+    a.write(t(5), menu_key(&node("a")), &newer);
+    assert_eq!(a.config().menus.len(), 1);
+    assert!(a.recover().is_err());
+
+    // A Node that declares nothing has no record.
+    a.declare(t(6), &Declared::default());
+    assert!(a.config().menus.is_empty());
+    assert!(a.recover().is_ok());
+}

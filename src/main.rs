@@ -4,8 +4,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 
+use heighliner::app::AppName;
 use heighliner::backup::dump::restore;
 use heighliner::daemon::{self, DEFAULT_PORT};
 use heighliner::database::{ClientName, DatabaseClient};
@@ -184,6 +185,13 @@ enum Command {
         #[command(subcommand)]
         action: Option<TvCommand>,
     },
+    /// List the Fleet's Apps, web applications their Nodes serve to the
+    /// owner's devices and show in the Apps menu, or add or remove one of
+    /// this Node's, or another's with --on.
+    App {
+        #[command(subcommand)]
+        action: AppCommand,
+    },
     /// Open this Node's web UI, or another's with --on, in a browser.
     Ui,
     /// Forget a departed Node's declarations. Local data and snapshots stay.
@@ -257,6 +265,22 @@ enum DbCommand {
         /// The dump, as `restic dump` writes it.
         dump: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum AppCommand {
+    /// Serve what listens on the Node's localhost as an App, and print its
+    /// address. Adding one again alike changes nothing.
+    Add {
+        /// Its name in the Apps menu, which also decides its address.
+        name: AppName,
+        /// The port it listens on, on the Node's localhost, over HTTP.
+        local_port: NonZeroU16,
+    },
+    /// Stop serving an App. What it runs as keeps running.
+    Remove { name: AppName },
+    /// List every Node's Apps and web links.
+    List,
 }
 
 #[derive(Subcommand)]
@@ -660,6 +684,24 @@ async fn run_command(
             };
             waiting_for_tv(client.act_on_tv(&name, &action)).await
         }
+        Command::App { action } => match action {
+            AppCommand::Add { name, local_port } => {
+                client.add_app(name, local_port).await.map(|app| {
+                    // The address alone, for scripts to use.
+                    match &app.url {
+                        Some(url) => println!("{url}"),
+                        None => eprintln!("{} was added, but has no address yet", app.name),
+                    }
+                    if let Some(trouble) = cli::app_trouble(&app) {
+                        eprintln!("{trouble}");
+                    }
+                })
+            }
+            AppCommand::Remove { name } => client.remove_app(&name).await,
+            AppCommand::List => client.status().await.map(|status| {
+                print!("{}", cli::format_apps(&status));
+            }),
+        },
         Command::Ui => match client.status().await {
             Ok(_) => {
                 let url = client.url().await;
@@ -672,7 +714,7 @@ async fn run_command(
         },
         Command::Forget { node, yes: false } => {
             return Err(format!(
-                "forgetting {node} removes all its replicas, database declarations and backups; run it again with --yes to confirm"
+                "forgetting {node} removes all its replicas, database declarations, backups, apps and links; run it again with --yes to confirm"
             ));
         }
         Command::Forget { node, yes: true } => client.forget(node.clone()).await.map(|()| {

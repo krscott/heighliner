@@ -20,6 +20,7 @@ use tokio::signal::unix::{self, SignalKind};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
+use crate::app::{App, AppName};
 use crate::auth::{self, Authorizer};
 use crate::backup::Backups;
 use crate::bluetooth::{Bluetooth, Bluez};
@@ -286,6 +287,8 @@ pub struct Daemon<T> {
     /// This Node's part in Backups, if it takes part.
     backups: Option<Arc<Backups>>,
     tvs: Arc<Tvs>,
+    /// What came of serving each of this Node's Apps.
+    app_outcomes: apps::Outcomes,
     /// The local CouchDB, if this Node replicates Databases.
     couchdb: Option<couchdb::Client>,
     /// The local names that placement has verified, which alone are served.
@@ -328,13 +331,12 @@ impl StateFile {
 }
 
 /// This Node's config file and what it last declared, which the records
-/// of this Node's Replicas, Databases and Backups follow.
+/// of this Node's Replicas, Databases, Backups, Apps and links follow.
 ///
 /// A daemon that starts without the file writes it after its first pull
 /// round, from the records it saved and what the Nodes it reaches know of
 /// its declarations, so that a Node whose state directory was lost
-/// gets them back; until then, edits of its Replicas and Database
-/// Declarations are refused.
+/// gets them back; until then, edits of the file are refused.
 pub(crate) struct Declarations {
     file: ConfigFile,
     /// The text last applied, to notice changes, unless it couldn't be
@@ -379,6 +381,14 @@ impl Declarations {
             .unwrap_or_default()
     }
 
+    /// The Apps the file last declared.
+    pub(crate) fn apps(&self) -> BTreeMap<AppName, App> {
+        self.declared
+            .as_ref()
+            .map(|declared| declared.menu.apps.clone())
+            .unwrap_or_default()
+    }
+
     /// Reads the file again and, if it changed, makes `db` follow it; one
     /// not `settled` only once two reads agree. Returns whether the records
     /// or the file's error changed.
@@ -397,7 +407,7 @@ impl Declarations {
                     Ok(own) => own,
                     Err(error) => {
                         return self.fail(format!(
-                            "can't recover database declarations for {}: {error}. Restore the config file manually or use a version that can read these settings",
+                            "can't recover {}: {error}. Restore the config file manually or use a version that can read these settings",
                             self.file.path().display()
                         ));
                     }
@@ -409,6 +419,8 @@ impl Declarations {
                             replicas = own.replicas.len(),
                             databases = own.databases.len(),
                             backups = own.backups.len(),
+                            apps = own.menu.apps.len(),
+                            links = own.menu.links.len(),
                             "wrote this Node's declarations to its new config file"
                         );
                         self.reload(db, true)
@@ -460,13 +472,13 @@ impl Declarations {
         self.reload(db, false)
     }
 
-    /// Makes `edits` to the file, then has `db` follow it. The file must be
-    /// as last read, so that one caught halfway through being saved, or
-    /// changed and not yet read, isn't overwritten.
+    /// Makes `edit` to the file, given its text, then has `db` follow it.
+    /// The file must be as last read, so that one caught halfway through
+    /// being saved, or changed and not yet read, isn't overwritten.
     pub(crate) fn edit(
         &mut self,
         db: &mut ConfigDb,
-        edits: &config_file::Edits,
+        edit: impl FnOnce(&ConfigFile, &str) -> Result<Declared, config_file::Error>,
     ) -> Result<(), config_file::Error> {
         let text = self.file.read()?;
         let (Some(text), Some(read)) = (text, &self.read) else {
@@ -475,7 +487,7 @@ impl Declarations {
         if text != *read {
             return Err(config_file::Error::Changed(self.file.path().to_owned()));
         }
-        self.file.edit(&text, edits)?;
+        edit(&self.file, &text)?;
         self.reload(db, true);
         Ok(())
     }
@@ -634,6 +646,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             https: None,
             backups: None,
             tvs: Arc::new(Tvs::open(state_dir)),
+            app_outcomes: Arc::default(),
             couchdb: None,
             claimed: Arc::default(),
             database_health: Arc::default(),
@@ -728,6 +741,12 @@ impl<T: LocalApi + Clone> Daemon<T> {
         }
     }
 
+    /// Whether the UI and Apps are served over HTTPS, for which this device
+    /// needs a name.
+    fn serves_https(&self) -> bool {
+        self.https.is_some() && !self.tailnet.me().dns_name.is_empty()
+    }
+
     /// What the API's and the web UI's handlers share.
     fn api(&self) -> api::Api<T> {
         api::Api {
@@ -746,6 +765,10 @@ impl<T: LocalApi + Clone> Daemon<T> {
             remote_input: self.remote_input.clone(),
             backups: self.backups.clone(),
             tvs: self.tvs.clone(),
+            apps: apps::Here {
+                https: self.serves_https(),
+                outcomes: self.app_outcomes.clone(),
+            },
             database_health: self.couchdb.as_ref().map(|_| self.database_health.clone()),
         }
     }
@@ -764,6 +787,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
                 ui::https::watch(path.clone(), me.dns_name.clone(), &mut servers),
             )
         });
+        let mut ips = Vec::new();
         for ip in &me.ips {
             let addr = SocketAddr::new(*ip, self.port);
             let listener = match TcpListener::bind(addr).await {
@@ -775,6 +799,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
                 Err(source) => return Err(Error::Listen { addr, source }),
             };
             tracing::info!(%addr, "serving the Node protocol and the API");
+            ips.push(*ip);
             let api = self.api();
             let web = ui::router(api.clone()).merge(audio::router());
             let mut secure_port = None;
@@ -809,7 +834,8 @@ impl<T: LocalApi + Clone> Daemon<T> {
                 .merge(api::router(api.clone()))
                 .merge(ui::https::http(web, me.clone(), addr, secure_port))
                 .merge(peripherals::router(api.clone()))
-                .merge(tvs::router(api));
+                .merge(tvs::router(api.clone()))
+                .merge(apps::router(api));
             if let Some(transport) = self.replication() {
                 router = router.merge(replication::peer_router(transport));
             }
@@ -826,9 +852,21 @@ impl<T: LocalApi + Clone> Daemon<T> {
                 servers.spawn(auth::serve(listener, router, authorizer.clone()));
             }
         }
-        if servers.len() == usize::from(tls.is_some()) {
+        if ips.is_empty() {
             return Err(Error::NoAddress);
         }
+        let apps = apps::Server {
+            declarations: self.declarations.clone(),
+            changes: self.changes.clone(),
+            authorizer,
+            me: me.clone(),
+            ips,
+            certificate: tls
+                .filter(|_| self.serves_https())
+                .map(|(_, certificate)| certificate),
+            outcomes: self.app_outcomes.clone(),
+        };
+        servers.spawn(apps.run());
         Ok(servers)
     }
 
@@ -1631,6 +1669,7 @@ async fn open_when_ready(
 }
 
 mod api;
+mod apps;
 mod audio;
 mod clients;
 pub use audio::serve_audio;

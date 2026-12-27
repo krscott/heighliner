@@ -699,7 +699,7 @@ Jellyfin = "http://media:8096"
     assert!(declared.databases[&db_name("brain")].paused);
     assert_eq!(declared.databases[&db_name("notes")].id, db_id(NOTES));
     assert_eq!(declared.tvs.len(), 1);
-    assert_eq!(declared.links.len(), 1);
+    assert_eq!(declared.menu.links.len(), 1);
     let text = fs::read_to_string(&path).unwrap();
     assert!(
         text.contains(&format!(
@@ -844,5 +844,86 @@ fn a_database_added_to_a_written_section_leaves_the_files_end_alone() {
         assert!(text.ends_with("# The end.\n"), "{text}");
         edit_databases(&config, &[(db_id(BRAIN), DatabaseChange::Remove)]).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+fn port(port: u16) -> NonZeroU16 {
+    NonZeroU16::new(port).unwrap()
+}
+
+#[test]
+fn app_edits_keep_the_rest_of_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let original = r#"# What this Node holds.
+
+[links]
+Jellyfin = "http://media:8096" # not on this Node
+
+[apps.gallery]
+port = 7241
+local_port = 8000
+"#;
+    fs::write(&path, original).unwrap();
+    let config = file(&path);
+    let name = AppName::new("Pose capture").unwrap();
+    let add =
+        |name: &AppName, local| config.add_app(&fs::read_to_string(&path).unwrap(), name, local);
+
+    let declared = add(&name, port(8471)).unwrap();
+    let app = declared.menu.apps[&name];
+    assert_eq!(app.local_port, port(8471));
+    assert_eq!(declared.menu.apps.len(), 2);
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "{original}\n[apps.\"Pose capture\"]\nport = {}\nlocal_port = 8471\n",
+            app.port
+        )
+    );
+    assert_eq!(config.parse(&text).unwrap(), declared);
+
+    // Added again alike, it works even where the file can't be written.
+    let readonly = |readonly| {
+        let mut permissions = fs::metadata(dir.path()).unwrap().permissions();
+        permissions.set_readonly(readonly);
+        fs::set_permissions(dir.path(), permissions).unwrap();
+    };
+    readonly(true);
+    let again = add(&name, port(8471));
+    readonly(false);
+    assert_eq!(again.unwrap(), declared);
+    let error = add(&name, port(8472)).unwrap_err().to_string();
+    assert!(
+        error.contains("localhost port 8471")
+            && error.contains("heighliner app remove \"Pose capture\""),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+
+    config.remove_app(&text, &name).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let error = config.remove_app(original, &name).unwrap_err();
+    assert!(matches!(error, Error::AppUndeclared(_)), "{error}");
+}
+
+#[test]
+fn apps_that_cant_be_served_are_refused() {
+    let config = file(Path::new("config.toml"));
+    for (text, expected) in [
+        ("[apps.a]\nport = 80\nlocal_port = 1", "from 7200 to 7299"),
+        ("[apps.a]\nport = 7200\nlocal_port = 0", "nonzero"),
+        ("[apps.a]\nport = 7200", "local_port"),
+        ("[apps.a]\nport = 7200\nlocal_port = 1\nhost = 'x'", "host"),
+        ("[apps.'a/b']\nport = 7200\nlocal_port = 1", "apps.a/b"),
+        (
+            "[apps.a]\nport = 7200\nlocal_port = 1\n[apps.b]\nport = 7200\nlocal_port = 2",
+            "apps.b.port: 7200 is already apps.a's",
+        ),
+        ("apps = { a = [7200, 1] }", "expected a table"),
+    ] {
+        let error = config.parse(text).unwrap_err().to_string();
+        assert!(error.contains(expected), "{text}: {error}");
     }
 }

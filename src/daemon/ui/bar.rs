@@ -472,10 +472,10 @@ fn entries(menu: &MenuStatus) -> impl Iterator<Item = Markup> {
         .apps
         .iter()
         .map(|app| (app.name.as_str(), app_entry(app, menu.live)));
-    let links = menu.links.iter().map(|link| {
-        let entry = entry(&link.name, Some(link.url.as_str()), None);
-        (link.name.as_str(), entry)
-    });
+    let links = menu
+        .links
+        .iter()
+        .map(|(name, url)| (name.as_str(), entry(name, Some(url.as_str()), None)));
     let mut entries: Vec<_> = apps.chain(links).collect();
     entries.sort_by_key(|(name, _)| name.to_lowercase());
     entries.into_iter().map(|(_, entry)| entry)

@@ -1,4 +1,4 @@
-//! The KB/M app's page, for Remote Input. Its controls, a touchpad,
+//! The KB/M section's page, for Remote Input. Its controls, a touchpad,
 //! buttons and keys that `ui/input.js` sends to this Node's virtual
 //! keyboard and pointer over a WebSocket, fill the screen under the bar.
 //! A Node without them says why and links to the other Nodes' KB/M pages.
@@ -27,7 +27,7 @@ use crate::daemon::api::Api;
 use crate::input::{MAX_TEXT, RemoteInput, Session, VirtualInput};
 use crate::tailscale::LocalApi;
 
-/// The KB/M app's page.
+/// The KB/M section's page.
 pub(super) const PAGE: &str = "/input";
 
 /// The page's WebSocket.

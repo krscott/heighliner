@@ -8,12 +8,13 @@
 //! on any Node, and Nodes by node ID or machine name. A path is absolute
 //! or starts with `~`, the home of the daemon's user on the path's Node.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::num::{NonZeroU16, NonZeroU32};
 
 use serde::{Deserialize, Serialize};
 
-use crate::app::{AppName, AppPort, AppState, LinkUrl};
+use crate::app::{AppName, AppState, LinkUrl};
 use crate::backup::BackupName;
 use crate::backup::retention::RetentionRun;
 use crate::backup::run::DestinationRun;
@@ -857,7 +858,8 @@ pub struct MenuStatus {
     /// last read.
     pub live: bool,
     pub apps: Vec<AppStatus>,
-    pub links: Vec<Link>,
+    /// Web links, each by its label.
+    pub links: BTreeMap<String, LinkUrl>,
 }
 
 impl MenuStatus {
@@ -870,18 +872,11 @@ impl MenuStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStatus {
     pub name: AppName,
-    /// Where to open it, if known.
+    /// Where to open it, if known and served.
     pub url: Option<String>,
-    pub port: AppPort,
     pub local_port: NonZeroU16,
     /// Its state, if its Node has said.
     pub state: Option<AppState>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Link {
-    pub name: String,
-    pub url: LinkUrl,
 }
 
 /// An action that was carried out, with what went wrong along the way

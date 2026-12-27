@@ -578,7 +578,6 @@ impl Config {
                     let Some(menu) = parse_fields::<NodeMenu>(record.latest().1) else {
                         continue;
                     };
-                    let menu = menu.and_then(|menu| menu.check().map(|()| menu));
                     match (NodeId::new(&key.id), menu) {
                         (Ok(node), Ok(menu)) => {
                             config.menus.insert(node, menu);
@@ -1019,6 +1018,11 @@ impl ConfigDb {
                 return Err("unknown database settings require a newer heighliner".into());
             }
             databases.read()?;
+        }
+        if let Some(record) = self.store.get(&menu_key(self.node()))
+            && let Some(menu) = parse_fields::<NodeMenu>(record.latest().1)
+        {
+            menu?;
         }
         Ok(self.own())
     }

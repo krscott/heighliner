@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use std::path::PathBuf;
 
 use super::*;
@@ -694,7 +696,6 @@ fn apps_are_listed_under_their_nodes() {
     let app = |name: &str, url: Option<&str>, state| crate::api::AppStatus {
         name: name.parse().unwrap(),
         url: url.map(str::to_owned),
-        port: 7241.try_into().unwrap(),
         local_port: 8000.try_into().unwrap(),
         state,
     };
@@ -726,18 +727,18 @@ fn apps_are_listed_under_their_nodes() {
             vec![
                 app("gallery", url, Some(AppState::Running)),
                 app("notes", url, Some(AppState::NotRunning)),
-                app("stuck", url, Some(error)),
+                app("stuck", None, Some(error)),
             ],
-            vec![crate::api::Link {
-                name: "Wiki".into(),
-                url: crate::app::LinkUrl::new("https://wiki.example/").unwrap(),
-            }],
+            BTreeMap::from([(
+                "Wiki".to_owned(),
+                crate::app::LinkUrl::new("https://wiki.example/").unwrap(),
+            )]),
         ),
         menu(
             "nas",
             false,
             vec![app("scans", None, Some(AppState::NotRunning))],
-            Vec::new(),
+            BTreeMap::new(),
         ),
     ];
     assert_eq!(
@@ -747,11 +748,28 @@ desk
   gallery: https://desk.example:7241/ (localhost:8000)
   notes: https://desk.example:7241/ (localhost:8000)
     Not running: nothing is listening on localhost:8000
-  stuck: https://desk.example:7241/ (localhost:8000)
+  stuck: no address (localhost:8000)
     Error: port taken
   Wiki: https://wiki.example/ (link)
 nas (offline)
-  scans: address unknown (localhost:8000)
+  scans: no address (localhost:8000)
 "
+    );
+
+    let app = |url: Option<&str>, state| {
+        format_added_app(&crate::api::AppStatus {
+            url: url.map(str::to_owned),
+            state,
+            ..status.menus[0].apps[0].clone()
+        })
+    };
+    assert_eq!(
+        app(url, Some(AppState::NotRunning)),
+        "https://desk.example:7241/\nNot running: nothing is listening on localhost:8000\n"
+    );
+    let message = "port taken".to_owned();
+    assert_eq!(
+        app(None, Some(AppState::Error { message })),
+        "Error: port taken\n"
     );
 }

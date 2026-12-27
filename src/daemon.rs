@@ -288,7 +288,7 @@ pub struct Daemon<T> {
     backups: Option<Arc<Backups>>,
     tvs: Arc<Tvs>,
     /// Why this Node's Apps can't be served, for those that can't.
-    app_errors: apps::Errors,
+    app_outcomes: apps::Outcomes,
     /// The local CouchDB, if this Node replicates Databases.
     couchdb: Option<couchdb::Client>,
     /// The local names that placement has verified, which alone are served.
@@ -331,13 +331,12 @@ impl StateFile {
 }
 
 /// This Node's config file and what it last declared, which the records
-/// of this Node's Replicas, Databases and Backups follow.
+/// of this Node's Replicas, Databases, Backups, Apps and links follow.
 ///
 /// A daemon that starts without the file writes it after its first pull
 /// round, from the records it saved and what the Nodes it reaches know of
 /// its declarations, so that a Node whose state directory was lost
-/// gets them back; until then, edits of its Replicas and Database
-/// Declarations are refused.
+/// gets them back; until then, edits of the file are refused.
 pub(crate) struct Declarations {
     file: ConfigFile,
     /// The text last applied, to notice changes, unless it couldn't be
@@ -408,7 +407,7 @@ impl Declarations {
                     Ok(own) => own,
                     Err(error) => {
                         return self.fail(format!(
-                            "can't recover database declarations for {}: {error}. Restore the config file manually or use a version that can read these settings",
+                            "can't recover {}: {error}. Restore the config file manually or use a version that can read these settings",
                             self.file.path().display()
                         ));
                     }
@@ -420,6 +419,8 @@ impl Declarations {
                             replicas = own.replicas.len(),
                             databases = own.databases.len(),
                             backups = own.backups.len(),
+                            apps = own.menu.apps.len(),
+                            links = own.menu.links.len(),
                             "wrote this Node's declarations to its new config file"
                         );
                         self.reload(db, true)
@@ -471,9 +472,9 @@ impl Declarations {
         self.reload(db, false)
     }
 
-    /// Makes `edit` to the file, given its text, then has `db` follow it. The file must be
-    /// as last read, so that one caught halfway through being saved, or
-    /// changed and not yet read, isn't overwritten.
+    /// Makes `edit` to the file, given its text, then has `db` follow it.
+    /// The file must be as last read, so that one caught halfway through
+    /// being saved, or changed and not yet read, isn't overwritten.
     pub(crate) fn edit(
         &mut self,
         db: &mut ConfigDb,
@@ -645,7 +646,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             https: None,
             backups: None,
             tvs: Arc::new(Tvs::open(state_dir)),
-            app_errors: Arc::default(),
+            app_outcomes: Arc::default(),
             couchdb: None,
             claimed: Arc::default(),
             database_health: Arc::default(),
@@ -766,7 +767,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             tvs: self.tvs.clone(),
             apps: apps::Here {
                 https: self.serves_https(),
-                errors: self.app_errors.clone(),
+                outcomes: self.app_outcomes.clone(),
             },
             database_health: self.couchdb.as_ref().map(|_| self.database_health.clone()),
         }
@@ -863,7 +864,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             certificate: tls
                 .filter(|_| self.serves_https())
                 .map(|(_, certificate)| certificate),
-            errors: self.app_errors.clone(),
+            outcomes: self.app_outcomes.clone(),
         };
         servers.spawn(apps.run());
         Ok(servers)

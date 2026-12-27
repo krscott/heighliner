@@ -21,9 +21,12 @@ Fleet's, even those of a Node that is offline.
 
 - Any of the owner's devices reaches every App, checked as for the UI, and
   nobody else does. An App needs no login, and can't tell the devices apart.
-- An App may have no defense against other web sites, so the daemon lets
-  them only link to it: a write or WebSocket from another site's page is
-  refused, as is a Host that doesn't name the Node.
+- An App may have no defense against other web sites, so the daemon refuses
+  writes, WebSockets and script reads from other sites' pages, and a Host
+  that doesn't name the Node. Another App is another site. Other sites can
+  still link to an App or embed it.
+- A response's `Strict-Transport-Security` is dropped, since browsers would
+  apply it to every port of the Node's name, including the UI over HTTP.
 - The App receives the Host the browser used. Servers that check it, such
   as Vite's, must be told to accept the Node's name.
 - Browsers share cookies among all ports of a name, so Apps on one Node can

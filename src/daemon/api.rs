@@ -15,11 +15,11 @@ use super::conflicts::{ActionError, Conflicts};
 use super::{Changes, Declarations, Remote, Replicas, StateFile, signal};
 use crate::api::{
     self, AddDatabase, AddReplica, AppStatus, BackupStatus, Conflict, CreateDatabase,
-    DeclaredDatabase, DestinationStatus, ItemStatus, Link, MenuStatus, NodeStatus, Reach, Refused,
+    DeclaredDatabase, DestinationStatus, ItemStatus, MenuStatus, NodeStatus, Reach, Refused,
     RemovedDatabase, ReplicaStatus, Replication, Resolve, SetPaused, Status, Subject, Track,
     Tracked,
 };
-use crate::app::NodeMenu;
+use crate::app::{AppState, NodeMenu};
 use crate::backup::{BackupStates, Backups};
 use crate::bluetooth::Bluetooth;
 use crate::config::{
@@ -305,25 +305,27 @@ fn menu_status(
     served: Option<&NodeApps>,
     device: Option<&tailscale::Device>,
 ) -> MenuStatus {
-    let apps = menu.apps.iter().map(|(name, app)| AppStatus {
-        name: name.clone(),
-        url: served
+    let apps = menu.apps.iter().map(|(name, app)| {
+        let state = served.and_then(|served| served.states.get(name).cloned());
+        // Another program may answer at the address of one that can't be
+        // served.
+        let url = served
             .zip(device)
-            .and_then(|(served, device)| super::apps::url(served.https, device, app.port)),
-        port: app.port,
-        local_port: app.local_port,
-        state: served.and_then(|served| served.states.get(name).cloned()),
-    });
-    let links = menu.links.iter().map(|(name, url)| Link {
-        name: name.clone(),
-        url: url.clone(),
+            .filter(|_| !matches!(state, Some(AppState::Error { .. })))
+            .and_then(|(served, device)| super::apps::url(served.https, device, app.port));
+        AppStatus {
+            name: name.clone(),
+            url,
+            local_port: app.local_port,
+            state,
+        }
     });
     MenuStatus {
         node: node.node.clone(),
         node_name: node.name.clone(),
         live: !node.offline && matches!(node.reach, Reach::Here | Reach::Live { .. }),
         apps: apps.collect(),
-        links: links.collect(),
+        links: menu.links.clone(),
     }
 }
 

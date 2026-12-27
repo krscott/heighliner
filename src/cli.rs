@@ -821,11 +821,13 @@ pub fn format_tvs(view: &api::FleetTvs) -> String {
 
 /// An App just added as text: its address, and what keeps it from working.
 pub fn format_added_app(app: &api::AppStatus) -> String {
-    let address = app.url.as_deref().unwrap_or("Its Node has no address yet");
-    match app_trouble(app) {
-        Some(trouble) => format!("{address}\n{trouble}\n"),
-        None => format!("{address}\n"),
-    }
+    let trouble = app_trouble(app);
+    let address = match (&app.url, &trouble) {
+        (None, None) => Some("Added, but its address isn't known yet".to_owned()),
+        (url, _) => url.clone(),
+    };
+    let lines = address.into_iter().chain(trouble);
+    lines.map(|line| line + "\n").collect()
 }
 
 /// Every Node's Apps and links as text, under the Node's name.
@@ -838,7 +840,7 @@ pub fn format_apps(status: &api::Status) -> String {
         let offline = if menu.live { "" } else { " (offline)" };
         out.push_str(&format!("{}{offline}\n", menu.node_name()));
         for app in &menu.apps {
-            let address = app.url.as_deref().unwrap_or("address unknown");
+            let address = app.url.as_deref().unwrap_or("no address");
             out.push_str(&format!(
                 "  {}: {address} (localhost:{})\n",
                 app.name, app.local_port
@@ -847,8 +849,8 @@ pub fn format_apps(status: &api::Status) -> String {
                 out.push_str(&format!("    {trouble}\n"));
             }
         }
-        for link in &menu.links {
-            out.push_str(&format!("  {}: {} (link)\n", link.name, link.url.as_str()));
+        for (name, url) in &menu.links {
+            out.push_str(&format!("  {name}: {} (link)\n", url.as_str()));
         }
     }
     out

@@ -100,7 +100,8 @@ export function bar(signal) {
       const text = await response.text();
       if (response.ok && fetched === appFetches) {
         const counted = new DOMParser().parseFromString(text, "text/html");
-        swapNodeMenus(counted);
+        // A live page follows changes itself, perhaps to newer ones.
+        if (document.body.dataset.kind !== "live") swapNodeMenus(counted);
         for (const next of counted.querySelectorAll(".sections a")) {
           const href = CSS.escape(next.getAttribute("href"));
           const link = apps.querySelector(`.sections a[href="${href}"]`);

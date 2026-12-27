@@ -1179,14 +1179,21 @@ fn a_nodes_menu_reaches_the_others_until_it_is_forgotten() {
     sync(&mut a, &mut b, t(3));
     assert_eq!(
         b.config().menus,
-        BTreeMap::from([(node("a"), declared.menu)])
+        BTreeMap::from([(node("a"), declared.menu.clone())])
     );
     assert!(b.knows_node(&node("a")));
 
     b.forget(t(4), &node("a")).unwrap();
     assert!(b.config().menus.is_empty());
 
-    // A Node that declares nothing has no record.
-    a.declare(t(5), &Declared::default());
+    // One this version can't read isn't lost by recovering the rest.
+    assert_eq!(a.recover().unwrap(), declared);
+    a.write(t(5), menu_key(&node("a")), &json!({"apps": {"gallery": 1}}));
     assert!(a.config().menus.is_empty());
+    assert!(a.recover().is_err());
+
+    // A Node that declares nothing has no record.
+    a.declare(t(6), &Declared::default());
+    assert!(a.config().menus.is_empty());
+    assert!(a.recover().is_ok());
 }

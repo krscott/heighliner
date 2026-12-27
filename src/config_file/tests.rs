@@ -885,7 +885,16 @@ local_port = 8000
     assert_eq!(config.parse(&text).unwrap(), declared);
 
     // Added again alike, nothing changes; otherwise it is refused.
-    assert_eq!(add(&name, port(8471)).unwrap(), declared);
+    // It works even where the file can't be written.
+    let readonly = |readonly| {
+        let mut permissions = fs::metadata(dir.path()).unwrap().permissions();
+        permissions.set_readonly(readonly);
+        fs::set_permissions(dir.path(), permissions).unwrap();
+    };
+    readonly(true);
+    let again = add(&name, port(8471));
+    readonly(false);
+    assert_eq!(again.unwrap(), declared);
     let error = add(&name, port(8472)).unwrap_err().to_string();
     assert!(
         error.contains("localhost port 8471")

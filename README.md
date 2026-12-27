@@ -251,7 +251,8 @@ The selected Node sees the forwarding Node as the caller. Only enable
 HTTPS if you trust the Fleet's Nodes to share one browser origin and
 want clients to use that Node's access to the others. With custom Tailscale
 grants, allow phones TCP 7132 to the HTTPS Node and allow that Node TCP
-7130 to the others. Keep TCP 7130 available from phones too if you want
+7130 to the others. Apps aren't forwarded, so allow phones TCP 7200-7299 to
+every Node. Keep TCP 7130 available from phones too if you want
 direct HTTP access.
 
 On a phone, the bottom bar opens Apps, KB/M, TV Remote, Bluetooth and, when
@@ -368,17 +369,18 @@ Apps menu of every Node:
 
 ```console
 $ heighliner app add gallery 8000
-https://laptop.tailnet.ts.net:7241/
+https://laptop.tailnet.ts.net:7292/
 $ heighliner app list
 laptop
-  gallery: https://laptop.tailnet.ts.net:7241/ (localhost:8000)
+  gallery: https://laptop.tailnet.ts.net:7292/ (localhost:8000)
 $ heighliner app remove gallery
 ```
 
 Add `--on <node>` to add or remove another Node's. The Node picks a port from
 7200 to 7299 and keeps it until the App is removed, so new Apps need no change
 to the firewall or tailnet policy. It serves them over HTTPS if the Node has
-`services.heighliner.https.enable`, and otherwise over HTTP. The App itself
+`services.heighliner.https.enable`, and otherwise over HTTP, so turning that on
+changes their addresses. The App itself
 must speak plain HTTP; WebSockets and streaming work.
 
 Heighliner doesn't start or stop the application. An App nothing listens for
@@ -386,8 +388,9 @@ stays in the menu as "not running". Adding one again with the same port
 changes nothing, so a deploy script can repeat it.
 
 Only your own devices reach an App, so it needs no login. Pages of other
-sites can link to it but can't send it writes or open WebSockets. It gets
-the hostname the browser used, which some servers must be told to accept,
+sites can link to it or embed it, but their scripts can't read it, send it
+writes or open WebSockets. Another App counts as another site, so have a
+frontend proxy to its backend rather than adding both. The App gets the hostname the browser used, which some servers must be told to accept,
 such as Vite with `server.allowedHosts`. Browsers share cookies between the
 ports of a hostname, so add only applications you trust with each other's.
 See [ADR 0014](docs/adr/0014-an-app-on-a-port-of-its-own.md).
@@ -430,7 +433,7 @@ TVs are declared only by hand, each by its name, as `[tvs.den]` above.
 
 ```toml
 [apps.gallery]
-port = 7241        # where your devices open it, 7200 to 7299
+port = 7292        # where your devices open it, 7200 to 7299
 local_port = 8000  # where it listens on this Node's localhost
 ```
 
@@ -475,10 +478,9 @@ writes a new file beside its target and renames it over the target, so the
 user heighliner runs as must be able to write both the file and its directory.
 If the file doesn't exist when the daemon starts, the daemon writes it after its
 first pull of the other Nodes' records, from its saved state and what the Nodes
-it reached know of its Replicas, Database Declarations, Backups, Apps and links. If it can't
-restore all Database settings, it leaves the file missing and reports why.
-Until the file is restored, its Replicas and Database Declarations can't be
-edited. A change to the file takes effect once two reads, two seconds apart,
+it reached know of its Replicas, Database Declarations, Backups, Apps and
+links. If it can't read all of them, it leaves the file missing and reports why.
+Until the file is restored, it can't be edited. A change to the file takes effect once two reads, two seconds apart,
 find it the same, so a file caught halfway through being saved isn't used,
 and an edit from the CLI or web UI is refused while a change is still being
 read.
@@ -757,8 +759,7 @@ Heighliner tolerates partitions only as far as Tailscale does:
   (see [Tailscale setup](#tailscale-setup)), a DERP relay is.
 - There's no LAN fallback outside Tailscale.
 
-Each Node's Replicas and Database Declarations are edited in its own config
-file, so an edit made from another Node fails while that Node can't be
+What each Node declares is edited in its own config file, so an edit made from another Node fails while that Node can't be
 reached; edit its file directly instead. A Node's edits reach the others
 when they reconnect.
 

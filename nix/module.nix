@@ -153,7 +153,8 @@ in
 
     https = {
       enable = lib.mkEnableOption ''
-        the installable HTTPS UI and forwarding to other Fleet Nodes.
+        the installable HTTPS UI, forwarding to other Fleet Nodes, and HTTPS
+        for this Node's Apps, whose addresses it changes.
         Requests a Tailscale certificate at startup, permanently publishing
         this Node's full DNS name in public certificate transparency logs
       '';
@@ -177,11 +178,11 @@ in
         ~/.config/heighliner/config.toml in the user's home. The daemon
         creates the directory at startup if needed, so the home must then
         be writable. If the file is missing, the daemon recovers Replicas,
-        Database Declarations, Backups, Apps and web links from saved state and the first
-        pull of other Nodes' records. If it can't restore all Database
-        settings, it leaves the file missing and reports why. The daemon
-        rereads the file when it changes and keeps comments when the web UI
-        or CLI edits it.
+        Database Declarations, Backups, Apps and web links from saved state
+        and the first pull of other Nodes' records. If it can't read all of
+        them, it leaves the file missing and reports why. The daemon rereads
+        the file when it changes and keeps comments when the web UI or CLI
+        edits it.
 
         It may be a symlink, for example into a checkout of your
         configuration; edits replace what it points to by writing a new file

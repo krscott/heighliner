@@ -544,8 +544,11 @@ impl ConfigFile {
         text: &str,
         edit: impl FnOnce(&mut DocumentMut, &mut Declared) -> Result<(), Error>,
     ) -> Result<Declared, Error> {
-        let (text, declared) = self.edited(text, edit)?;
-        self.write(&text)?;
+        let (edited, declared) = self.edited(text, edit)?;
+        // So that repeating an edit works even where the file is read-only.
+        if edited != text {
+            self.write(&edited)?;
+        }
         Ok(declared)
     }
 

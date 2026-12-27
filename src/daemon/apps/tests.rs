@@ -3,10 +3,10 @@ use std::path::Path as FilePath;
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::http::request::Builder;
 use axum::routing::{any, get};
-use futures_util::{SinkExt, TryStreamExt, stream};
+use futures_util::{SinkExt, TryStreamExt};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpSocket;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -60,13 +60,12 @@ async fn node_with(ip: &str, set_up: impl FnOnce(&mut Daemon<Fake>, &FilePath)) 
 }
 
 impl Node {
-    /// Adds an App listening on `local`, once it is served.
+    /// Adds an App listening on `local`, and returns where it is served.
     async fn add(&self, name: &str, local: u16) -> SocketAddr {
         let local = NonZeroU16::new(local).unwrap();
         let app = self.client.add_app(app_name(name), local).await.unwrap();
-        let addr = SocketAddr::new(self.ip, app.port.into());
-        eventually(async || TcpStream::connect(addr).await.is_ok()).await;
-        addr
+        let url: axum::http::Uri = app.url.unwrap().parse().unwrap();
+        SocketAddr::new(self.ip, url.port_u16().unwrap())
     }
 
     async fn apps(&self) -> Vec<AppStatus> {
@@ -143,7 +142,6 @@ async fn an_app_is_served_until_it_is_removed() {
         [AppStatus {
             name: app_name("gallery"),
             url: Some(format!("http://{addr}/")),
-            port: addr.port().try_into().unwrap(),
             local_port: local.try_into().unwrap(),
             state: Some(AppState::Running),
         }]
@@ -163,7 +161,6 @@ async fn an_app_is_served_until_it_is_removed() {
     assert!(echoed.ends_with("\nhello"), "{echoed}");
     for header in [
         format!(r#""host": "{addr}""#),
-        format!(r#""x-forwarded-host": "{addr}""#),
         r#""x-forwarded-proto": "http""#.to_owned(),
         r#""x-custom": "kept""#.to_owned(),
     ] {
@@ -178,7 +175,7 @@ async fn an_app_is_served_until_it_is_removed() {
         .add_app(app_name("gallery"), local.try_into().unwrap())
         .await
         .unwrap();
-    assert_eq!(u16::from(again.port), addr.port());
+    assert_eq!(again.url, Some(format!("http://{addr}/")));
     let moved = node
         .client
         .add_app(app_name("gallery"), NonZeroU16::MIN)
@@ -225,8 +222,12 @@ async fn an_app_whose_port_is_taken_is_served_once_it_is_free() {
     let taken = TcpListener::bind((node.ip, port.into())).await.unwrap();
     let local = NonZeroU16::MIN;
     let added = node.client.add_app(app_name("gallery"), local).await;
-    assert_eq!(added.unwrap().port, port);
-    eventually(async || matches!(node.apps().await[0].state, Some(AppState::Error { .. }))).await;
+    let added = added.unwrap();
+    assert!(
+        matches!(&added.state, Some(AppState::Error { message }) if message.contains("can't listen")),
+        "{added:?}"
+    );
+    assert_eq!(added.url, None, "it leads to what has the port");
 
     drop(taken);
     signal(&node.daemon.changes);
@@ -234,7 +235,7 @@ async fn an_app_whose_port_is_taken_is_served_once_it_is_free() {
 }
 
 #[tokio::test]
-async fn other_sites_can_only_link_to_an_app() {
+async fn other_sites_can_neither_write_to_nor_read_an_app() {
     let node = node("127.0.7.4").await;
     let local = app(Router::new().fallback(echo)).await;
     let addr = node.add("gallery", local).await;
@@ -269,6 +270,7 @@ async fn other_sites_can_only_link_to_an_app() {
         (&post, &[("origin", "https://evil.example")][..]),
         (&post, &[("origin", other_app.as_str())]),
         (&post, &[("origin", "null")]),
+        (&get, &[("origin", "https://evil.example")]),
         (&Method::DELETE, &[("sec-fetch-site", "same-site")]),
         (
             &get,
@@ -338,7 +340,7 @@ async fn responses_stream_until_the_app_is_removed() {
     }
     node.client.remove_app(&app_name("gallery")).await.unwrap();
     let end = tokio::time::timeout(WAIT, body.frame()).await.unwrap();
-    assert!(end.is_none_or(|frame| frame.is_err()));
+    assert!(end.unwrap().is_err(), "cut off, not complete");
 }
 
 #[tokio::test]
@@ -379,15 +381,22 @@ async fn websockets_work_until_the_app_is_removed() {
 #[tokio::test]
 async fn apps_are_served_over_https_where_the_ui_is() {
     use tokio_native_tls::{TlsConnector, native_tls};
+    let certificate = || {
+        let (key, leaf) = crate::daemon::tests::self_signed("desk.tail.ts.net");
+        [key, leaf].concat()
+    };
     let node = node_with("127.0.7.8", |daemon, dir| {
         let pem = dir.join("server.pem");
-        let (key, leaf) = crate::daemon::tests::self_signed("desk.tail.ts.net");
-        std::fs::write(&pem, [key, leaf].concat()).unwrap();
+        std::fs::write(&pem, certificate()).unwrap();
         let port = crate::syncthing::test_instance::free_port();
         daemon.https = Some((port, pem));
     })
     .await;
-    let local = app(Router::new().fallback(echo)).await;
+    let local = app(Router::new().fallback(async |request: Request| {
+        let hsts = (header::STRICT_TRANSPORT_SECURITY, "max-age=31536000");
+        ([hsts], echo(request).await)
+    }))
+    .await;
     let addr = node.add("gallery", local).await;
     let host = format!("desk.tail.ts.net:{}", addr.port());
     let url = node.apps().await.remove(0).url;
@@ -414,11 +423,81 @@ async fn apps_are_served_over_https_where_the_ui_is() {
         .unwrap();
     let response = sender.send_request(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    // It would apply to the UI's HTTP port too.
+    let hsts = header::STRICT_TRANSPORT_SECURITY;
+    assert!(!response.headers().contains_key(hsts));
     let echoed = text(response).await;
     assert!(
         echoed.contains(r#""x-forwarded-proto": "https""#),
         "{echoed}"
     );
+}
+
+#[tokio::test]
+async fn an_app_without_a_certificate_says_so() {
+    let node = node_with("127.0.7.11", |daemon, dir| {
+        let port = crate::syncthing::test_instance::free_port();
+        daemon.https = Some((port, dir.join("missing.pem")));
+    })
+    .await;
+    let local = app(Router::new().fallback(echo)).await;
+    let local = NonZeroU16::new(local).unwrap();
+    let added = node.client.add_app(app_name("gallery"), local).await;
+    let added = added.unwrap();
+    assert!(
+        matches!(&added.state, Some(AppState::Error { message }) if message.contains("certificate")),
+        "{added:?}"
+    );
+    assert_eq!(added.url, None);
+}
+
+/// Like many, Python's own server speaks HTTP/1.0.
+#[tokio::test]
+async fn an_app_speaking_http_1_0_is_relayed_over_1_1() {
+    let node = node("127.0.7.12").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap().port();
+    let addr = node.add("gallery", local).await;
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(stream.read(&mut request).await.unwrap() > 0);
+        stream
+            .write_all(b"HTTP/1.0 200 OK\r\n\r\nhello")
+            .await
+            .unwrap();
+    });
+    let get = request(Method::GET, addr, "/").body(Body::empty()).unwrap();
+    let response = send(addr, get).await;
+    assert_eq!(response.version(), Version::HTTP_11);
+    assert_eq!(text(response).await, "hello");
+}
+
+#[tokio::test]
+async fn an_upload_ends_when_the_app_is_removed() {
+    let node = node("127.0.7.13").await;
+    let local = app(Router::new().fallback(echo)).await;
+    let addr = node.add("gallery", local).await;
+    let endless = stream::once(async { Ok::<_, Infallible>("part") }).chain(stream::pending());
+    let post = request(Method::POST, addr, "/")
+        .body(Body::from_stream(endless))
+        .unwrap();
+    let sent = tokio::spawn(async move {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake::<_, Body>(TokioIo::new(stream))
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        sender
+            .send_request(post)
+            .await
+            .is_ok_and(|r| r.status().is_success())
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    node.client.remove_app(&app_name("gallery")).await.unwrap();
+    let answered = tokio::time::timeout(WAIT, sent).await.unwrap().unwrap();
+    assert!(!answered);
 }
 
 #[tokio::test]
@@ -458,7 +537,7 @@ async fn every_nodes_menu_shows_the_whole_fleet() {
     assert_eq!(menu.apps, desk.apps().await);
     assert_eq!(menu.apps[0].url, Some(format!("http://{addr}/")));
     assert_eq!(menu.apps[0].state, Some(AppState::Running));
-    assert_eq!(menu.links[0].name, "Wiki");
+    assert!(menu.links.contains_key("Wiki"));
 
     // Away, it stays until it is forgotten.
     let mut away = desk_device;

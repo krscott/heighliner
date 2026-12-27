@@ -2,26 +2,28 @@
 //! this Node's Tailscale addresses, to the owner's devices, and relayed to
 //! where it listens on localhost.
 //!
-//! An App may have no protection of its own against other web sites, so
-//! none can send it anything but what a link can: a browser's write or
-//! WebSocket is relayed only from the App's own pages, and only names of
-//! this Node reach it, which rebound domains aren't.
+//! An App may have no protection of its own against other web sites, so a
+//! browser's write, WebSocket or read by a script is relayed only from the
+//! App's own pages, and only names of this Node reach it, which rebound
+//! domains aren't. Other sites can still link to an App or embed it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
+use std::future::pending;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU16;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, post};
 use axum::{Json, Router};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use http_body_util::{BodyStream, StreamBody};
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
@@ -44,14 +46,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long until an App that couldn't be served is tried again.
 const RETRY_EVERY: Duration = Duration::from_secs(30);
 
-/// Why Apps can't be served, for those that can't.
-pub(super) type Errors = Arc<Mutex<BTreeMap<AppName, String>>>;
+/// How long adding an App may take to say whether it is served.
+const SERVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What came of serving each App, as declared when it was tried: why it
+/// can't be reached, if it can't.
+pub(super) type Outcomes = Arc<watch::Sender<BTreeMap<AppName, (App, Result<(), String>)>>>;
 
 /// How this Node serves its Apps, as its API shows it.
 #[derive(Clone)]
 pub(super) struct Here {
     pub https: bool,
-    pub errors: Errors,
+    pub outcomes: Outcomes,
 }
 
 /// Where the owner's devices open the App on `port` of `device`, as they
@@ -81,6 +87,11 @@ async fn add<T: LocalApi + Clone>(
     let Json(AddApp { name, local_port }) = add.map_err(rejected)?;
     api.edit_file("apps", |file, text| file.add_app(text, &name, local_port))?;
     api.applied()?;
+    let app = api.declarations.lock().unwrap().apps().get(&name).copied();
+    let mut outcomes = api.apps.outcomes.subscribe();
+    let tried = outcomes.wait_for(|outcomes| outcomes.get(&name).map(|(app, _)| *app) == app);
+    // Later, its status says.
+    let _ = tokio::time::timeout(SERVE_TIMEOUT, tried).await;
     let status = api.status().await;
     let added = status
         .menus
@@ -107,17 +118,17 @@ impl<T: LocalApi + Clone> Api<T> {
     /// How this Node's Apps are.
     pub(super) fn own_apps(&self) -> NodeApps {
         let apps = self.declarations.lock().unwrap().apps();
-        let listening = Listening::read();
-        let errors = self.apps.errors.lock().unwrap();
+        let listening = if apps.is_empty() { None } else { listening() };
+        let outcomes = self.apps.outcomes.borrow();
         let states = apps
             .into_iter()
             .filter_map(|(name, app)| {
-                let state = match errors.get(&name) {
-                    Some(message) => AppState::Error {
+                let state = match outcomes.get(&name) {
+                    Some((_, Err(message))) => AppState::Error {
                         message: message.clone(),
                     },
-                    None if listening.as_ref()?.on(app.local_port) => AppState::Running,
-                    None => AppState::NotRunning,
+                    _ if listening.as_ref()?.contains(&app.local_port.get()) => AppState::Running,
+                    _ => AppState::NotRunning,
                 };
                 Some((name, state))
             })
@@ -129,45 +140,38 @@ impl<T: LocalApi + Clone> Api<T> {
     }
 }
 
-/// The kernel's lists of TCP sockets, which show whether an App runs
-/// without connecting to it, as that would wake one that starts on demand.
-struct Listening(String);
-
-impl Listening {
-    /// None where the kernel has no such lists.
-    fn read() -> Option<Self> {
-        let v4 = std::fs::read_to_string("/proc/net/tcp").ok()?;
-        // Missing if IPv6 is off.
-        let v6 = std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
-        Some(Self(v4 + &v6))
-    }
-
-    /// Whether anything listens on localhost's `port`.
-    fn on(&self, port: NonZeroU16) -> bool {
-        // Addresses are shown as native-endian words.
-        let words = |octets: &[u8]| -> String {
-            octets
-                .as_chunks()
-                .0
-                .iter()
-                .map(|word| format!("{:08X}", u32::from_ne_bytes(*word)))
-                .collect()
-        };
-        let localhost = [
-            words(&Ipv4Addr::LOCALHOST.octets()),
-            words(&Ipv4Addr::UNSPECIFIED.octets()),
-            words(&Ipv6Addr::LOCALHOST.octets()),
-            words(&Ipv6Addr::UNSPECIFIED.octets()),
-            words(&Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets()),
-        ]
-        .map(|addr| format!("{addr}:{port:04X}"));
-        const LISTEN: &str = "0A";
-        self.0.lines().any(|line| {
-            let mut fields = line.split_whitespace().skip(1);
-            let (local, state) = (fields.next(), fields.nth(1));
-            state == Some(LISTEN) && localhost.iter().any(|addr| local == Some(addr))
-        })
-    }
+/// The ports anything listens on at localhost, by the kernel's lists of TCP
+/// sockets, which show whether an App runs without connecting to it, as
+/// that would wake one that starts on demand. None where the kernel has no
+/// such lists.
+fn listening() -> Option<BTreeSet<u16>> {
+    // Addresses are shown as native-endian words.
+    let words = |octets: &[u8]| -> String {
+        octets
+            .as_chunks()
+            .0
+            .iter()
+            .map(|word| format!("{:08X}", u32::from_ne_bytes(*word)))
+            .collect()
+    };
+    let localhost = [
+        words(&Ipv4Addr::LOCALHOST.octets()),
+        words(&Ipv4Addr::UNSPECIFIED.octets()),
+        words(&Ipv6Addr::LOCALHOST.octets()),
+        words(&Ipv6Addr::UNSPECIFIED.octets()),
+        words(&Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets()),
+    ];
+    const LISTEN: &str = "0A";
+    let v4 = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    // Missing if IPv6 is off.
+    let v6 = std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
+    let port = |line: &str| {
+        let mut fields = line.split_whitespace().skip(1);
+        let (addr, port) = fields.next()?.split_once(':')?;
+        let listens = fields.nth(1) == Some(LISTEN) && localhost.iter().any(|ip| ip == addr);
+        u16::from_str_radix(port, 16).ok().filter(|_| listens)
+    };
+    Some(v4.lines().chain(v6.lines()).filter_map(port).collect())
 }
 
 /// Serves the Apps the config file declares, as it changes.
@@ -180,7 +184,7 @@ pub(super) struct Server<T> {
     pub ips: Vec<IpAddr>,
     /// Given if Apps are served over HTTPS.
     pub certificate: Option<Certificate>,
-    pub errors: Errors,
+    pub outcomes: Outcomes,
 }
 
 /// An App being served. Dropping it closes its connections.
@@ -193,7 +197,7 @@ struct Serving {
 }
 
 impl<T: LocalApi> Server<T> {
-    pub(super) async fn run(self) -> Infallible {
+    pub(super) async fn run(mut self) -> Infallible {
         let mut changed = self.changes.subscribe();
         let mut serving: BTreeMap<AppName, Serving> = BTreeMap::new();
         loop {
@@ -210,42 +214,68 @@ impl<T: LocalApi> Server<T> {
                     stopped.servers.shutdown().await;
                 }
             }
-            let mut errors = BTreeMap::new();
+            let certified = self.certified();
+            let mut outcomes = BTreeMap::new();
             for (name, app) in apps {
-                if serving.contains_key(&name) {
-                    continue;
-                }
-                match self.serve(&name, app).await {
-                    Ok(started) => {
-                        serving.insert(name, started);
-                    }
-                    Err(error) => {
-                        errors.insert(name, error);
+                let mut outcome = certified.clone();
+                if !serving.contains_key(&name) {
+                    match self.serve(&name, app).await {
+                        Ok(started) => {
+                            serving.insert(name.clone(), started);
+                        }
+                        Err(error) => outcome = Err(error),
                     }
                 }
+                outcomes.insert(name, (app, outcome));
             }
-            self.report(errors);
+            self.report(outcomes);
+            let certificate_changed = async {
+                match &mut self.certificate {
+                    Some(certificate) => {
+                        if certificate.changed().await.is_err() {
+                            pending().await
+                        }
+                    }
+                    None => pending().await,
+                }
+            };
             tokio::select! {
                 _ = changed.changed() => {}
+                () = certificate_changed => {}
                 () = tokio::time::sleep(RETRY_EVERY) => {}
             }
         }
     }
 
-    /// Shows and logs `errors`, if they are news.
-    fn report(&self, errors: BTreeMap<AppName, String>) {
-        let mut shown = self.errors.lock().unwrap();
-        if *shown == errors {
-            return;
+    /// Whether connections can be answered: over HTTPS, not without a
+    /// certificate.
+    fn certified(&self) -> Result<(), String> {
+        match &self.certificate {
+            Some(certificate) if certificate.borrow().is_none() => Err(
+                "its Node has no valid HTTPS certificate; check `journalctl -u heighliner-certificate` there"
+                    .to_owned(),
+            ),
+            _ => Ok(()),
         }
-        for (name, error) in &errors {
-            if shown.get(name) != Some(error) {
-                tracing::error!(%name, %error, "can't serve an app");
+    }
+
+    /// Shows `outcomes`, and logs what went wrong, if they are news.
+    fn report(&self, outcomes: BTreeMap<AppName, (App, Result<(), String>)>) {
+        let news = self.outcomes.send_if_modified(|shown| {
+            for (name, outcome) in &outcomes {
+                if let (_, Err(error)) = outcome
+                    && shown.get(name) != Some(outcome)
+                {
+                    tracing::error!(%name, %error, "can't serve an app");
+                }
             }
+            let news = *shown != outcomes;
+            *shown = outcomes;
+            news
+        });
+        if news {
+            signal(&self.changes);
         }
-        *shown = errors;
-        drop(shown);
-        signal(&self.changes);
     }
 
     async fn serve(&self, name: &AppName, app: App) -> Result<Serving, String> {
@@ -350,10 +380,13 @@ async fn relay<T: LocalApi>(
     Extension(recheck): Extension<Recheck<T>>,
     request: Request,
 ) -> Response {
-    let reads = matches!(*request.method(), Method::GET | Method::HEAD);
-    if (!reads || request.headers().contains_key(header::UPGRADE))
-        && from_another_site(request.headers(), proxy.scheme)
-    {
+    let headers = request.headers();
+    // Browsers name the origin when a script means to read the answer,
+    // which an App may let any site do, but not when following a link.
+    let links = matches!(*request.method(), Method::GET | Method::HEAD)
+        && !headers.contains_key(header::UPGRADE)
+        && !headers.contains_key(header::ORIGIN);
+    if !links && from_another_site(headers, proxy.scheme) {
         return (
             StatusCode::FORBIDDEN,
             format!(
@@ -381,7 +414,7 @@ async fn relay<T: LocalApi>(
             () = recheck.revoked() => {}
         }
     };
-    match exchange(stream, proxy.scheme, request, ended).await {
+    match exchange(stream, proxy.scheme, request, Box::pin(ended)).await {
         Ok(response) => response,
         Err(error) => {
             tracing::debug!(name = %proxy.name, %error, "a request to an app failed");
@@ -407,13 +440,16 @@ async fn connect(port: NonZeroU16) -> Option<TcpStream> {
     None
 }
 
+/// Why a request was ended early.
+const CUT_OFF: &str = "the App or the caller's access to it was removed";
+
 /// Sends `request` over `stream` and streams the response back, or relays
 /// the WebSocket it opens, until `ended`.
 async fn exchange(
     stream: TcpStream,
     scheme: &'static str,
     mut request: Request,
-    ended: impl Future<Output = ()> + Send + 'static,
+    mut ended: Pin<Box<dyn Future<Output = ()> + Send>>,
 ) -> Result<Response, BoxError> {
     let websocket = HeaderValue::from_static("websocket");
     let browser = request
@@ -429,11 +465,13 @@ async fn exchange(
         headers.insert(header::UPGRADE, websocket.clone());
     }
     // An App may trust these to describe how it was reached.
-    for name in ["forwarded", "x-forwarded-for", "x-real-ip"] {
+    for name in [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-real-ip",
+    ] {
         headers.remove(name);
-    }
-    if let Some(host) = headers.get(header::HOST).cloned() {
-        headers.insert("x-forwarded-host", host);
     }
     headers.insert("x-forwarded-proto", HeaderValue::from_static(scheme));
     // Without a scheme and host, as servers expect.
@@ -446,7 +484,12 @@ async fn exchange(
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake::<_, Body>(TokioIo::new(stream)).await?;
     tokio::spawn(connection.with_upgrades());
-    let mut response = sender.send_request(upstream).await?;
+    let mut response = tokio::select! {
+        response = sender.send_request(upstream) => response?,
+        () = &mut ended => return Err(CUT_OFF.into()),
+    };
+    // Whatever the App speaks, this connection's own version applies.
+    *response.version_mut() = Version::HTTP_11;
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         let browser = browser.ok_or("it changed protocols unasked")?;
         let app = hyper::upgrade::on(&mut response);
@@ -458,8 +501,21 @@ async fn exchange(
         return Ok(response.map(Body::new));
     }
     remove_connection_headers(response.headers_mut());
+    // It would hold for every port of this Node's name, and so break the
+    // UI over HTTP.
+    response
+        .headers_mut()
+        .remove(header::STRICT_TRANSPORT_SECURITY);
     Ok(response.map(|body| {
-        let body = BodyStream::new(body).take_until(Box::pin(ended));
+        let relayed = (BodyStream::new(body), ended);
+        let body = stream::unfold(relayed, async |(mut body, mut ended)| {
+            let frame = tokio::select! {
+                frame = body.next() => frame?.map_err(BoxError::from),
+                // An error, so that what arrived doesn't pass for all of it.
+                () = &mut ended => Err(CUT_OFF.into()),
+            };
+            Some((frame, (body, ended)))
+        });
         Body::new(StreamBody::new(body))
     }))
 }

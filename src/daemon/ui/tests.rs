@@ -3,6 +3,7 @@ use axum::http::Request;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::*;
@@ -270,7 +271,6 @@ fn the_sidebar_groups_apps_by_node() {
     let app = |name: &str, state| crate::api::AppStatus {
         name: name.parse().unwrap(),
         url: Some(format!("https://{name}.example/")),
-        port: 7200.try_into().unwrap(),
         local_port: 8000.try_into().unwrap(),
         state,
     };
@@ -279,7 +279,7 @@ fn the_sidebar_groups_apps_by_node() {
         node_name: Some(node.to_owned()),
         live,
         apps: vec![app(&format!("on-{node}"), state)],
-        links: Vec::new(),
+        links: BTreeMap::new(),
     };
     let error = AppState::Error {
         message: "port taken".to_owned(),

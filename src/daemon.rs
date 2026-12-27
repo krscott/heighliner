@@ -287,7 +287,7 @@ pub struct Daemon<T> {
     /// This Node's part in Backups, if it takes part.
     backups: Option<Arc<Backups>>,
     tvs: Arc<Tvs>,
-    /// Why this Node's Apps can't be served, for those that can't.
+    /// What came of serving each of this Node's Apps.
     app_outcomes: apps::Outcomes,
     /// The local CouchDB, if this Node replicates Databases.
     couchdb: Option<couchdb::Client>,

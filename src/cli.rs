@@ -819,17 +819,6 @@ pub fn format_tvs(view: &api::FleetTvs) -> String {
     out
 }
 
-/// An App just added as text: its address, and what keeps it from working.
-pub fn format_added_app(app: &api::AppStatus) -> String {
-    let trouble = app_trouble(app);
-    let address = match (&app.url, &trouble) {
-        (None, None) => Some("Added, but its address isn't known yet".to_owned()),
-        (url, _) => url.clone(),
-    };
-    let lines = address.into_iter().chain(trouble);
-    lines.map(|line| line + "\n").collect()
-}
-
 /// Every Node's Apps and links as text, under the Node's name.
 pub fn format_apps(status: &api::Status) -> String {
     let mut out = String::new();
@@ -857,7 +846,7 @@ pub fn format_apps(status: &api::Status) -> String {
 }
 
 /// What keeps `app` from working, if anything is known to.
-fn app_trouble(app: &api::AppStatus) -> Option<String> {
+pub fn app_trouble(app: &api::AppStatus) -> Option<String> {
     match app.state.as_ref()? {
         AppState::Running => None,
         AppState::NotRunning => Some(format!(

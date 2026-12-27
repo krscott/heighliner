@@ -1191,6 +1191,13 @@ fn a_nodes_menu_reaches_the_others_until_it_is_forgotten() {
     a.write(t(5), menu_key(&node("a")), &json!({"apps": {"gallery": 1}}));
     assert!(a.config().menus.is_empty());
     assert!(a.recover().is_err());
+    let newer = json!({
+        "apps": {"gallery": {"port": 7241, "local_port": 8000, "icon": "x"}},
+        "links": {},
+    });
+    a.write(t(5), menu_key(&node("a")), &newer);
+    assert_eq!(a.config().menus.len(), 1);
+    assert!(a.recover().is_err());
 
     // A Node that declares nothing has no record.
     a.declare(t(6), &Declared::default());

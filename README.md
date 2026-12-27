@@ -387,13 +387,14 @@ Heighliner doesn't start or stop the application. An App nothing listens for
 stays in the menu as "not running". Adding one again with the same port
 changes nothing, so a deploy script can repeat it.
 
-Only your own devices reach an App, so it needs no login. Pages of other
-sites can link to it or embed it, but their scripts can't read it, send it
-writes or open WebSockets. Another App counts as another site, so have a
-frontend proxy to its backend rather than adding both. The App gets the hostname the browser used, which some servers must be told to accept,
-such as Vite with `server.allowedHosts`. Browsers share cookies between the
-ports of a hostname, so add only applications you trust with each other's.
-See [ADR 0014](docs/adr/0014-an-app-on-a-port-of-its-own.md).
+Only your own devices reach an App, so it needs no login. Pages of other sites
+can link to it or embed it, but their scripts can't read it, send it writes or
+open WebSockets. Another App counts as another site, so have a frontend proxy
+to its backend rather than adding both. The App gets the hostname the browser
+used, which some servers must be told to accept, such as Vite with
+`server.allowedHosts`. Browsers share cookies between the ports of a hostname,
+so add only applications you trust with each other's. See [ADR
+0014](docs/adr/0014-an-app-on-a-port-of-its-own.md).
 
 For a site heighliner doesn't serve, add a web link to a Node's
 [config file](#config-file):
@@ -408,13 +409,14 @@ the device running the browser.
 
 ## Config file
 
-Each Node's Replicas, Databases, [Backups](#backups), [Apps](#apps), TVs and web
-links are declared in its config file, TOML at `services.heighliner.configFile`, by default
-`~/.config/heighliner/config.toml` (`$XDG_CONFIG_HOME/heighliner/config.toml`
-when the daemon runs with that set to an absolute path). It's the source of
-truth for them: the daemon rereads it when it changes, and the CLI and web UI
-edit it, on any Node, by asking the Node that owns the Replica, Database
-Declaration or App to edit its own file. Edits keep the file's comments and order.
+Each Node's Replicas, Databases, [Backups](#backups), [Apps](#apps), TVs and
+web links are declared in its config file, TOML at
+`services.heighliner.configFile`, by default `~/.config/heighliner/config.toml`
+(`$XDG_CONFIG_HOME/heighliner/config.toml` when the daemon runs with that set
+to an absolute path). It's the source of truth for them: the daemon rereads it
+when it changes, and the CLI and web UI edit it, on any Node, by asking the
+Node that owns the Replica, Database Declaration or App to edit its own file.
+Edits keep the file's comments and order.
 
 ```toml
 [replicas.0f8fad5b-d9cb-469f-a165-70867728950e]  # the Item's ID
@@ -479,10 +481,12 @@ user heighliner runs as must be able to write both the file and its directory.
 If the file doesn't exist when the daemon starts, the daemon writes it after its
 first pull of the other Nodes' records, from its saved state and what the Nodes
 it reached know of its Replicas, Database Declarations, Backups, Apps and
-links. If it can't read all of them, it leaves the file missing and reports why.
-Until the file is restored, it can't be edited. A change to the file takes effect once two reads, two seconds apart,
-find it the same, so a file caught halfway through being saved isn't used,
-and an edit from the CLI or web UI is refused while a change is still being
+links. If it can't read its Database Declarations, Apps or links, it leaves
+the file missing and reports why.
+Until the file is restored, it can't be edited. A change to the file takes
+effect once two reads, two seconds apart, find it the same, so a file caught
+halfway through being saved isn't used, and an edit from the CLI or web UI is
+refused while a change is still being
 read.
 
 ## Backups
@@ -759,9 +763,9 @@ Heighliner tolerates partitions only as far as Tailscale does:
   (see [Tailscale setup](#tailscale-setup)), a DERP relay is.
 - There's no LAN fallback outside Tailscale.
 
-What each Node declares is edited in its own config file, so an edit made from another Node fails while that Node can't be
-reached; edit its file directly instead. A Node's edits reach the others
-when they reconnect.
+What each Node declares is edited in its own config file, so an edit made from
+another Node fails while that Node can't be reached; edit its file directly
+instead. A Node's edits reach the others when they reconnect.
 
 ## Retiring a Node
 

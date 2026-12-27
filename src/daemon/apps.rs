@@ -118,17 +118,23 @@ impl<T: LocalApi + Clone> Api<T> {
     /// How this Node's Apps are.
     pub(super) fn own_apps(&self) -> NodeApps {
         let apps = self.declarations.lock().unwrap().apps();
-        let listening = if apps.is_empty() { None } else { listening() };
+        let listening = if apps.is_empty() {
+            BTreeSet::new()
+        } else {
+            listening()
+        };
         let outcomes = self.apps.outcomes.borrow();
         let states = apps
             .into_iter()
             .filter_map(|(name, app)| {
-                let state = match outcomes.get(&name) {
-                    Some((_, Err(message))) => AppState::Error {
+                // Unknown until it was tried as it is declared.
+                let (_, outcome) = outcomes.get(&name).filter(|(tried, _)| *tried == app)?;
+                let state = match outcome {
+                    Err(message) => AppState::Error {
                         message: message.clone(),
                     },
-                    _ if listening.as_ref()?.contains(&app.local_port.get()) => AppState::Running,
-                    _ => AppState::NotRunning,
+                    Ok(()) if listening.contains(&app.local_port.get()) => AppState::Running,
+                    Ok(()) => AppState::NotRunning,
                 };
                 Some((name, state))
             })
@@ -142,9 +148,8 @@ impl<T: LocalApi + Clone> Api<T> {
 
 /// The ports anything listens on at localhost, by the kernel's lists of TCP
 /// sockets, which show whether an App runs without connecting to it, as
-/// that would wake one that starts on demand. None where the kernel has no
-/// such lists.
-fn listening() -> Option<BTreeSet<u16>> {
+/// that would wake one that starts on demand.
+fn listening() -> BTreeSet<u16> {
     // Addresses are shown as native-endian words.
     let words = |octets: &[u8]| -> String {
         octets
@@ -162,8 +167,8 @@ fn listening() -> Option<BTreeSet<u16>> {
         words(&Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets()),
     ];
     const LISTEN: &str = "0A";
-    let v4 = std::fs::read_to_string("/proc/net/tcp").ok()?;
-    // Missing if IPv6 is off.
+    // Either is missing if its protocol is off.
+    let v4 = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
     let v6 = std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
     let port = |line: &str| {
         let mut fields = line.split_whitespace().skip(1);
@@ -171,7 +176,7 @@ fn listening() -> Option<BTreeSet<u16>> {
         let listens = fields.nth(1) == Some(LISTEN) && localhost.iter().any(|ip| ip == addr);
         u16::from_str_radix(port, 16).ok().filter(|_| listens)
     };
-    Some(v4.lines().chain(v6.lines()).filter_map(port).collect())
+    v4.lines().chain(v6.lines()).filter_map(port).collect()
 }
 
 /// Serves the Apps the config file declares, as it changes.
@@ -420,7 +425,7 @@ async fn relay<T: LocalApi>(
             tracing::debug!(name = %proxy.name, %error, "a request to an app failed");
             (
                 StatusCode::BAD_GATEWAY,
-                format!("{} closed the connection without answering", proxy.name),
+                format!("{} didn't answer: {error}", proxy.name),
             )
                 .into_response()
         }

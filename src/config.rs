@@ -1020,9 +1020,13 @@ impl ConfigDb {
             databases.read()?;
         }
         if let Some(record) = self.store.get(&menu_key(self.node()))
-            && let Some(menu) = parse_fields::<NodeMenu>(record.latest().1)
+            && let content @ Content::Live { fields, .. } = record.latest().1
+            && let Some(menu) = parse_fields::<NodeMenu>(content)
         {
-            menu?;
+            let known = serde_json::to_value(menu?).map_err(|e| e.to_string())?;
+            if known != Value::Object(fields.clone()) {
+                return Err("unknown app or link settings require a newer heighliner".into());
+            }
         }
         Ok(self.own())
     }

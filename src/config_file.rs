@@ -510,17 +510,19 @@ impl ConfigFile {
         name: &AppName,
         local_port: NonZeroU16,
     ) -> Result<Declared, Error> {
+        let declared = self.parse(text)?;
+        if let Some(app) = declared.menu.apps.get(name) {
+            // The file isn't written, so this works where it is read-only.
+            if app.local_port == local_port {
+                return Ok(declared);
+            }
+            return Err(Error::AppDeclared {
+                name: name.clone(),
+                app: *app,
+            });
+        }
         self.rewrite(text, |doc, declared| {
             let menu = &mut declared.menu;
-            if let Some(app) = menu.apps.get(name) {
-                if app.local_port == local_port {
-                    return Ok(());
-                }
-                return Err(Error::AppDeclared {
-                    name: name.clone(),
-                    app: *app,
-                });
-            }
             let port = menu.free_port(name).ok_or(Error::NoAppPort)?;
             let app = App { port, local_port };
             append(doc, "apps", name.as_str(), app_declaration(&app));
@@ -544,11 +546,8 @@ impl ConfigFile {
         text: &str,
         edit: impl FnOnce(&mut DocumentMut, &mut Declared) -> Result<(), Error>,
     ) -> Result<Declared, Error> {
-        let (edited, declared) = self.edited(text, edit)?;
-        // So that repeating an edit works even where the file is read-only.
-        if edited != text {
-            self.write(&edited)?;
-        }
+        let (text, declared) = self.edited(text, edit)?;
+        self.write(&text)?;
         Ok(declared)
     }
 

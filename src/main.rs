@@ -687,7 +687,14 @@ async fn run_command(
         Command::App { action } => match action {
             AppCommand::Add { name, local_port } => {
                 client.add_app(name, local_port).await.map(|app| {
-                    print!("{}", cli::format_added_app(&app));
+                    // The address alone, for scripts to use.
+                    match &app.url {
+                        Some(url) => println!("{url}"),
+                        None => eprintln!("{} was added, but has no address yet", app.name),
+                    }
+                    if let Some(trouble) = cli::app_trouble(&app) {
+                        eprintln!("{trouble}");
+                    }
                 })
             }
             AppCommand::Remove { name } => client.remove_app(&name).await,

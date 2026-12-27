@@ -242,6 +242,11 @@ local_port = 1
     )
     .unwrap();
     let daemon = daemon(dir.path()).await;
+    let (_, _, body) = get_page(&daemon, "/").await;
+    assert!(!body.contains(":7241/"), "it isn't served yet: {body}");
+    let served = daemon.declarations.lock().unwrap().apps();
+    let served = served.into_iter().map(|(name, app)| (name, (app, Ok(()))));
+    daemon.app_outcomes.send_replace(served.collect());
     for path in ["/", bar::APP_MENU] {
         let (_, _, body) = get_page(&daemon, path).await;
         let menus = node_menus(&body);

@@ -179,10 +179,10 @@ in
         creates the directory at startup if needed, so the home must then
         be writable. If the file is missing, the daemon recovers Replicas,
         Database Declarations, Backups, Apps and web links from saved state
-        and the first pull of other Nodes' records. If it can't read all of
-        them, it leaves the file missing and reports why. The daemon rereads
-        the file when it changes and keeps comments when the web UI or CLI
-        edits it.
+        and the first pull of other Nodes' records. If it can't read its
+        Database Declarations, Apps or links, it leaves the file missing and
+        reports why. The daemon rereads the file when it changes and keeps
+        comments when the web UI or CLI edits it.
 
         It may be a symlink, for example into a checkout of your
         configuration; edits replace what it points to by writing a new file

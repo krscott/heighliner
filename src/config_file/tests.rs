@@ -884,8 +884,7 @@ local_port = 8000
     );
     assert_eq!(config.parse(&text).unwrap(), declared);
 
-    // Added again alike, nothing changes; otherwise it is refused.
-    // It works even where the file can't be written.
+    // Added again alike, it works even where the file can't be written.
     let readonly = |readonly| {
         let mut permissions = fs::metadata(dir.path()).unwrap().permissions();
         permissions.set_readonly(readonly);

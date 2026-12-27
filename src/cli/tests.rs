@@ -755,21 +755,4 @@ nas (offline)
   scans: no address (localhost:8000)
 "
     );
-
-    let app = |url: Option<&str>, state| {
-        format_added_app(&crate::api::AppStatus {
-            url: url.map(str::to_owned),
-            state,
-            ..status.menus[0].apps[0].clone()
-        })
-    };
-    assert_eq!(
-        app(url, Some(AppState::NotRunning)),
-        "https://desk.example:7241/\nNot running: nothing is listening on localhost:8000\n"
-    );
-    let message = "port taken".to_owned();
-    assert_eq!(
-        app(None, Some(AppState::Error { message })),
-        "Error: port taken\n"
-    );
 }

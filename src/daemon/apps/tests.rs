@@ -474,30 +474,21 @@ async fn an_app_speaking_http_1_0_is_relayed_over_1_1() {
 }
 
 #[tokio::test]
-async fn an_upload_ends_when_the_app_is_removed() {
-    let node = node("127.0.7.13").await;
+async fn an_upload_ends_with_the_callers_access() {
     let local = app(Router::new().fallback(echo)).await;
-    let addr = node.add("gallery", local).await;
+    let stream = connect(NonZeroU16::new(local).unwrap()).await.unwrap();
     let endless = stream::once(async { Ok::<_, Infallible>("part") }).chain(stream::pending());
-    let post = request(Method::POST, addr, "/")
-        .body(Body::from_stream(endless))
-        .unwrap();
-    let sent = tokio::spawn(async move {
-        let stream = TcpStream::connect(addr).await.unwrap();
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake::<_, Body>(TokioIo::new(stream))
-                .await
-                .unwrap();
-        tokio::spawn(connection);
-        sender
-            .send_request(post)
-            .await
-            .is_ok_and(|r| r.status().is_success())
+    let upload = Request::post("/").body(Body::from_stream(endless)).unwrap();
+    let (access, revoked) = tokio::sync::oneshot::channel::<()>();
+    let ended = Box::pin(async move {
+        let _ = revoked.await;
     });
+    let exchange = tokio::spawn(async { exchange(stream, "http", upload, ended).await.is_ok() });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    node.client.remove_app(&app_name("gallery")).await.unwrap();
-    let answered = tokio::time::timeout(WAIT, sent).await.unwrap().unwrap();
-    assert!(!answered);
+    assert!(!exchange.is_finished());
+    drop(access);
+    let answered = tokio::time::timeout(WAIT, exchange).await.unwrap();
+    assert!(!answered.unwrap());
 }
 
 #[tokio::test]

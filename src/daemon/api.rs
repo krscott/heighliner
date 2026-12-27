@@ -307,11 +307,10 @@ fn menu_status(
 ) -> MenuStatus {
     let apps = menu.apps.iter().map(|(name, app)| {
         let state = served.and_then(|served| served.states.get(name).cloned());
-        // Another program may answer at the address of one that can't be
-        // served.
+        // Another program may answer at the address of one that isn't served.
         let url = served
             .zip(device)
-            .filter(|_| !matches!(state, Some(AppState::Error { .. })))
+            .filter(|_| matches!(state, Some(AppState::Running | AppState::NotRunning)))
             .and_then(|(served, device)| super::apps::url(served.https, device, app.port));
         AppStatus {
             name: name.clone(),

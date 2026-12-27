@@ -722,8 +722,46 @@ form.stack button {
   color: var(--link);
 }
 
-#apps a:not([href^="/"]) .icon {
-  margin-left: auto;
+/* Each Node's Apps and links, under its name. */
+#apps .node-menus section {
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--line);
+}
+
+#apps h3 {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin: 0 0.75rem 0.25rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+#apps [data-unreachable] a {
+  color: var(--muted);
+}
+
+#apps .node-menus a {
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+#apps .node-menus a span:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+#apps .node-menus .note {
+  flex: none;
+  font-size: 0.8125rem;
+  font-weight: normal;
+}
+
+#apps .node-menus .icon {
+  flex: none;
   color: var(--muted);
   width: 1rem;
 }

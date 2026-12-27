@@ -7,6 +7,7 @@
 // its own part.
 export function bar(signal) {
   if (typeof audio === "function") audio(signal);
+  const apps = document.querySelector("#apps");
 
   // Keep wheel input from changing volume or a focused number field or
   // choice.
@@ -56,6 +57,17 @@ export function bar(signal) {
     if (connected) {
       nameConnected(connected);
     }
+    swapNodeMenus(page);
+  }
+
+  // Takes each Node's Apps and links from `page`, this page or the sidebar
+  // fetched again, unless one is focused, or may be about to be tapped.
+  function swapNodeMenus(page) {
+    const shown = apps.querySelector(".node-menus");
+    const next = page.querySelector("#apps .node-menus, body > .node-menus");
+    if (next && next.innerHTML !== shown.innerHTML && !shown.matches(":focus-within, :active")) {
+      shown.innerHTML = next.innerHTML;
+    }
   }
 
   document.addEventListener("refetched", (event) => swapBar(event.detail), { signal });
@@ -76,11 +88,10 @@ export function bar(signal) {
     }, { signal });
   }
 
-  // The Apps sidebar, which shows its apps without their alerts until a
+  // The Apps sidebar, which shows its sections without their alerts until a
   // fetch counts them: each time it opens, or, kept open beside the page on
   // a wide screen, as the page loads or the screen widens. Each link takes
   // its count in place, so one being tapped or focused stays as it is.
-  const apps = document.querySelector("#apps");
   let appFetches = 0;
   async function countAlerts() {
     const fetched = ++appFetches;
@@ -89,9 +100,10 @@ export function bar(signal) {
       const text = await response.text();
       if (response.ok && fetched === appFetches) {
         const counted = new DOMParser().parseFromString(text, "text/html");
-        for (const next of counted.querySelectorAll("a[href]")) {
+        swapNodeMenus(counted);
+        for (const next of counted.querySelectorAll(".sections a")) {
           const href = CSS.escape(next.getAttribute("href"));
-          const link = apps.querySelector(`a[href="${href}"]`);
+          const link = apps.querySelector(`.sections a[href="${href}"]`);
           if (link) {
             if (link.innerHTML !== next.innerHTML) {
               link.innerHTML = next.innerHTML;
@@ -106,7 +118,7 @@ export function bar(signal) {
         }
       }
     } catch {
-      // It still leads to each app.
+      // It still leads to each section and App.
     }
   }
   apps.addEventListener("beforetoggle", (event) => {

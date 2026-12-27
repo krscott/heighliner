@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::app::NodeMenu;
 use crate::backup::{Backup, BackupName};
 use crate::config_file::Declared;
 use crate::database::{self, DatabaseDeclaration, DatabaseId, DatabaseName};
@@ -31,6 +32,8 @@ use crate::record::{Content, Record, RecordKey, Store};
 pub const REPLICA_KIND: &str = "replica";
 pub const BACKUP_KIND: &str = "backup";
 const DATABASES_KIND: &str = "databases";
+/// What a Node puts in the Apps menu, as one [`NodeMenu`].
+const MENU_KIND: &str = "menu";
 pub const NODE_KIND: &str = "node";
 /// The record schema version this version of heighliner reads and writes.
 ///
@@ -55,6 +58,13 @@ fn node_key(node: &NodeId) -> RecordKey {
 fn databases_key(node: &NodeId) -> RecordKey {
     RecordKey {
         kind: DATABASES_KIND.to_owned(),
+        id: node.to_string(),
+    }
+}
+
+fn menu_key(node: &NodeId) -> RecordKey {
+    RecordKey {
+        kind: MENU_KIND.to_owned(),
         id: node.to_string(),
     }
 }
@@ -265,6 +275,7 @@ impl Config {
             .flat_map(|entry| entry.replicas.keys())
             .chain(self.backups.keys())
             .chain(self.databases.keys())
+            .chain(self.menus.keys())
     }
 
     /// The Nodes whose Replicas of `entry` send to its Replica on `node`:
@@ -492,6 +503,8 @@ pub struct Config {
     pub databases: BTreeMap<NodeId, BTreeMap<DatabaseName, DatabaseDeclaration>>,
     /// Each Node's Backups.
     pub backups: BTreeMap<NodeId, BTreeMap<BackupName, Backup>>,
+    /// What each Node puts in the Apps menu.
+    pub menus: BTreeMap<NodeId, NodeMenu>,
     /// Departed Nodes, which have left the Fleet; none syncs with them.
     pub departed: BTreeSet<NodeId>,
     pub problems: Vec<Problem>,
@@ -556,6 +569,19 @@ impl Config {
                     match (NodeId::new(&key.id), record.and_then(Databases::read)) {
                         (Ok(node), Ok(databases)) => {
                             config.databases.insert(node, databases);
+                        }
+                        (Err(e), _) => config.problems.push(unreadable(e.to_string())),
+                        (_, Err(e)) => config.problems.push(unreadable(e)),
+                    }
+                }
+                MENU_KIND => {
+                    let Some(menu) = parse_fields::<NodeMenu>(record.latest().1) else {
+                        continue;
+                    };
+                    let menu = menu.and_then(|menu| menu.check().map(|()| menu));
+                    match (NodeId::new(&key.id), menu) {
+                        (Ok(node), Ok(menu)) => {
+                            config.menus.insert(node, menu);
                         }
                         (Err(e), _) => config.problems.push(unreadable(e.to_string())),
                         (_, Err(e)) => config.problems.push(unreadable(e)),
@@ -778,7 +804,7 @@ impl ConfigDb {
             .any(|(key, _)| match key.kind.as_str() {
                 REPLICA_KIND => key.id.ends_with(&suffix),
                 BACKUP_KIND => key.id.starts_with(&format!("{node}/")),
-                NODE_KIND | DATABASES_KIND => key.id == node.as_str(),
+                NODE_KIND | DATABASES_KIND | MENU_KIND => key.id == node.as_str(),
                 _ => false,
             })
     }
@@ -854,6 +880,23 @@ impl ConfigDb {
         changed
             | self.declare_backups(now, &config, &declared.backups)
             | self.declare_databases(now, &config, &declared.databases)
+            | self.declare_menu(now, &config, &declared.menu)
+    }
+
+    fn declare_menu(&mut self, now: Timestamp, config: &Config, declared: &NodeMenu) -> bool {
+        let key = menu_key(self.node());
+        if declared.is_empty() {
+            let live = is_live(self.store.get(&key));
+            if live {
+                self.delete(now, key);
+            }
+            return live;
+        }
+        if config.menus.get(self.node()) == Some(declared) {
+            return false;
+        }
+        self.write(now, key, declared);
+        true
     }
 
     fn declare_databases(
@@ -954,7 +997,8 @@ impl ConfigDb {
                 .collect(),
             backups: config.backups.remove(me).unwrap_or_default(),
             databases: config.databases.remove(me).unwrap_or_default(),
-            // Only the file declares TVs and links.
+            menu: config.menus.remove(me).unwrap_or_default(),
+            // Only the file declares TVs.
             ..Default::default()
         }
     }
@@ -1065,7 +1109,7 @@ impl ConfigDb {
                 if let Problem::Unreadable { key, .. } = problem {
                     let owner = match key.kind.as_str() {
                         REPLICA_KIND => parse_replica_id(&key.id).ok().map(|(_, id)| id),
-                        DATABASES_KIND => NodeId::new(&key.id).ok(),
+                        DATABASES_KIND | MENU_KIND => NodeId::new(&key.id).ok(),
                         BACKUP_KIND => parse_backup_id(&key.id).ok().map(|(id, _)| id),
                         _ => None,
                     };
@@ -1081,6 +1125,9 @@ impl ConfigDb {
             }
             if config.databases.contains_key(node) {
                 db.delete(now, databases_key(node));
+            }
+            if config.menus.contains_key(node) {
+                db.delete(now, menu_key(node));
             }
             if let Some(backups) = config.backups.get(node) {
                 for name in backups.keys() {

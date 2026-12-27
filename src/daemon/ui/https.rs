@@ -31,7 +31,7 @@ use crate::{
     tailscale::{Device, Identity, LocalApi},
 };
 
-type Certificate = watch::Receiver<Option<TlsAcceptor>>;
+pub(in crate::daemon) type Certificate = watch::Receiver<Option<TlsAcceptor>>;
 
 fn current(cert: &X509, now: &Asn1TimeRef) -> bool {
     cert.not_before() <= now && cert.not_after() > now
@@ -418,22 +418,7 @@ async fn relay<T: LocalApi>(
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         let (browser, recheck) = browser.ok_or("unexpected upgrade")?;
         let server = hyper::upgrade::on(&mut response);
-        tokio::spawn(async move {
-            let (Ok(browser), Ok(server)) = tokio::join!(browser, server) else {
-                return;
-            };
-            let mut browser = TokioIo::new(browser);
-            let mut server = TokioIo::new(server);
-            tokio::select! {
-                _ = tokio::io::copy_bidirectional(&mut browser, &mut server) => {},
-                _ = async {
-                    loop {
-                        tokio::time::sleep(crate::auth::RECHECK_EVERY).await;
-                        if recheck.authorize().await.is_err() { break; }
-                    }
-                } => {}
-            }
-        });
+        tokio::spawn(crate::http::tunnel(browser, server, recheck.revoked()));
     }
     response.headers_mut().remove(header::TRANSFER_ENCODING);
     response.headers_mut().remove(header::SET_COOKIE);

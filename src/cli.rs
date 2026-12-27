@@ -6,6 +6,7 @@
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -20,6 +21,7 @@ use tokio::net::TcpStream;
 use crate::api::{
     self, AddReplica, Reach, Refused, Replication, SetPaused, Status, Track, Tracked,
 };
+use crate::app::{AppName, AppState};
 use crate::http::{self, BoxError};
 use crate::model::{Direction, NodeId, ReplicaState};
 use crate::tailscale::{self, LocalApi};
@@ -239,6 +241,22 @@ impl Client {
     /// The inputs of the daemon's TV `tv`.
     pub async fn tv_inputs(&self, tv: &TvName) -> Result<Vec<Input>, Error> {
         self.call_for(Method::GET, &api::tv_inputs(tv), None::<&()>, TV_TIMEOUT)
+            .await
+    }
+
+    /// Has the daemon's Node serve what listens on its localhost's
+    /// `local_port` as an App.
+    pub async fn add_app(
+        &self,
+        name: AppName,
+        local_port: NonZeroU16,
+    ) -> Result<api::AppStatus, Error> {
+        let add = api::AddApp { name, local_port };
+        self.call(Method::POST, api::APPS, Some(&add)).await
+    }
+
+    pub async fn remove_app(&self, name: &AppName) -> Result<(), Error> {
+        self.call(Method::DELETE, &api::app(name), None::<&()>)
             .await
     }
 
@@ -799,6 +817,53 @@ pub fn format_tvs(view: &api::FleetTvs) -> String {
         out.extend(unknown);
     }
     out
+}
+
+/// An App just added as text: its address, and what keeps it from working.
+pub fn format_added_app(app: &api::AppStatus) -> String {
+    let address = app.url.as_deref().unwrap_or("Its Node has no address yet");
+    match app_trouble(app) {
+        Some(trouble) => format!("{address}\n{trouble}\n"),
+        None => format!("{address}\n"),
+    }
+}
+
+/// Every Node's Apps and links as text, under the Node's name.
+pub fn format_apps(status: &api::Status) -> String {
+    let mut out = String::new();
+    if status.menus.is_empty() {
+        out.push_str("No Node has any Apps.\n");
+    }
+    for menu in &status.menus {
+        let offline = if menu.live { "" } else { " (offline)" };
+        out.push_str(&format!("{}{offline}\n", menu.node_name()));
+        for app in &menu.apps {
+            let address = app.url.as_deref().unwrap_or("address unknown");
+            out.push_str(&format!(
+                "  {}: {address} (localhost:{})\n",
+                app.name, app.local_port
+            ));
+            if let Some(trouble) = app_trouble(app).filter(|_| menu.live) {
+                out.push_str(&format!("    {trouble}\n"));
+            }
+        }
+        for link in &menu.links {
+            out.push_str(&format!("  {}: {} (link)\n", link.name, link.url.as_str()));
+        }
+    }
+    out
+}
+
+/// What keeps `app` from working, if anything is known to.
+fn app_trouble(app: &api::AppStatus) -> Option<String> {
+    match app.state.as_ref()? {
+        AppState::Running => None,
+        AppState::NotRunning => Some(format!(
+            "Not running: nothing is listening on localhost:{}",
+            app.local_port
+        )),
+        AppState::Error { message } => Some(format!("Error: {message}")),
+    }
 }
 
 /// A TV's inputs as text, with the ID to switch to each.

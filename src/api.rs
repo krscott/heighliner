@@ -9,10 +9,11 @@
 //! or starts with `~`, the home of the daemon's user on the path's Node.
 
 use std::net::IpAddr;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 
 use serde::{Deserialize, Serialize};
 
+use crate::app::{AppName, AppPort, AppState, LinkUrl};
 use crate::backup::BackupName;
 use crate::backup::retention::RetentionRun;
 use crate::backup::run::DestinationRun;
@@ -113,6 +114,10 @@ pub struct Status {
     /// CouchDB.
     #[serde(default)]
     pub databases: Vec<DatabaseStatus>,
+    /// What each Node, the answering one first, puts in the Apps menu, for
+    /// those still in the Fleet that put anything there.
+    #[serde(default)]
+    pub menus: Vec<MenuStatus>,
     /// The Fleet's problems.
     pub problems: Vec<Problem>,
 }
@@ -823,6 +828,60 @@ impl FleetTvs {
             .and_then(|known| known.name.as_deref())
             .unwrap_or(node.as_str())
     }
+}
+
+/// The answering Node's Apps: POST adds one, as an [`AddApp`], and answers
+/// with its [`AppStatus`].
+pub const APPS: &str = "/api/v1/apps";
+
+/// One of the answering Node's Apps: DELETE removes it.
+pub fn app(name: &AppName) -> String {
+    format!("{APPS}/{}", crate::http::percent_encode(name.as_str()))
+}
+
+/// Serves what listens on the Node's localhost as an App. Adding one again
+/// alike changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddApp {
+    pub name: AppName,
+    pub local_port: NonZeroU16,
+}
+
+/// What a Node puts in the Apps menu.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenuStatus {
+    pub node: NodeId,
+    /// Its machine name, if the Node is on the tailnet.
+    pub node_name: Option<String>,
+    /// Whether the Node can be reached; if not, its Apps' states are as
+    /// last read.
+    pub live: bool,
+    pub apps: Vec<AppStatus>,
+    pub links: Vec<Link>,
+}
+
+impl MenuStatus {
+    /// Its Node's machine name, or ID for want of one.
+    pub fn node_name(&self) -> &str {
+        self.node_name.as_deref().unwrap_or(self.node.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppStatus {
+    pub name: AppName,
+    /// Where to open it, if known.
+    pub url: Option<String>,
+    pub port: AppPort,
+    pub local_port: NonZeroU16,
+    /// Its state, if its Node has said.
+    pub state: Option<AppState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub name: String,
+    pub url: LinkUrl,
 }
 
 /// An action that was carried out, with what went wrong along the way

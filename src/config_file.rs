@@ -46,6 +46,19 @@
 //! address = "192.168.1.50"  # on this Node's LAN; reserve it for the TV
 //! ```
 //!
+//! and what it puts in the Apps menu: its Apps, each keyed by its name
+//! (ADR-0014), and links to other web apps, which are only declared by
+//! hand:
+//!
+//! ```toml
+//! [apps.gallery]
+//! port = 7241         # where the owner's devices open it, 7200 to 7299
+//! local_port = 8000   # where it listens on this Node's localhost
+//!
+//! [links]
+//! Jellyfin = "http://media:8096"
+//! ```
+//!
 //! Edits keep the file's comments and ordering. A write resolves symlinks
 //! first, then writes a temporary file next to the target and renames it
 //! over the target, so the write is atomic and a symlinked file stays a
@@ -56,13 +69,14 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
+use crate::app::{App, AppName, AppPort, LinkUrl, NodeMenu};
 use crate::backup::{Backup, BackupName, Count, Destination, Keep};
 use crate::config::Change;
 use crate::database::{self, DatabaseChange, DatabaseDeclaration, DatabaseId, DatabaseName};
@@ -109,8 +123,7 @@ pub struct Declared {
     pub databases: BTreeMap<DatabaseName, DatabaseDeclaration>,
     pub backups: BTreeMap<BackupName, Backup>,
     pub tvs: BTreeMap<TvName, Tv>,
-    /// Web links in sidebar order, each a label and its original URL.
-    pub links: Vec<(String, String)>,
+    pub menu: NodeMenu,
 }
 
 /// Edits of what one Node's config file declares, made all or none.
@@ -166,6 +179,15 @@ pub enum Error {
     },
     /// An edit changes a Database the file doesn't declare.
     DatabaseUndeclared(DatabaseId),
+    /// An edit adds an App under a name the file uses for another.
+    AppDeclared {
+        name: AppName,
+        app: App,
+    },
+    /// An edit removes an App the file doesn't declare.
+    AppUndeclared(AppName),
+    /// Every port Apps are served on is taken.
+    NoAppPort,
 }
 
 impl fmt::Display for Error {
@@ -201,6 +223,16 @@ impl fmt::Display for Error {
             Self::DatabaseUndeclared(id) => write!(
                 f,
                 "this Node's config file doesn't declare database {id}"
+            ),
+            Self::AppDeclared { name, app } => write!(
+                f,
+                "this Node already has an app named {name}, on localhost port {}; choose another name, or remove that one first with `heighliner app remove {:?}`",
+                app.local_port,
+                name.as_str()
+            ),
+            Self::AppUndeclared(name) => write!(f, "this Node has no app named {name}"),
+            Self::NoAppPort => f.write_str(
+                "all of this Node's app ports are taken; remove an app it no longer needs",
             ),
         }
     }
@@ -257,6 +289,14 @@ struct TvDeclaration {
     address: String,
 }
 
+/// An App as the file declares it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppDeclaration {
+    port: AppPort,
+    local_port: NonZeroU16,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contents {
@@ -268,6 +308,8 @@ struct Contents {
     backups: BTreeMap<String, BackupDeclaration>,
     #[serde(default)]
     tvs: BTreeMap<String, TvDeclaration>,
+    #[serde(default)]
+    apps: BTreeMap<String, AppDeclaration>,
     #[serde(default)]
     links: BTreeMap<String, String>,
 }
@@ -310,12 +352,15 @@ impl ConfigFile {
         let doc = toml_edit::Document::parse(text)
             .map_err(|e| invalid(e.to_string().trim_end().to_owned()))?;
         // Serde also accepts positional arrays for structs and can silently
-        // ignore extra elements. Require named fields for each Database.
-        if let Some(databases) = doc.get("databases").and_then(Item::as_table_like) {
-            for (name, entry) in databases.iter() {
+        // ignore extra elements. Require named fields where edits need them.
+        for (section, needs) in [("databases", "an id"), ("apps", "a port and a local_port")] {
+            let Some(entries) = doc.get(section).and_then(Item::as_table_like) else {
+                continue;
+            };
+            for (name, entry) in entries.iter() {
                 if !entry.is_table_like() {
                     return Err(invalid(format!(
-                        "databases.{name:?}: expected a table with an id"
+                        "{section}.{name:?}: expected a table with {needs}"
                     )));
                 }
             }
@@ -405,24 +450,20 @@ impl ConfigFile {
             })?;
             declared.tvs.insert(name, Tv { address });
         }
+        for (key, AppDeclaration { port, local_port }) in contents.apps {
+            let name = AppName::new(key.clone())
+                .map_err(|error| invalid(format!("apps.{key}: {error}")))?;
+            declared.menu.apps.insert(name, App { port, local_port });
+        }
         for (name, url) in contents.links {
             if name.trim().is_empty() {
                 return Err(invalid("links: a link needs a name".into()));
             }
-            // Keep the original URL because HTTP request URIs drop fragments.
-            if !url.parse::<axum::http::Uri>().is_ok_and(|uri| {
-                matches!(uri.scheme_str(), Some("http" | "https"))
-                    && uri.host().is_some_and(|host| !host.is_empty())
-            }) {
-                return Err(invalid(format!(
-                    "links.{name}: expected an absolute HTTP or HTTPS URL"
-                )));
-            }
-            declared.links.push((name, url));
+            let url = LinkUrl::new(url)
+                .map_err(|error| invalid(format!("links.{name}: {}", error.reason)))?;
+            declared.menu.links.insert(name, url);
         }
-        declared
-            .links
-            .sort_by_cached_key(|(name, _)| name.to_lowercase());
+        declared.menu.check().map_err(invalid)?;
         Ok(declared)
     }
 
@@ -444,32 +485,76 @@ impl ConfigFile {
 
     /// Writes the declarations recovered from records as a new file.
     pub fn create(&self, declared: &Declared) -> Result<(), Error> {
-        let edits = Edits::Replicas(
-            declared
-                .replicas
-                .iter()
-                .map(|(item, replica)| (*item, Change::Add(replica.clone())))
-                .collect(),
-        );
-        let (text, _) = self.edited(HEADER, &edits, declared)?;
+        let (text, _) = self.edited(HEADER, |doc, written| recover(doc, written, declared))?;
         self.write(&text)
     }
 
     /// Writes the file as `text`, its contents as read, with `edits` made
     /// to it, all or none, and returns what it then declares.
     pub fn edit(&self, text: &str, edits: &Edits) -> Result<Declared, Error> {
-        let (text, declared) = self.edited(text, edits, &Declared::default())?;
+        self.rewrite(text, |doc, declared| match edits {
+            Edits::Replicas(edits) => edits
+                .iter()
+                .try_for_each(|(item, change)| edit_replica(doc, declared, *item, change)),
+            Edits::Databases(edits) => edits
+                .iter()
+                .try_for_each(|(id, change)| edit_database(doc, declared, *id, change)),
+        })
+    }
+
+    /// Adds an App to the file, whose contents as read are `text`, on a port
+    /// of its own. Adding one it already declares alike changes nothing.
+    pub fn add_app(
+        &self,
+        text: &str,
+        name: &AppName,
+        local_port: NonZeroU16,
+    ) -> Result<Declared, Error> {
+        self.rewrite(text, |doc, declared| {
+            let menu = &mut declared.menu;
+            if let Some(app) = menu.apps.get(name) {
+                if app.local_port == local_port {
+                    return Ok(());
+                }
+                return Err(Error::AppDeclared {
+                    name: name.clone(),
+                    app: *app,
+                });
+            }
+            let port = menu.free_port(name).ok_or(Error::NoAppPort)?;
+            let app = App { port, local_port };
+            append(doc, "apps", name.as_str(), app_declaration(&app));
+            menu.apps.insert(name.clone(), app);
+            Ok(())
+        })
+    }
+
+    /// Removes an App from the file, whose contents as read are `text`.
+    pub fn remove_app(&self, text: &str, name: &AppName) -> Result<Declared, Error> {
+        self.rewrite(text, |doc, declared| {
+            let removed = declared.menu.apps.remove(name);
+            removed.ok_or_else(|| Error::AppUndeclared(name.clone()))?;
+            remove(doc, "apps", name.as_str());
+            Ok(())
+        })
+    }
+
+    fn rewrite(
+        &self,
+        text: &str,
+        edit: impl FnOnce(&mut DocumentMut, &mut Declared) -> Result<(), Error>,
+    ) -> Result<Declared, Error> {
+        let (text, declared) = self.edited(text, edit)?;
         self.write(&text)?;
         Ok(declared)
     }
 
-    /// `text` with `edits` and any recovered Databases and Backups, and what
-    /// it then declares.
+    /// `text` with `edit` made to it and to what it declares, and what it
+    /// then declares.
     fn edited(
         &self,
         text: &str,
-        edits: &Edits,
-        recovered: &Declared,
+        edit: impl FnOnce(&mut DocumentMut, &mut Declared) -> Result<(), Error>,
     ) -> Result<(String, Declared), Error> {
         let mut declared = self.parse(text)?;
         let mut doc: DocumentMut =
@@ -478,32 +563,7 @@ impl ConfigFile {
                     path: self.path.clone(),
                     error: e.to_string().trim_end().to_owned(),
                 })?;
-        match edits {
-            Edits::Replicas(edits) => {
-                for (item, change) in edits {
-                    edit_replica(&mut doc, &mut declared, *item, change)?;
-                }
-            }
-            Edits::Databases(edits) => {
-                for (id, change) in edits {
-                    edit_database(&mut doc, &mut declared, *id, change)?;
-                }
-            }
-        }
-        for (name, database) in &recovered.databases {
-            declared.databases.insert(name.clone(), database.clone());
-            let mut table = Table::new();
-            table["id"] = value(database.id.to_string());
-            if database.paused {
-                table["paused"] = value(true);
-            }
-            section(&mut doc, "databases").insert(name.as_str(), Item::Table(table));
-        }
-        for (name, backup) in &recovered.backups {
-            declared.backups.insert(name.clone(), backup.clone());
-            section(&mut doc, "backups")
-                .insert(name.as_str(), Item::Table(backup_declaration(backup)));
-        }
+        edit(&mut doc, &mut declared)?;
         let text = doc.to_string();
         // What is written must read back as what was meant, which a Replica
         // or Backup with settings this version doesn't know wouldn't.
@@ -535,6 +595,43 @@ impl ConfigFile {
             source,
         })
     }
+}
+
+/// Adds what `recovered` declares to `doc`, a new file, and to `declared`,
+/// what it declares.
+fn recover(
+    doc: &mut DocumentMut,
+    declared: &mut Declared,
+    recovered: &Declared,
+) -> Result<(), Error> {
+    for (item, replica) in &recovered.replicas {
+        edit_replica(doc, declared, *item, &Change::Add(replica.clone()))?;
+    }
+    for (name, database) in &recovered.databases {
+        declared.databases.insert(name.clone(), database.clone());
+        let mut table = Table::new();
+        table["id"] = value(database.id.to_string());
+        if database.paused {
+            table["paused"] = value(true);
+        }
+        section(doc, "databases").insert(name.as_str(), Item::Table(table));
+    }
+    for (name, backup) in &recovered.backups {
+        declared.backups.insert(name.clone(), backup.clone());
+        section(doc, "backups").insert(name.as_str(), Item::Table(backup_declaration(backup)));
+    }
+    for (name, app) in &recovered.menu.apps {
+        section(doc, "apps").insert(name.as_str(), Item::Table(app_declaration(app)));
+    }
+    if !recovered.menu.links.is_empty() {
+        let mut links = Table::new();
+        for (name, url) in &recovered.menu.links {
+            links.insert(name, value(url.as_str()));
+        }
+        doc.insert("links", Item::Table(links));
+    }
+    declared.menu = recovered.menu.clone();
+    Ok(())
 }
 
 /// Makes `change` to the Replica of `item` in `doc`, and to `declared`,
@@ -752,6 +849,14 @@ fn declaration(replica: &Replica) -> Table {
     if replica.adopt {
         table.insert("adopt", value(true));
     }
+    table
+}
+
+/// How `app` is written to the file.
+fn app_declaration(app: &App) -> Table {
+    let mut table = Table::new();
+    table.insert("port", value(i64::from(u16::from(app.port))));
+    table.insert("local_port", value(i64::from(app.local_port.get())));
     table
 }
 

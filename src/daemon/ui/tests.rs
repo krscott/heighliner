@@ -6,6 +6,7 @@ use tower::ServiceExt;
 use std::sync::Arc;
 
 use super::*;
+use crate::app::AppState;
 use crate::config::{Change, ConfigDb};
 use crate::config_file::Edits;
 use crate::daemon::Daemon;
@@ -109,20 +110,20 @@ async fn home_shows_the_nodes_and_data_the_items() {
 }
 
 #[test]
-fn each_page_is_in_an_app() {
+fn each_page_is_in_a_section() {
     for (path, app) in [
-        ("/", App::Home),
-        ("/items", App::Data),
-        ("/items/x/replicas/n-a", App::Data),
-        ("/conflicts", App::Data),
-        ("/peripherals", App::Peripherals),
-        ("/input", App::Kbm),
-        ("/tv/living-room", App::Tv),
-        ("/tvs", App::Home),
-        ("/inputs", App::Home),
-        ("/nowhere", App::Home),
+        ("/", Section::Home),
+        ("/items", Section::Data),
+        ("/items/x/replicas/n-a", Section::Data),
+        ("/conflicts", Section::Data),
+        ("/peripherals", Section::Peripherals),
+        ("/input", Section::Kbm),
+        ("/tv/living-room", Section::Tv),
+        ("/tvs", Section::Home),
+        ("/inputs", Section::Home),
+        ("/nowhere", Section::Home),
     ] {
-        assert_eq!(App::of(path), app, "{path}");
+        assert_eq!(Section::of(path), app, "{path}");
     }
 }
 
@@ -150,13 +151,13 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         items: Vec::new(),
         backups: Vec::new(),
         databases: Vec::new(),
+        menus: Vec::new(),
         problems: Vec::new(),
     };
     let item = format!("/items/{ITEM}");
     let here = bar::Here {
         port: 7130,
         connected: bar::Connected::new([]),
-        links: vec![],
     };
     let place = Place {
         path: &item,
@@ -173,7 +174,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     // Detail pages keep quick access alongside Back.
     assert!(bar.contains("href=\"/items\" title=\"Back\""), "{bar}");
     assert!(bar.contains("popovertarget=\"apps\""), "{bar}");
-    for app in [App::Kbm, App::Tv] {
+    for app in [Section::Kbm, Section::Tv] {
         assert!(
             bar.contains(&format!("href=\"{}\" title=\"{}\"", app.href(), app.name())),
             "{bar}"
@@ -217,8 +218,14 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
     }
 }
 
+/// The part of `html` with each Node's Apps and links.
+fn node_menus(html: &str) -> &str {
+    let (_, menus) = html.split_once(r#"<div class="node-menus">"#).unwrap();
+    menus.split_once("</div>").unwrap().0
+}
+
 #[tokio::test]
-async fn sidebar_links_follow_the_serving_nodes_config() {
+async fn the_sidebar_follows_the_nodes_config() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(crate::config_file::DEFAULT_NAME);
     std::fs::write(
@@ -226,25 +233,94 @@ async fn sidebar_links_follow_the_serving_nodes_config() {
         r#"[links]
 Jellyfin = "http://media:8096/web/#/home"
 "a & b" = "https://example.org/?a=1&b=2"
+
+[apps.gallery]
+port = 7241
+local_port = 1
 "#,
     )
     .unwrap();
     let daemon = daemon(dir.path()).await;
-    let (_, _, body) = get_page(&daemon, "/").await;
-    let (_, links) = body.split_once("TV Remote</a>").unwrap();
-    let (_, links) = links
-        .split_once(r#"<a href="https://example.org/?a=1&amp;b=2">a &amp; b"#)
-        .unwrap();
-    assert!(links.contains(r#"<a href="http://media:8096/web/#/home">Jellyfin<svg"#));
+    for path in ["/", bar::APP_MENU] {
+        let (_, _, body) = get_page(&daemon, path).await;
+        let menus = node_menus(&body);
+        let entries = [
+            r#"<a href="https://example.org/?a=1&amp;b=2"><span>a &amp; b</span>"#,
+            r#"<span>gallery</span><span class="note">not running</span>"#,
+            r#"<a href="http://media:8096/web/#/home"><span>Jellyfin</span>"#,
+        ]
+        .map(|entry| {
+            menus
+                .find(entry)
+                .unwrap_or_else(|| panic!("{entry}: {menus}"))
+        });
+        assert!(entries.is_sorted(), "{menus}");
+        assert!(menus.contains(":7241/\""), "{menus}");
+    }
 
     std::fs::write(file, "").unwrap();
     daemon.reload().unwrap();
     daemon.reload().unwrap();
     let (_, _, body) = get_page(&daemon, "/").await;
-    assert!(!body.contains("Jellyfin"));
+    assert_eq!(node_menus(&body), "");
 }
 
-fn assert_current_app(html: &str, href: &str, name: &str) {
+#[test]
+fn the_sidebar_groups_apps_by_node() {
+    let app = |name: &str, state| crate::api::AppStatus {
+        name: name.parse().unwrap(),
+        url: Some(format!("https://{name}.example/")),
+        port: 7200.try_into().unwrap(),
+        local_port: 8000.try_into().unwrap(),
+        state,
+    };
+    let menu = |node: &str, live, state| crate::api::MenuStatus {
+        node: crate::model::NodeId::new(format!("n-{node}")).unwrap(),
+        node_name: Some(node.to_owned()),
+        live,
+        apps: vec![app(&format!("on-{node}"), state)],
+        links: Vec::new(),
+    };
+    let error = AppState::Error {
+        message: "port taken".to_owned(),
+    };
+    let status = status_with_menus(vec![
+        menu("desk", true, Some(AppState::Running)),
+        menu("nas", true, Some(error)),
+        menu("away", false, Some(AppState::NotRunning)),
+        menu("old", true, None),
+    ]);
+    let sidebar = bar::sidebar(&status, "/").into_string();
+    let sections: Vec<&str> = node_menus(&sidebar).split_inclusive("</section>").collect();
+    let [desk, nas, away, old] = sections[..] else {
+        panic!("{sidebar}");
+    };
+    assert!(desk.contains("<h3>desk</h3>"), "{desk}");
+    assert!(!desk.contains("note"), "{desk}");
+    assert!(nas.contains(r#"title="port taken""#), "{nas}");
+    assert!(nas.contains(r#"<span class="note">error</span>"#), "{nas}");
+    assert!(
+        away.starts_with("<section data-unreachable>") && away.contains("offline"),
+        "{away}"
+    );
+    // What it last said may no longer be so.
+    assert!(!away.contains("not running"), "{away}");
+    assert!(!old.contains("note"), "{old}");
+}
+
+fn status_with_menus(menus: Vec<crate::api::MenuStatus>) -> Status {
+    Status {
+        node: crate::model::NodeId::new("n-laptop").unwrap(),
+        nodes: Vec::new(),
+        items: Vec::new(),
+        backups: Vec::new(),
+        databases: Vec::new(),
+        menus,
+        problems: Vec::new(),
+    }
+}
+
+fn assert_current_section(html: &str, href: &str, name: &str) {
     let start = format!(r#"<a href="{href}" aria-current="page">"#);
     let link = html
         .split_once(&start)
@@ -256,33 +332,26 @@ fn assert_current_app(html: &str, href: &str, name: &str) {
 }
 
 #[test]
-fn the_sidebar_marks_the_pages_app() {
-    let sidebar = bar::sidebar("/", &[]).into_string();
-    assert_current_app(&sidebar, "/", "Home");
+fn the_sidebar_marks_the_pages_section() {
+    let status = status_with_menus(Vec::new());
+    let sidebar = bar::sidebar(&status, "/").into_string();
+    assert_current_section(&sidebar, "/", "Home");
     assert!(
         sidebar.contains(&format!("data-src=\"{}\"", bar::APP_MENU)),
         "{sidebar}"
     );
-    // Detail pages still mark their app.
-    let sidebar = bar::sidebar(&format!("/items/{ITEM}"), &[]).into_string();
-    assert_current_app(&sidebar, "/items", "Data");
+    // Detail pages still mark their section.
+    let sidebar = bar::sidebar(&status, &format!("/items/{ITEM}")).into_string();
+    assert_current_section(&sidebar, "/items", "Data");
 }
 
 #[test]
 fn the_bar_names_the_peripherals_connected() {
-    let status = Status {
-        node: crate::model::NodeId::new("n-laptop").unwrap(),
-        nodes: Vec::new(),
-        items: Vec::new(),
-        backups: Vec::new(),
-        databases: Vec::new(),
-        problems: Vec::new(),
-    };
+    let status = status_with_menus(Vec::new());
     let render = |connected| {
         let here = bar::Here {
             port: 7130,
             connected,
-            links: vec![],
         };
         let place = Place {
             path: ITEMS,
@@ -466,9 +535,9 @@ async fn item_and_replica_pages_show_their_details() {
     assert_eq!(code, StatusCode::OK);
     assert!(body.contains("<code>/srv/docs</code>"), "{body}");
     assert!(body.contains("two-way"));
-    // A page within an app has the Apps sidebar, marking the app, for a wide
+    // A page within a section has the Apps sidebar, marking the section, for a wide
     // screen to keep open beside it.
-    assert_current_app(&body, "/items", "Data");
+    assert_current_section(&body, "/items", "Data");
     // A wide screen's breadcrumbs, above the content, lead to the pages
     // above it.
     assert!(body.contains(&crumbs(&[(ITEMS, "Data")])), "{body}");
@@ -658,7 +727,7 @@ async fn alerts_say_when_conflicts_cant_be_read() {
 }
 
 #[tokio::test]
-async fn data_problems_are_the_data_apps_alerts() {
+async fn data_problems_are_the_data_sections_alerts() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
     // An Item whose only Replica is a mirror has no sender.
@@ -677,7 +746,7 @@ async fn data_problems_are_the_data_apps_alerts() {
 }
 
 #[test]
-fn problems_count_against_the_app_they_are_about() {
+fn problems_count_against_the_section_they_are_about() {
     let problem = |text: &str, about| crate::api::Problem {
         text: text.to_owned(),
         about,
@@ -688,6 +757,7 @@ fn problems_count_against_the_app_they_are_about() {
         items: Vec::new(),
         backups: Vec::new(),
         databases: Vec::new(),
+        menus: Vec::new(),
         problems: vec![
             problem("config", crate::api::Subject::Fleet),
             problem("item", crate::api::Subject::Item),
@@ -700,14 +770,14 @@ fn problems_count_against_the_app_they_are_about() {
     };
     let alerts: Vec<_> = bar::alerts(&status, &conflicts)
         .into_iter()
-        .map(|alert| (alert.text, alert.app, alert.href))
+        .map(|alert| (alert.text, alert.section, alert.href))
         .collect();
     assert_eq!(
         alerts,
         [
             ("config".to_owned(), None, None),
-            ("item".to_owned(), Some(bar::App::Data), Some(ITEMS)),
-            ("backup".to_owned(), Some(bar::App::Data), Some(BACKUPS)),
+            ("item".to_owned(), Some(Section::Data), Some(ITEMS)),
+            ("backup".to_owned(), Some(Section::Data), Some(BACKUPS)),
         ]
     );
 }
@@ -1326,7 +1396,7 @@ async fn the_tv_remote_opens_with_a_picker_or_says_how_to_declare_a_tv() {
         "{empty}"
     );
     assert!(empty.contains("[tvs.living-room]"), "{empty}");
-    assert_current_app(&empty, "/tv", "TV Remote");
+    assert_current_section(&empty, "/tv", "TV Remote");
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -1666,7 +1736,7 @@ async fn tvs_are_controlled_through_the_api() {
 async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     use crate::syncthing::test_instance::free_port;
     use futures_util::SinkExt;
-    use openssl::{asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509::X509};
+    use openssl::{asn1::Asn1Time, pkey::PKey};
     use tokio::net::TcpStream;
     use tokio_native_tls::{TlsConnector, native_tls};
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
@@ -1699,28 +1769,14 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
         ));
     let _peer = destination.listen().await.unwrap();
     let mut entry = Daemon::open(fake.clone(), dir.path(), port).await.unwrap();
-    let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-    let mut cert = X509::builder().unwrap();
-    cert.set_pubkey(&key).unwrap();
-    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
-        .unwrap();
-    cert.set_version(2).unwrap();
-    let san = openssl::x509::extension::SubjectAlternativeName::new()
-        .dns(&laptop.dns_name)
-        .build(&cert.x509v3_context(None, None))
-        .unwrap();
-    cert.append_extension(san).unwrap();
-    cert.sign(&key, MessageDigest::sha256()).unwrap();
+    let (key, leaf) = crate::daemon::tests::self_signed(&laptop.dns_name);
     let pem = dir.path().join("server.pem");
-    let leaf = cert.build().to_pem().unwrap();
     let wrong_key = PKey::generate_ed25519()
         .unwrap()
         .private_key_to_pem_pkcs8()
         .unwrap();
     let mismatched = [wrong_key, leaf.clone()].concat();
-    let bytes = [key.private_key_to_pem_pkcs8().unwrap(), leaf].concat();
+    let bytes = [key, leaf].concat();
     let now = Asn1Time::days_from_now(0).unwrap();
     let expired = Asn1Time::days_from_now(2).unwrap();
     assert!(https::certificate(&mismatched, &laptop.dns_name, &now).is_err());
@@ -2447,6 +2503,7 @@ fn database_cards_say_how_each_pull_and_conflict_stands() {
         items: Vec::new(),
         backups: Vec::new(),
         databases: Vec::new(),
+        menus: Vec::new(),
         problems: Vec::new(),
     };
     let pull = |source: &str, state| PullStatus {

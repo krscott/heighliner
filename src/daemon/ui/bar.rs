@@ -15,7 +15,8 @@ use super::actions;
 use super::{
     BACKUPS, CONFLICTS, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes, respond, tv,
 };
-use crate::api::{self, Peripherals, Status, Subject};
+use crate::api::{self, AppStatus, MenuStatus, Peripherals, Status, Subject};
+use crate::app::AppState;
 use crate::daemon::api::Api;
 use crate::model::NodeId;
 use crate::tailscale::LocalApi;
@@ -24,7 +25,7 @@ use crate::tailscale::LocalApi;
 /// asking the other Nodes for theirs can take seconds.
 pub(super) const PERIPHERAL_MENU: &str = "/ui/peripheral-menu";
 
-/// The Apps sidebar's contents with each app's alerts counted, fetched
+/// The Apps sidebar's contents with each section's alerts counted, fetched
 /// each time it opens, or, where a wide screen keeps it open, as the page
 /// loads or the screen widens, since reading the Data Conflicts can take
 /// seconds.
@@ -49,9 +50,10 @@ async fn script() -> impl IntoResponse {
     )
 }
 
-/// The UI's apps, in the sidebar's order.
+/// The sections of the UI, in the Apps sidebar's order. They aren't Apps,
+/// which are the Nodes' own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum App {
+pub(super) enum Section {
     Home,
     Data,
     Peripherals,
@@ -59,69 +61,77 @@ pub(super) enum App {
     Tv,
 }
 
-impl App {
-    const ALL: [App; 5] = [App::Home, App::Data, App::Peripherals, App::Kbm, App::Tv];
+impl Section {
+    const ALL: [Section; 5] = [
+        Section::Home,
+        Section::Data,
+        Section::Peripherals,
+        Section::Kbm,
+        Section::Tv,
+    ];
 
     pub(super) fn name(self) -> &'static str {
         match self {
-            App::Home => "Home",
-            App::Data => "Data",
-            App::Peripherals => "Peripherals",
-            App::Kbm => "KB/M",
-            App::Tv => "TV Remote",
+            Section::Home => "Home",
+            Section::Data => "Data",
+            Section::Peripherals => "Peripherals",
+            Section::Kbm => "KB/M",
+            Section::Tv => "TV Remote",
         }
     }
 
     fn icon(self) -> Markup {
         icon(match self {
-            App::Home => &["M3 10l9-7 9 7v11h-7v-7h-4v7H3z"],
-            App::Data => &["M3 5h7l2 3h9v12H3z"],
-            App::Peripherals => BLUETOOTH,
-            App::Kbm => {
+            Section::Home => &["M3 10l9-7 9 7v11h-7v-7h-4v7H3z"],
+            Section::Data => &["M3 5h7l2 3h9v12H3z"],
+            Section::Peripherals => BLUETOOTH,
+            Section::Kbm => {
                 &["M2 5h20v14H2zM6 9h.1m4 0h.1m4 0h.1m4 0h.1M6 12h.1m4 0h.1m4 0h.1m4 0h.1M8 15h8"]
             }
-            App::Tv => &["M2 4h20v13H2zM8 21h8"],
+            Section::Tv => &["M2 4h20v13H2zM8 21h8"],
         })
     }
 
-    /// The app's own page.
+    /// The section's own page.
     pub(super) fn href(self) -> &'static str {
         match self {
-            App::Home => "/",
-            App::Data => ITEMS,
-            App::Peripherals => PERIPHERALS,
-            App::Kbm => input::PAGE,
-            App::Tv => tv::PAGE,
+            Section::Home => "/",
+            Section::Data => ITEMS,
+            Section::Peripherals => PERIPHERALS,
+            Section::Kbm => input::PAGE,
+            Section::Tv => tv::PAGE,
         }
     }
 
-    /// The app whose own page is at `path`, if one's is.
-    pub(super) fn at(path: &str) -> Option<App> {
-        App::ALL.into_iter().find(|app| app.href() == path)
+    /// The section whose own page is at `path`, if one's is.
+    pub(super) fn at(path: &str) -> Option<Section> {
+        Section::ALL
+            .into_iter()
+            .find(|section| section.href() == path)
     }
 
-    /// The app the page at `path` is in.
-    pub(super) fn of(path: &str) -> App {
+    /// The section the page at `path` is in.
+    pub(super) fn of(path: &str) -> Section {
         let within = |root: &str| {
             path.strip_prefix(root)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         };
         if within(ITEMS) || within(CONFLICTS) {
-            App::Data
+            Section::Data
         } else if within(PERIPHERALS) {
-            App::Peripherals
+            Section::Peripherals
         } else if within(input::PAGE) {
-            App::Kbm
+            Section::Kbm
         } else if within(tv::PAGE) {
-            App::Tv
+            Section::Tv
         } else {
-            App::Home
+            Section::Home
         }
     }
 }
 
-/// Where a page is: its path, and the pages above it, from its app's own
-/// page down, which its breadcrumbs lead to. An app's own page has none
+/// Where a page is: its path, and the pages above it, from its section's own
+/// page down, which its breadcrumbs lead to. A section's own page has none
 /// above it; any other's Back leads to the last.
 #[derive(Clone, Debug)]
 pub(super) struct Place<'a> {
@@ -137,7 +147,7 @@ pub(super) struct Crumb {
 }
 
 impl Place<'_> {
-    /// The page Back leads to, unless this is an app's own page.
+    /// The page Back leads to, unless this is a section's own page.
     fn back(&self) -> Option<&Crumb> {
         self.trail.last()
     }
@@ -148,7 +158,6 @@ pub(super) struct Here {
     /// The port its UI is served on, as every Node's is.
     pub port: u16,
     pub connected: Connected,
-    pub links: Vec<(String, String)>,
 }
 
 /// The aliases of the Peripherals connected to this Node, as the bar
@@ -183,25 +192,25 @@ impl Connected {
 }
 
 /// Something that wants the user's attention, shown on Home, and counted
-/// against its app, if it has one, in the Apps sidebar.
+/// against its section, if it has one, in the Apps sidebar.
 pub(super) struct Alert {
-    pub app: Option<App>,
+    pub section: Option<Section>,
     pub text: String,
     pub href: Option<&'static str>,
 }
 
 /// Everything wanting the user's attention on this Node: the Fleet's
-/// problems, each counted against the app it is about, and this Node's
+/// problems, each counted against the section it is about, and this Node's
 /// Data Conflicts.
 pub(super) fn alerts(status: &Status, conflicts: &api::Conflicts) -> Vec<Alert> {
     let problems = status.problems.iter().map(|problem| {
-        let (app, href) = match problem.about {
+        let (section, href) = match problem.about {
             Subject::Fleet => (None, None),
-            Subject::Item => (Some(App::Data), Some(ITEMS)),
-            Subject::Backup => (Some(App::Data), Some(BACKUPS)),
+            Subject::Item => (Some(Section::Data), Some(ITEMS)),
+            Subject::Backup => (Some(Section::Data), Some(BACKUPS)),
         };
         Alert {
-            app,
+            section,
             text: problem.text.clone(),
             href,
         }
@@ -222,7 +231,7 @@ fn conflict_alerts(conflicts: &api::Conflicts) -> Vec<Alert> {
         .into_iter()
         .chain(unreadable)
         .map(|text| Alert {
-            app: Some(App::Data),
+            section: Some(Section::Data),
             text,
             href: Some(CONFLICTS),
         })
@@ -304,8 +313,8 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
                     (icon(BACK)) span.label { "Back" }
                 }
             }
-            // On narrow screens Back takes the logo's place within an app.
-            a.logo.icon-button href=(local(App::Home.href())) title=(App::Home.name()) {
+            // On narrow screens Back takes the logo's place within a section.
+            a.logo.icon-button href=(local(Section::Home.href())) title=(Section::Home.name()) {
                 img src=(local(LOGO)) alt="";
             }
             button.host type="button" popovertarget="nodes" title="Switch Node" {
@@ -326,10 +335,10 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
                 button.icon-button type="button" popovertarget="apps" title="Apps" {
                     (icon(APPS)) span.caption { "Apps" }
                 }
-                @for (app, label) in [(App::Kbm, "KB/M"), (App::Tv, "TV")] {
-                    a.icon-button href=(local(app.href())) title=(app.name())
-                        aria-current=[(App::of(place.path) == app).then_some("page")] {
-                        (app.icon()) span.caption { (label) }
+                @for (section, label) in [(Section::Kbm, "KB/M"), (Section::Tv, "TV")] {
+                    a.icon-button href=(local(section.href())) title=(section.name())
+                        aria-current=[(Section::of(place.path) == section).then_some("page")] {
+                        (section.icon()) span.caption { (label) }
                     }
                 }
                 button #peripherals-button .icon-button.peripherals type="button"
@@ -391,7 +400,7 @@ pub(super) fn bar(status: &Status, here: &Here, place: &Place) -> Markup {
     }
 }
 
-/// The breadcrumbs above the content of a page within an app, which a
+/// The breadcrumbs above the content of a page within a section, which a
 /// wide screen shows in place of the bar's Back.
 pub(super) fn crumbs(place: &Place) -> Markup {
     html! {
@@ -405,48 +414,110 @@ pub(super) fn crumbs(place: &Place) -> Markup {
 
 /// The Apps sidebar of the page at `path`, which Apps opens, or which a
 /// wide screen keeps open beside the page.
-pub(super) fn sidebar(path: &str, links: &[(String, String)]) -> Markup {
+pub(super) fn sidebar(status: &Status, path: &str) -> Markup {
     html! {
         div #apps .menu popover data-src=(local(APP_MENU)) {
             (sheet_heading("apps", "Apps"))
-            (app_menu(Some(App::of(path)), &[], links))
+            (app_menu(status, Some(Section::of(path)), &[]))
         }
     }
 }
 
-/// The apps, `here` marked, each with how many alerts it has.
-fn app_menu(here: Option<App>, alerts: &[Alert], links: &[(String, String)]) -> Markup {
+/// The sections, `here` marked, each with how many alerts it has, then
+/// each Node's Apps and links.
+fn app_menu(status: &Status, here: Option<Section>, alerts: &[Alert]) -> Markup {
     html! {
-        ul {
-            @for app in App::ALL {
-                @let count = alerts.iter().filter(|alert| alert.app == Some(app)).count();
+        ul.sections {
+            @for section in Section::ALL {
+                @let count = alerts.iter().filter(|alert| alert.section == Some(section)).count();
                 @let alerts = match count {
                     0 => None,
-                    1 => Some(format!("{}, 1 alert", app.name())),
-                    count => Some(format!("{}, {count} alerts", app.name())),
+                    1 => Some(format!("{}, 1 alert", section.name())),
+                    count => Some(format!("{}, {count} alerts", section.name())),
                 };
                 li {
-                    a href=(local(app.href())) aria-current=[(Some(app) == here).then_some("page")]
+                    a href=(local(section.href()))
+                        aria-current=[(Some(section) == here).then_some("page")]
                         aria-label=[alerts] {
-                        (app.icon()) (app.name())
+                        (section.icon()) (section.name())
                         @if count > 0 { " " span.badge.warn { (count) } }
                     }
                 }
             }
-            @for (name, url) in links {
-                li { a href=(url) { (name) (icon(EXTERNAL)) } }
+        }
+        div.node-menus { (node_menus(status)) }
+    }
+}
+
+/// Each Node's Apps and links, by name, under the Node's.
+fn node_menus(status: &Status) -> Markup {
+    html! {
+        @for menu in &status.menus {
+            section data-unreachable[!menu.live] {
+                h3 {
+                    (menu.node_name())
+                    @if !menu.live { span.note { "offline" } }
+                }
+                ul {
+                    @for entry in entries(menu) { li { (entry) } }
+                }
             }
         }
     }
 }
 
-/// The sidebar's apps with their alerts counted, marking none: bar.js
-/// takes only the counts.
+/// `menu`'s Apps and links, together in order of their names.
+fn entries(menu: &MenuStatus) -> impl Iterator<Item = Markup> {
+    let apps = menu
+        .apps
+        .iter()
+        .map(|app| (app.name.as_str(), app_entry(app, menu.live)));
+    let links = menu.links.iter().map(|link| {
+        let entry = entry(&link.name, Some(link.url.as_str()), None);
+        (link.name.as_str(), entry)
+    });
+    let mut entries: Vec<_> = apps.chain(links).collect();
+    entries.sort_by_key(|(name, _)| name.to_lowercase());
+    entries.into_iter().map(|(_, entry)| entry)
+}
+
+/// An App's entry. What an unreachable Node last said of it is left out.
+fn app_entry(app: &AppStatus, live: bool) -> Markup {
+    let trouble = match &app.state {
+        _ if !live => None,
+        None | Some(AppState::Running) => None,
+        Some(AppState::NotRunning) => {
+            let why = format!(
+                "Nothing is listening on its localhost port {}",
+                app.local_port
+            );
+            Some(("not running", why))
+        }
+        Some(AppState::Error { message }) => Some(("error", message.clone())),
+    };
+    entry(app.name.as_str(), app.url.as_deref(), trouble)
+}
+
+/// An entry leading out of the UI to `url`, if that is known, with what is
+/// wrong there, briefly and in full.
+fn entry(name: &str, url: Option<&str>, trouble: Option<(&str, String)>) -> Markup {
+    html! {
+        // Without a url, a placeholder for a link.
+        a href=[url] title=[trouble.as_ref().map(|(_, why)| why)] {
+            span { (name) }
+            @if let Some((what, _)) = &trouble { span.note { (what) } }
+            (icon(EXTERNAL))
+        }
+    }
+}
+
+/// The sidebar's contents with their alerts counted, marking no section:
+/// bar.js takes the counts, and the Nodes' Apps and links.
 async fn app_menu_contents<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
     respond(
         StatusCode::OK,
-        app_menu(None, &alerts(&status, &conflicts), &[]),
+        app_menu(&status, None, &alerts(&status, &conflicts)),
     )
 }
 

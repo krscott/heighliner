@@ -381,6 +381,7 @@ fn status_names_flags_replication_and_nodes() {
             ],
         }],
         databases: Vec::new(),
+        menus: Vec::new(),
         problems: vec![crate::api::Problem {
             text: "config file can't be used: line 2\n  | x\n  ^".into(),
             about: crate::api::Subject::Fleet,
@@ -485,6 +486,7 @@ fn status_shows_each_database_its_pulls_and_conflicts() {
         nodes: vec![node("n-b", true, false), node("n-k", false, true)],
         items: Vec::new(),
         backups: Vec::new(),
+        menus: Vec::new(),
         databases: vec![
             database(
                 "notes",
@@ -685,4 +687,71 @@ async fn the_cli_declares_databases_through_the_daemon() {
     );
     assert_eq!(paused(&daemon, &laptop_id), None);
     assert_eq!(paused(&nas, &nas_id), Some(false));
+}
+
+#[test]
+fn apps_are_listed_under_their_nodes() {
+    let app = |name: &str, url: Option<&str>, state| crate::api::AppStatus {
+        name: name.parse().unwrap(),
+        url: url.map(str::to_owned),
+        port: 7241.try_into().unwrap(),
+        local_port: 8000.try_into().unwrap(),
+        state,
+    };
+    let url = Some("https://desk.example:7241/");
+    let error = AppState::Error {
+        message: "port taken".into(),
+    };
+    let menu = |node: &str, live, apps, links| crate::api::MenuStatus {
+        node: NodeId::new(format!("n-{node}")).unwrap(),
+        node_name: Some(node.to_owned()),
+        live,
+        apps,
+        links,
+    };
+    let mut status = Status {
+        node: NodeId::new("n-desk").unwrap(),
+        nodes: Vec::new(),
+        items: Vec::new(),
+        backups: Vec::new(),
+        databases: Vec::new(),
+        menus: Vec::new(),
+        problems: Vec::new(),
+    };
+    assert_eq!(format_apps(&status), "No Node has any Apps.\n");
+    status.menus = vec![
+        menu(
+            "desk",
+            true,
+            vec![
+                app("gallery", url, Some(AppState::Running)),
+                app("notes", url, Some(AppState::NotRunning)),
+                app("stuck", url, Some(error)),
+            ],
+            vec![crate::api::Link {
+                name: "Wiki".into(),
+                url: crate::app::LinkUrl::new("https://wiki.example/").unwrap(),
+            }],
+        ),
+        menu(
+            "nas",
+            false,
+            vec![app("scans", None, Some(AppState::NotRunning))],
+            Vec::new(),
+        ),
+    ];
+    assert_eq!(
+        format_apps(&status),
+        "\
+desk
+  gallery: https://desk.example:7241/ (localhost:8000)
+  notes: https://desk.example:7241/ (localhost:8000)
+    Not running: nothing is listening on localhost:8000
+  stuck: https://desk.example:7241/ (localhost:8000)
+    Error: port taken
+  Wiki: https://wiki.example/ (link)
+nas (offline)
+  scans: address unknown (localhost:8000)
+"
+    );
 }

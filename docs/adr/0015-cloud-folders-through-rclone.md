@@ -40,9 +40,9 @@ the user can open, as it does Syncthing.
   cover.
 - rclone moves a local file out before it downloads the new version, so after
   a sync that didn't finish, heighliner puts back what is missing.
-- If the listings are lost, or the excludes change while syncing fails, the
-  next sync merges both sides: deletions since the last one come undone, and
-  the newer version of a file wins.
+- If the listings are lost, or the excludes change while a local directory
+  can't be read, the next sync merges both sides: deletions since the last one
+  come undone, and the newer version of a file wins.
 - Two Nodes don't know of each other's syncs. If both changed a file and sync
   at the same moment, the last to upload wins, and the other version may be
   left only among the Displaced Versions of the Node that made it.

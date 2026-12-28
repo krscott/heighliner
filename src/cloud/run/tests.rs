@@ -417,6 +417,25 @@ async fn many_files_that_cant_be_copied_hold_up_no_other() {
     }
 }
 
+#[tokio::test]
+async fn deletions_passed_on_before_a_retry_dont_count_twice() {
+    let node = Node::new().await;
+    for n in 0..100 {
+        node.write(&format!("cloud-side/file{n}"), "from the cloud");
+    }
+    assert_synced(&node.sync().await);
+    for n in 0..6 {
+        fs::remove_file(node.path(&format!("here/file{n}"))).unwrap();
+        fs::remove_file(node.path(&format!("cloud-side/file{}", n + 6))).unwrap();
+    }
+    node.write("here/bad", "bad");
+    if !node.lock("here/bad") {
+        return;
+    }
+    assert_eq!(trouble(&node.sync().await).0, TroubleKind::Files);
+    assert_eq!(files(&node.path("cloud-side")).len(), 88);
+}
+
 /// Has rclone copy at `rate` at most.
 async fn limit(node: &Node, rate: &str) {
     let rclone = node.clouds.rclone.as_ref().unwrap();
@@ -632,6 +651,20 @@ async fn excluding_a_directory_that_cant_be_read_ends_the_trouble() {
     assert_synced(&node.sync().await);
     assert_eq!(files_of(&node, "here/new"), "new");
     fs::set_permissions(node.path("here/locked"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn changing_excludes_while_the_cloud_fails_keeps_the_history() {
+    let mut node = Node::new().await;
+    node.fill_cloud();
+    assert_synced(&node.sync().await);
+    fs::rename(node.path("cloud-side"), node.path("offline")).unwrap();
+    fs::remove_file(node.path("here/file1")).unwrap();
+    node.cloud.excludes = vec!["*.tmp".into()];
+    assert_eq!(trouble(&node.sync().await).0, TroubleKind::Failed);
+    fs::rename(node.path("offline"), node.path("cloud-side")).unwrap();
+    assert_synced(&node.sync().await);
+    assert!(!node.path("cloud-side/file1").exists());
 }
 
 #[tokio::test]

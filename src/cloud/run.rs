@@ -553,11 +553,13 @@ impl Clouds {
         if let (Some(excludes), Some(listings)) = (&kept.listed_excludes, listings) {
             // Changes made under other excludes, first.
             let synced = run.sync(excludes, Some(&listings), approved, stop).await;
-            // What the new ones leave out may be why it fails.
-            let go_on = matches!(
-                synced,
-                Ok(_) | Err(Failure::Trouble(TroubleKind::Failed, _))
-            );
+            let go_on = match &synced {
+                Ok(_) => true,
+                // A local directory that can't be read, which the new ones
+                // may well leave out.
+                Err(Failure::Trouble(_, why)) => why.contains("failed to open directory"),
+                Err(Failure::Stopped) => false,
+            };
             if *excludes == cloud.excludes || !go_on {
                 return synced;
             }
@@ -828,7 +830,9 @@ impl Run<'_> {
                 "resync": listings.is_none(),
                 "resyncMode": if listings.is_none() { "newer" } else { "none" },
                 "force": force,
-                "maxDelete": MAX_DELETE,
+                // Both sides are now missing what the first pass deleted
+                // from either.
+                "maxDelete": if pass == 1 { MAX_DELETE } else { 2 * MAX_DELETE },
                 "conflictResolve": "newer",
                 "conflictLoser": "num",
                 "createEmptySrcDirs": true,

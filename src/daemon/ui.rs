@@ -17,7 +17,7 @@ use axum::routing::get;
 use futures_util::{Stream, StreamExt, stream};
 use maud::{DOCTYPE, Markup, html};
 
-use self::bar::{App, Here, Place};
+use self::bar::{Here, Place, Section};
 use super::api::Api;
 use crate::api::{
     self, BackupStatus, DatabaseStatus, DestinationStatus, DocumentConflicts, ItemStatus,
@@ -33,17 +33,17 @@ use crate::model::{Direction, ItemId, ReplicaState, Role};
 use crate::protocol;
 use crate::tailscale::LocalApi;
 
-/// The Data app's own page, of Items.
+/// The Data section's own page, of Items.
 const ITEMS: &str = "/items";
 /// The Data page's Backups.
 const BACKUPS: &str = "/items#backups";
 /// The Data page's Databases.
 const DATABASES: &str = "/items#databases";
 
-/// This Node's Data Conflicts, in the Data app.
+/// This Node's Data Conflicts, in the Data section.
 const CONFLICTS: &str = "/conflicts";
 
-/// The Peripherals app's page.
+/// The Peripherals section's page.
 const PERIPHERALS: &str = "/peripherals";
 
 /// Where pages listen for changes; `ui/live.js` names it too.
@@ -191,14 +191,6 @@ impl<T> Api<T> {
             .and_then(bluetooth::Bluetooth::connected);
         Here {
             port: self.port,
-            links: self
-                .declarations
-                .lock()
-                .unwrap()
-                .declared
-                .as_ref()
-                .map(|declared| declared.links.clone())
-                .unwrap_or_default(),
             connected: connected.map_or_else(bar::Connected::unknown, bar::Connected::new),
         }
     }
@@ -213,12 +205,12 @@ fn place<'a>(status: &Status, path: &'a str) -> Place<'a> {
     Place { path, trail }
 }
 
-/// The paths of the pages above the page at `path`, from its app's own
-/// page down: an app's own page has none, any other page in it has the
-/// app's, and a Replica's also has its Item's.
+/// The paths of the pages above the page at `path`, from its section's own
+/// page down: a section's own page has none, any other page in it has the
+/// section's, and a Replica's also has its Item's.
 fn above(path: &str) -> Vec<String> {
-    let app = App::of(path).href();
-    if path == app {
+    let section = Section::of(path).href();
+    if path == section {
         return Vec::new();
     }
     let item = path
@@ -226,17 +218,17 @@ fn above(path: &str) -> Vec<String> {
         .and_then(|rest| rest.strip_prefix('/'))
         .and_then(|rest| rest.split_once('/'))
         .and_then(|(item, _)| item.parse().ok());
-    [app.to_owned()]
+    [section.to_owned()]
         .into_iter()
         .chain(item.map(item_href))
         .collect()
 }
 
 /// A breadcrumb to the page at `path`, if it is there, named as the
-/// sidebar names an app, or as the page's heading names it.
+/// sidebar names a section, or as the page's heading names it.
 fn crumb(status: &Status, path: &str) -> Option<bar::Crumb> {
-    let label = if let Some(app) = App::at(path) {
-        app.name().to_owned()
+    let label = if let Some(section) = Section::at(path) {
+        section.name().to_owned()
     } else if path == CONFLICTS {
         "Data conflicts".to_owned()
     } else {
@@ -326,7 +318,7 @@ fn any_page(
             body data-kind=(kind.name()) {
                 header { (bar::bar(status, here, &place)) }
                 div.page {
-                    (bar::sidebar(place.path, &here.links))
+                    (bar::sidebar(status, place.path))
                     main {
                         (bar::crumbs(&place))
                         (content)
@@ -964,7 +956,7 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                             details.confirm {
                                 summary.danger { "Forget Node" }
                                 p.note {
-                                    "Remove all this Node's Replicas, Database Declarations and Backups from the Fleet. Local data and snapshots stay. If the Node returns, its configuration applies again."
+                                    "Remove all this Node's Replicas, Database Declarations, Backups, Apps and links from the Fleet. Local data and snapshots stay. If the Node returns, its configuration applies again."
                                 }
                                 form method="post" action=(local(actions::FORGET)) {
                                     input type="hidden" name="node" value=(node.node);
@@ -985,7 +977,7 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     page(status, &api.here(), place, "Fleet", StatusCode::OK, main)
 }
 
-/// The Data app's page: its alerts, the Items, the Backups and this
+/// The Data section's page: its alerts, the Items, the Backups and this
 /// Node's Databases.
 async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
@@ -999,7 +991,7 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     });
     let main = html! {
         h1 { "Data" }
-        @for alert in bar::alerts(status, &conflicts).iter().filter(|alert| alert.app == Some(App::Data)) {
+        @for alert in bar::alerts(status, &conflicts).iter().filter(|alert| alert.section == Some(Section::Data)) {
             p.callout.alert { (bar::alert(alert)) }
         }
         section {

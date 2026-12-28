@@ -15,6 +15,12 @@ let
   syncthingHome = "${stateDir}/syncthing";
   apiKeyFile = "${stateDir}/syncthing-api-key";
   socket = "/run/heighliner/syncthing.sock";
+  # The ports Apps are served on, fixed in the daemon.
+  appPorts = {
+    from = 7200;
+    to = 7299;
+  };
+
   # Syncthing's sync port, which heighliner configures it to listen on.
   syncthingPort = 22000;
 
@@ -87,6 +93,7 @@ let
       cfg.port
       cfg.backups.port
       cfg.https.port
+      "${toString appPorts.from}-${toString appPorts.to}"
     ]
   } }";
   callers = ''
@@ -185,7 +192,8 @@ in
 
     https = {
       enable = lib.mkEnableOption ''
-        the installable HTTPS UI and forwarding to other Fleet Nodes.
+        the installable HTTPS UI, forwarding to other Fleet Nodes, and HTTPS
+        for this Node's Apps, whose addresses it changes.
         Requests a Tailscale certificate at startup, permanently publishing
         this Node's full DNS name in public certificate transparency logs
       '';
@@ -211,11 +219,11 @@ in
         ~/.config/heighliner/config.toml in the user's home. The daemon
         creates the directory at startup if needed, so the home must then
         be writable. If the file is missing, the daemon recovers Replicas,
-        Database Declarations and Backups from saved state and the first
-        pull of other Nodes' records. If it can't restore all Database
-        settings, it leaves the file missing and reports why. The daemon
-        rereads the file when it changes and keeps comments when the web UI
-        or CLI edits Replicas.
+        Database Declarations, Backups, Apps and web links from saved state
+        and the first pull of other Nodes' records. If it can't read its
+        Database Declarations, Apps or links, it leaves the file missing and
+        reports why. The daemon rereads the file when it changes and keeps
+        comments when the web UI or CLI edits it.
 
         It may be a symlink, for example into a checkout of your
         configuration; edits replace what it points to by writing a new file
@@ -305,6 +313,16 @@ in
         message = "services.heighliner.https.port must be distinct from the HTTP, Backup and Syncthing ports.";
       }
       {
+        assertion = lib.all (port: port < appPorts.from || port > appPorts.to) (
+          [
+            cfg.port
+            cfg.backups.port
+          ]
+          ++ lib.optional cfg.https.enable cfg.https.port
+        );
+        message = "services.heighliner's ports must not be from 7200 to 7299, which its Apps are served on.";
+      }
+      {
         assertion = config.services.tailscale.enable;
         message = "services.heighliner needs services.tailscale.enable: Nodes only reach each other over Tailscale.";
       }
@@ -328,12 +346,15 @@ in
     hardware.uinput.enable = lib.mkIf cfg.remoteInput.enable true;
 
     # Reachable only over Tailscale.
-    networking.firewall.interfaces.${interfaceName}.allowedTCPPorts = [
-      cfg.port
-      cfg.backups.port
-      syncthingPort
-    ]
-    ++ lib.optional cfg.https.enable cfg.https.port;
+    networking.firewall.interfaces.${interfaceName} = {
+      allowedTCPPorts = [
+        cfg.port
+        cfg.backups.port
+        syncthingPort
+      ]
+      ++ lib.optional cfg.https.enable cfg.https.port;
+      allowedTCPPortRanges = [ appPorts ];
+    };
 
     # NixOS's nftables firewall replaces all its tables in one step, so a
     # reload never leaves this one out, even when it flushes every table.

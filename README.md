@@ -43,7 +43,8 @@ Heighliner ships as a NixOS module. Add it to each Node's configuration:
 
 Heighliner and Syncthing run as `user`, and only that user's Tailscale devices
 can use them. The module opens heighliner's ports (7130, 7131 for
-[Backups](#backups) and optionally 7132 for HTTPS) and Syncthing's (22000) on `tailscale0` only. See
+[Backups](#backups), 7200 to 7299 for [Apps](#apps) and optionally 7132 for
+HTTPS) and Syncthing's (22000) on `tailscale0` only. See
 [nix/module.nix](nix/module.nix) for the other options, such as
 `retentionDays`.
 
@@ -171,7 +172,7 @@ account, so keep its members.
 
   ```json
   "grants": [
-    { "src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["tcp:7130", "tcp:7131", "tcp:22000"] }
+    { "src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["tcp:7130", "tcp:7131", "tcp:7200-7299", "tcp:22000"] }
   ]
   ```
 
@@ -258,7 +259,8 @@ The selected Node sees the forwarding Node as the caller. Only enable
 HTTPS if you trust the Fleet's Nodes to share one browser origin and
 want clients to use that Node's access to the others. With custom Tailscale
 grants, allow phones TCP 7132 to the HTTPS Node and allow that Node TCP
-7130 to the others. Keep TCP 7130 available from phones too if you want
+7130 to the others. Apps aren't forwarded, so allow phones TCP 7200-7299 to
+every Node. Keep TCP 7130 available from phones too if you want
 direct HTTP access.
 
 On a phone, the bottom bar opens Apps, KB/M, TV Remote, Bluetooth and, when
@@ -266,17 +268,8 @@ available, Audio. Tap a menu's Close button or outside it to dismiss it.
 The top bar switches Nodes and shows the connection. On a wide screen,
 Apps stays open in a sidebar and Bluetooth and Audio move to the top bar.
 
-To add links to other web apps, list them in the serving Node's
-[config file](#config-file). Each Node can point Jellyfin at its own server.
-Links appear alphabetically after TV Remote.
-
-```toml
-[links]
-Jellyfin = "http://media:8096"
-```
-
-Reload the page to see changes. Links open in the same tab. Use an HTTP
-or HTTPS URL reachable from the device running the browser.
+Below heighliner's own pages, Apps lists every Node's [Apps](#apps) and web
+links under the Node's name.
 
 The bar's Audio menu controls the Node serving the page. Choose the default
 output and input, mute either, or set its volume up to 100%. Higher levels set
@@ -376,15 +369,63 @@ oldest confirmation instead. Files that sync replaced or deleted are kept in
 each Replica's `.stversions`, and the other side of each Data Conflict in its
 `.heighliner`, for the Retention Window (30 days by default).
 
+## Apps
+
+An App is a web application on a Node that listens on localhost. Add it by
+name and port, and the Node serves it to your devices and lists it in the
+Apps menu of every Node:
+
+```console
+$ heighliner app add gallery 8000
+https://laptop.tailnet.ts.net:7292/
+$ heighliner app list
+laptop
+  gallery: https://laptop.tailnet.ts.net:7292/ (localhost:8000)
+$ heighliner app remove gallery
+```
+
+Add `--on <node>` to add or remove another Node's. The Node picks a port from
+7200 to 7299 and keeps it until the App is removed, so new Apps need no change
+to the firewall or tailnet policy. It serves them over HTTPS if the Node has
+`services.heighliner.https.enable`, and otherwise over HTTP, so turning that on
+changes their addresses. The App itself
+must speak plain HTTP; WebSockets and streaming work.
+
+Heighliner doesn't start or stop the application. An App nothing listens for
+stays in the menu as "not running". Adding one again with the same port
+changes nothing, so a deploy script can repeat it.
+
+Only your own devices reach an App, and on a Node only heighliner's user, so it
+needs no login. Any account on the App's own Node can still reach it on localhost. Pages of other sites
+can link to it or embed it, but their scripts can't read it, send it writes or
+open WebSockets. Another App counts as another site, so have a frontend proxy
+to its backend rather than adding both. The App gets the hostname the browser
+used, which some servers must be told to accept, such as Vite with
+`server.allowedHosts`. Browsers share cookies between the ports of a hostname,
+so add only applications you trust with each other's. See [ADR
+0014](docs/adr/0014-an-app-on-a-port-of-its-own.md).
+
+For a site heighliner doesn't serve, add a web link to a Node's
+[config file](#config-file):
+
+```toml
+[links]
+Jellyfin = "http://media:8096"
+```
+
+Links and Apps open in the same tab. Use an HTTP or HTTPS URL reachable from
+the device running the browser.
+
 ## Config file
 
-Each Node's Replicas, Databases, [Backups](#backups), TVs and web links are declared in its
-config file, TOML at `services.heighliner.configFile`, by default
-`~/.config/heighliner/config.toml` (`$XDG_CONFIG_HOME/heighliner/config.toml`
-when the daemon runs with that set to an absolute path). It's the source of
-truth for them: the daemon rereads it when it changes, and the CLI and web UI
-edit it, on any Node, by asking the Node that owns the Replica or Database
-Declaration to edit its own file. Edits keep the file's comments and order.
+Each Node's Replicas, Databases, [Backups](#backups), [Apps](#apps), TVs and
+web links are declared in its config file, TOML at
+`services.heighliner.configFile`, by default `~/.config/heighliner/config.toml`
+(`$XDG_CONFIG_HOME/heighliner/config.toml` when the daemon runs with that set
+to an absolute path). It's the source of truth for them: the daemon rereads it
+when it changes, and the CLI and web UI edit it, on any Node, by asking the
+Node that owns the Replica, Database Declaration or App to edit its own file.
+Edits keep the file's comments and order.
 
 ```toml
 [replicas.0f8fad5b-d9cb-469f-a165-70867728950e]  # the Item's ID
@@ -398,6 +439,14 @@ adopt = true             # optional; may start where files already are
 ```
 
 TVs are declared only by hand, each by its name, as `[tvs.den]` above.
+
+`heighliner app add` declares an App:
+
+```toml
+[apps.gallery]
+port = 7292        # where your devices open it, 7200 to 7299
+local_port = 8000  # where it listens on this Node's localhost
+```
 
 Declare a Database with `heighliner db`, the web UI's Data page or by hand.
 Nodes exchange these declarations and remember them while disconnected.
@@ -440,12 +489,13 @@ writes a new file beside its target and renames it over the target, so the
 user heighliner runs as must be able to write both the file and its directory.
 If the file doesn't exist when the daemon starts, the daemon writes it after its
 first pull of the other Nodes' records, from its saved state and what the Nodes
-it reached know of its Replicas, Database Declarations and Backups. If it can't
-restore all Database settings, it leaves the file missing and reports why.
-Until the file is restored, its Replicas and Database Declarations can't be
-edited. A change to the file takes effect once two reads, two seconds apart,
-find it the same, so a file caught halfway through being saved isn't used,
-and an edit from the CLI or web UI is refused while a change is still being
+it reached know of its Replicas, Database Declarations, Backups, Apps and
+links. If it can't read its Database Declarations, Apps or links, it leaves
+the file missing and reports why.
+Until the file is restored, it can't be edited. A change to the file takes
+effect once two reads, two seconds apart, find it the same, so a file caught
+halfway through being saved isn't used, and an edit from the CLI or web UI is
+refused while a change is still being
 read.
 
 ## Backups
@@ -723,15 +773,14 @@ Heighliner tolerates partitions only as far as Tailscale does:
   (see [Tailscale setup](#tailscale-setup)), a DERP relay is.
 - There's no LAN fallback outside Tailscale.
 
-Each Node's Replicas and Database Declarations are edited in its own config
-file, so an edit made from another Node fails while that Node can't be
-reached; edit its file directly instead. A Node's edits reach the others
-when they reconnect.
+What each Node declares is edited in its own config file, so an edit made from
+another Node fails while that Node can't be reached; edit its file directly
+instead. A Node's edits reach the others when they reconnect.
 
 ## Retiring a Node
 
 To stop using Heighliner while keeping the device on Tailscale, remove its
-Replicas, Database Declarations and Backups from its config file. Check that
+Replicas, Database Declarations, Backups, Apps and links from its config file. Check that
 another Node has seen the changes before disabling the service. Disabling
 it alone is reversible.
 An unreachable Node with no remaining declarations disappears from the Fleet

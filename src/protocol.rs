@@ -31,6 +31,7 @@ use tokio::net::TcpStream;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::Refused;
+use crate::app::{AppName, AppState};
 use crate::backup::BackupStates;
 use crate::bluetooth::{Address, Paired};
 use crate::config::{Change, ConfigDb};
@@ -52,13 +53,26 @@ const RECORDS_PATH: &str = "/node/v1/records";
 pub const STATES_PATH: &str = "/node/v1/states";
 
 /// The answer to `GET` [`STATES_PATH`]: the states of the answering Node's
-/// Replicas, as it last read them, and how its part in Backups goes.
+/// Replicas, as it last read them, and how its part in Backups and its
+/// Apps go.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStates {
     pub states: BTreeMap<ItemId, NodeState>,
     /// None from a Node that doesn't run Backups, or that predates them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backups: Option<BackupStates>,
+    /// None from a Node that predates Apps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<NodeApps>,
+}
+
+/// How a Node serves the Apps it declares.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeApps {
+    /// Whether over HTTPS, at its MagicDNS name.
+    pub https: bool,
+    /// Those of the Apps whose states it knows.
+    pub states: BTreeMap<AppName, AppState>,
 }
 
 /// A Replica's state, with the path it was read for, since a Replica added

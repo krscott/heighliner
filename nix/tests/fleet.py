@@ -1,4 +1,5 @@
 import json
+import re
 import shlex
 
 def as_alice(machine, command):
@@ -160,6 +161,41 @@ with subtest("A connection opened while the rule was missing ends once it's back
     alpha.wait_until_succeeds("grep -q HTTP/1.1 /tmp/alice-answer", timeout=10)
     alpha.wait_until_fails("systemctl is-active ask-bob.service", timeout=20)
     alpha.succeed("test -e /tmp/bob-answer && ! test -s /tmp/bob-answer")
+
+with subtest("An App added on one Node opens from another, until it is removed"):
+    # From beta, with no change to either Node's configuration.
+    url = as_alice(beta, "heighliner --on alpha app add gallery 8000").strip()
+    assert re.fullmatch(r"http://100\.64\.0\.\d+:72\d\d/", url), url
+    named = re.sub(r"//[\d.]+:", "//alpha.tailnet:", url)
+    for address in [url, named]:
+        page = beta.wait_until_succeeds(f"runuser -u alice -- curl -sf {address}", timeout=30)
+        assert page == "a gallery", page
+    for machine in [alpha, beta]:
+        for user in ["bob", "root"]:
+            code, _ = machine.execute(f"runuser -u {user} -- curl -s --max-time 10 {url}")
+            assert code == 7, f"{user} opening {url} exited {code}"
+    listed = f"  gallery: {url} (localhost:8000)"
+    alpha.succeed(f"su - alice -c 'heighliner app list' | grep -qxF '{listed}'")
+    beta.wait_until_succeeds(
+        f"su - alice -c 'heighliner app list' | grep -qxF '{listed}'", timeout=30
+    )
+    beta.wait_until_succeeds(
+        f"runuser -u alice -- curl -sf http://beta.tailnet:7130/ | grep -qF 'href=\"{url}\"'", timeout=30
+    )
+    code = beta.succeed(
+        "runuser -u alice -- curl -s -o /dev/null -w '%{http_code}' -X POST"
+        f" -H 'Origin: https://evil.example' {named}"
+    )
+    assert code == "403", code
+
+    alpha.succeed("systemctl stop gallery.service")
+    listed = as_alice(alpha, "heighliner app list")
+    assert "Not running: nothing is listening on localhost:8000" in listed, listed
+    as_alice(alpha, "heighliner app remove gallery")
+    beta.wait_until_fails(f"runuser -u alice -- curl -s {url}", timeout=30)
+    beta.wait_until_succeeds(
+        "su - alice -c 'heighliner app list' | grep -qx 'No Node has any Apps.'", timeout=30
+    )
 
 with subtest("Remote Input sent from another Node reaches the kernel"):
     name = "heighliner Remote Input"

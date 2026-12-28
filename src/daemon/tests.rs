@@ -40,6 +40,28 @@ fn tailnet(me: &str, others: &[&str]) -> Fake {
     fake
 }
 
+/// The key and certificate, each as PEM, of a server named `dns` that vouches
+/// for itself.
+pub(super) fn self_signed(dns: &str) -> (Vec<u8>, Vec<u8>) {
+    use openssl::{asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509::X509};
+    let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+    let mut cert = X509::builder().unwrap();
+    cert.set_pubkey(&key).unwrap();
+    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+        .unwrap();
+    cert.set_version(2).unwrap();
+    let san = openssl::x509::extension::SubjectAlternativeName::new()
+        .dns(dns)
+        .build(&cert.x509v3_context(None, None))
+        .unwrap();
+    cert.append_extension(san).unwrap();
+    cert.sign(&key, MessageDigest::sha256()).unwrap();
+    let key = key.private_key_to_pem_pkcs8().unwrap();
+    (key, cert.build().to_pem().unwrap())
+}
+
 /// Reopens a dropped daemon's state without creating a missing config file.
 /// Retry briefly because a child forked by another test can hold the
 /// directory's lock until it execs.
@@ -198,7 +220,10 @@ async fn addresses_this_machine_lacks_are_skipped() {
     // TEST-NET-1: never configured on a machine.
     me.ips.push("192.0.2.1".parse().unwrap());
     let daemon = Daemon::open(Fake::new(me), dir.path(), port).await.unwrap();
-    assert_eq!(daemon.listen().await.unwrap().len(), 1);
+    let _servers = daemon.listen().await.unwrap();
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let nowhere = Daemon::open(Fake::new(device("x", OWNER, "192.0.2.1")), dir.path(), port)
@@ -1580,6 +1605,7 @@ fn backups_show_how_they_went_and_their_problems() {
     };
     let mut remote = Remote::default();
     let nas_states = protocol::NodeStates {
+        apps: None,
         states: BTreeMap::new(),
         backups: Some(BackupStates {
             retention: BTreeMap::from([(
@@ -1600,6 +1626,7 @@ fn backups_show_how_they_went_and_their_problems() {
         .insert(old.clone(), (at, protocol::NodeStates::default()));
     // A Node that is off, whose snapshot was recent when it was last read.
     let away_states = protocol::NodeStates {
+        apps: None,
         states: BTreeMap::new(),
         backups: Some(BackupStates {
             runs: BTreeMap::from([(

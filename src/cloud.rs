@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::hlc::Timestamp;
 use crate::model::{AbsPath, InvalidValue};
 
+mod listings;
 pub mod login;
 pub mod rclone;
 pub mod run;
@@ -272,7 +273,7 @@ pub enum TroubleKind {
     Login,
     /// Syncing would delete so much that it waits to be told to.
     Approval,
-    /// Some files can't be copied. The rest are in sync.
+    /// Some files can't be synced. The rest are in sync.
     Files,
     /// Anything else, such as being offline.
     Failed,

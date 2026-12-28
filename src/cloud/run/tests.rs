@@ -614,6 +614,27 @@ async fn excluding_a_file_deletes_it_nowhere() {
 }
 
 #[tokio::test]
+async fn excluding_a_directory_that_cant_be_read_ends_the_trouble() {
+    let mut node = Node::new().await;
+    node.fill_cloud();
+    assert_synced(&node.sync().await);
+    fs::create_dir(node.path("here/locked")).unwrap();
+    node.lock("here/locked");
+    if fs::read_dir(node.path("here/locked")).is_ok() {
+        return;
+    }
+    let state = node.sync().await;
+    let (kind, message) = trouble(&state);
+    assert_eq!(kind, TroubleKind::Failed);
+    assert!(message.contains("locked"), "{message}");
+    node.cloud.excludes = vec!["/locked/**".into()];
+    node.write("cloud-side/new", "new");
+    assert_synced(&node.sync().await);
+    assert_eq!(files_of(&node, "here/new"), "new");
+    fs::set_permissions(node.path("here/locked"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
 async fn lost_listings_copy_what_either_side_lacks() {
     let node = Node::new().await;
     node.fill_cloud();

@@ -814,7 +814,7 @@ fn cloud_folders_say_how_they_go() {
   gdrive on nas: never synced
     Google Drive and /home/alice/gdrive
     Not syncing: nobody has logged in to Google Drive on this Node
-      heighliner cloud login gdrive
+      run on nas: heighliner cloud login gdrive
 "
     );
     assert!(format_status(&status).contains("Cloud Folders:\n  gdrive on desk"));

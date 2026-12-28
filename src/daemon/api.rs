@@ -592,7 +592,7 @@ impl<T: LocalApi + Clone> Api<T> {
             &devices,
             Timestamp::now(),
         );
-        let mine = self.clouds.as_ref().map(|clouds| clouds.states());
+        let mine = self.cloud_states(&config, &me);
         let (clouds, cloud_problems) =
             super::clouds::status(&config, &me, mine, &remote, name_of, Timestamp::now());
         let (databases, couchdb_problem) = match &self.database_health {
@@ -1655,7 +1655,10 @@ async fn node_database_edit<T: LocalApi + Clone>(
 async fn node_states<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Json<NodeStates> {
     let backups = api.backups.as_ref().map(|backups| backups.states());
     let apps = Some(api.own_apps());
-    let clouds = api.clouds.as_ref().map(|clouds| clouds.states());
+    let clouds = {
+        let db = api.db.lock().unwrap();
+        api.cloud_states(&db.config(), db.node())
+    };
     let replicas = api.replicas.lock().unwrap();
     let states = replicas
         .states

@@ -461,13 +461,16 @@ empty, it gets the directory's files instead. After that:
 - Files that syncing replaces or deletes in the directory are kept under
   `/var/lib/heighliner/cloud` for the Retention Window. Those it deletes in the
   cloud go to the service's trash; a service without one deletes them for good.
-- A sync that would delete more than 10% of either side's files, or replace
-  all of them, does nothing until you approve it with
-  `heighliner cloud sync gdrive --approve`. Nor does it sync a directory that
-  is missing or empty, as when its disk isn't mounted.
+- A sync that would delete more than 10% of either side's files does nothing
+  until you approve it with `heighliner cloud sync gdrive --approve`. Nor does
+  anything sync while either side is missing or suddenly empty, as when a disk
+  isn't mounted; to go on, put any file in it.
+- A file that can't be copied, such as one without read permission, is left out
+  and reported, and the rest syncs.
 - Google Docs, Sheets and Slides aren't files, so they aren't synced, or in a
   Backup of the directory. The Data page says how many there are. A directory
-  deleted locally comes back empty if the cloud's has any.
+  deleted locally comes back empty if the cloud's has any. Drive shortcuts and
+  local symlinks aren't synced either.
 
 Declare it on as many Nodes as you like; each syncs with the cloud by itself.
 Its directory can't overlap an Item's Replica. To keep history, name the

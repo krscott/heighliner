@@ -100,8 +100,8 @@ enum Command {
         /// receives other Nodes'.
         #[arg(long)]
         backup_password_file: Option<PathBuf>,
-        /// The API socket of an rclone, run with `rclone rcd`, that syncs
-        /// this Node's Cloud Folders. Without it, none are synced.
+        /// The API socket of an rclone, run with `rclone rcd
+        /// --use-json-log`, that syncs this Node's Cloud Folders. Without it, none are synced.
         #[arg(long)]
         rclone_socket: Option<PathBuf>,
     },
@@ -309,8 +309,7 @@ enum CloudCommand {
     /// Sync a Cloud Folder now rather than when it is next due.
     Sync {
         name: CloudName,
-        /// Go on with a sync that stopped since it would delete or replace
-        /// many files.
+        /// Go on with a sync that stopped since it would delete many files.
         #[arg(long)]
         approve: bool,
     },

@@ -849,7 +849,8 @@ fn a_cloud_folders_card_says_what_it_needs() {
 
     // It can't be synced while paused, or from another Node's page.
     shown.cloud.paused = true;
-    assert!(!render(&shown).contains("Sync now"));
+    let paused = render(&shown);
+    assert!(!paused.contains("Sync now") && !paused.contains(command));
     let elsewhere = render(&cloud("nas", Default::default()));
     assert!(!elsewhere.contains("Sync now"), "{elsewhere}");
     assert!(elsewhere.contains("hasn't been reached"), "{elsewhere}");
@@ -880,11 +881,19 @@ async fn only_a_declared_cloud_folder_can_be_synced_from_the_page() {
         .lock()
         .unwrap()
         .declare(Timestamp::now(), &declared);
+    // This Node isn't set up to, though, so the page doesn't offer it.
+    let (code, _, body) = post_form(&daemon, path, "", OURS).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    let (_, _, body) = get_page(&daemon, ITEMS).await;
+    assert!(body.contains("<section id=\"clouds\">"), "{body}");
+    assert!(body.contains("isn't set up to sync"), "{body}");
+    assert!(!body.contains("Sync gdrive now"), "{body}");
+
+    let socket = Some(dir.path().join("rc.sock"));
+    let daemon = daemon.with_clouds(dir.path(), socket).unwrap();
     let (code, to, body) = post_form(&daemon, path, "", OURS).await;
     assert_eq!(code, StatusCode::SEE_OTHER, "{body}");
     assert_eq!(to.as_deref(), Some(CLOUDS));
-    let (_, _, body) = get_page(&daemon, ITEMS).await;
-    assert!(body.contains("<section id=\"clouds\">"), "{body}");
 }
 
 /// Posts `form` to `path` from `origin`, if any, as a browser would, and

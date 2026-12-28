@@ -14,7 +14,7 @@ use super::api::{Answer, Api, Refusal, rejected};
 use crate::api::{CloudStatus, SyncCloud};
 use crate::cloud::login::Options;
 use crate::cloud::run::{Ask, Clouds};
-use crate::cloud::{CloudFolder, CloudName, CloudStates, TroubleKind, remedy};
+use crate::cloud::{CloudFolder, CloudName, CloudStates, Remedy, TroubleKind, remedy};
 use crate::config::Config;
 use crate::hlc::Timestamp;
 use crate::model::NodeId;
@@ -77,15 +77,12 @@ pub(super) fn status(
             .problem(shown.read_at.unwrap_or(now))
             .filter(|_| !cloud.paused)
         {
-            let mut text = format!(
-                "cloud folder {name} on {node} isn't syncing: {}",
-                trouble.message
-            );
-            if let Some(command) = remedy(trouble.kind, name) {
-                let lead = match trouble.kind {
-                    TroubleKind::Approval => "if that's right, run",
-                    _ => "run",
-                };
+            let what = match trouble.kind {
+                TroubleKind::Files => "",
+                _ => "isn't syncing: ",
+            };
+            let mut text = format!("cloud folder {name} on {node} {what}{}", trouble.message);
+            if let Some(Remedy { lead, command }) = remedy(trouble.kind, name) {
                 text.push_str(&format!("; {lead} `{command}` on {node}"));
             }
             problems.push(text);
@@ -136,7 +133,7 @@ async fn login<T: LocalApi + Clone>(
 
 impl<T> Api<T> {
     /// Has one of this Node's Cloud Folders synced now, and if `approve`,
-    /// however much that deletes or changes.
+    /// however much that deletes.
     pub(super) fn sync_cloud(&self, name: &CloudName, approve: bool) -> Result<(), Refusal> {
         let (clouds, cloud) = self.own_cloud(name)?;
         if cloud.paused {
@@ -145,8 +142,17 @@ impl<T> Api<T> {
                 format!("{name} is paused in this Node's config file"),
             ));
         }
-        clouds.ask(name, if approve { Ask::Approve } else { Ask::Sync });
-        Ok(())
+        let ask = if approve { Ask::Approve } else { Ask::Sync };
+        clouds
+            .ask(name, ask)
+            .map_err(|error| Refusal(StatusCode::CONFLICT, error))
+    }
+
+    /// How the Cloud Folders of this Node, `me`, go.
+    pub(super) fn cloud_states(&self, config: &Config, me: &NodeId) -> Option<CloudStates> {
+        let clouds = self.clouds.as_ref()?;
+        let declared = config.clouds.get(me);
+        Some(declared.map_or_else(CloudStates::new, |declared| clouds.states(declared)))
     }
 
     fn own_cloud(&self, name: &CloudName) -> Result<(&Clouds, CloudFolder), Refusal> {

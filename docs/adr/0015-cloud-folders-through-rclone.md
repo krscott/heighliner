@@ -32,8 +32,14 @@ the user can open, as it does Syncthing.
   only way back for what syncing deletes there; what it replaces or deletes
   locally is kept for the Retention Window.
 - Google's own documents aren't files, so they aren't synced, only counted.
-- bisync is told nothing of a sync that failed part way but its listings,
-  which heighliner puts back so that the next sync picks up from them. This
-  relies on their file names, which tests with a real rclone cover.
+- One file that bisync can't copy fails its whole run, so heighliner puts back
+  the listings it compares with and runs it again without that file, which it
+  reports. This relies on the listings' file names, which tests with a real
+  rclone cover.
+- If the listings are lost, the next sync merges both sides: deletions since
+  the last one come undone, and the newer version of a file wins.
+- Two Nodes don't know of each other's syncs. If both changed a file and sync
+  at the same moment, the last to upload wins, and the other version may be
+  left only among the Displaced Versions of the Node that made it.
 - Only Google Drive is tried. Another service may lack modification times,
   hashes or a trash, on which bisync and the user rely.

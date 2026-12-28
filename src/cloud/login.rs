@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use tokio::signal::unix::{SignalKind, signal};
 
 use super::{CloudFolder, CloudName};
 
@@ -17,8 +19,12 @@ pub type Options = BTreeMap<String, String>;
 /// `ask_all`, it asks for every option the service has, as those without a
 /// browser login need.
 pub fn login(name: &CloudName, cloud: &CloudFolder, ask_all: bool) -> Result<Options, String> {
+    // Ctrl-C ends rclone, which leaves this to clean up.
+    let _interrupts = signal(SignalKind::interrupt())
+        .map_err(|error| format!("can't handle signals: {error}"))?;
     // Holds the login until the daemon has it, for this user alone.
-    let dir = std::env::temp_dir().join(format!("heighliner-login-{}", std::process::id()));
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let dir = dir.join(format!("heighliner-login-{}", std::process::id()));
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)
@@ -73,12 +79,12 @@ fn login_in(
         command
     };
     let failed = |error: std::io::Error| format!("can't run rclone: {error}");
-    let mut update = rclone(&["config", "update", name.as_str()]);
+    // It would print the login it made, secrets included.
+    let mut update = rclone(&["config", "update", name.as_str(), "--no-output"]);
     if ask_all {
         update.arg("--all");
     } else {
-        // It prints the login it made, secrets included.
-        update.stdin(Stdio::null()).stdout(Stdio::null());
+        update.stdin(Stdio::null());
     }
     let status = update.status().map_err(failed)?;
     if !status.success() {

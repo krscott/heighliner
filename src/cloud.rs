@@ -193,7 +193,7 @@ impl CloudFolder {
     pub fn check(&self) -> Result<(), String> {
         let folder = &self.folder;
         if !folder.is_empty()
-            && (folder.contains(char::is_control)
+            && (folder.contains(|c: char| c.is_control() || c == '"')
                 || folder
                     .split('/')
                     .any(|part| part.is_empty() || part == "." || part == ".."))
@@ -236,6 +236,13 @@ impl NodeClouds {
             cloud
                 .check()
                 .map_err(|error| format!("clouds.{name}.{error}"))?;
+            // bisync names files after all three, to which it adds a few
+            // characters of its own.
+            if name.as_str().len() + cloud.folder.len() + cloud.path.as_str().len() > 220 {
+                return Err(format!(
+                    "clouds.{name}: its name, folder and path are too long together; they may have 220 characters"
+                ));
+            }
             if let Some((other, _)) = seen.iter().find(|(_, path)| path.overlaps(&cloud.path)) {
                 return Err(format!("clouds.{name}.path: overlaps clouds.{other}'s"));
             }
@@ -245,7 +252,7 @@ impl NodeClouds {
     }
 }
 
-/// Why a Cloud Folder's latest sync didn't finish.
+/// What was wrong with a Cloud Folder's latest sync.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trouble {
     pub kind: TroubleKind,
@@ -263,8 +270,10 @@ pub enum TroubleKind {
     /// Nobody has logged in to the service on its Node, or the login no
     /// longer works.
     Login,
-    /// Syncing would delete or change so much that it waits to be told to.
+    /// Syncing would delete so much that it waits to be told to.
     Approval,
+    /// Some files can't be copied. The rest are in sync.
+    Files,
     /// Anything else, such as being offline.
     Failed,
 }
@@ -304,21 +313,32 @@ impl CloudState {
     /// What needs the user, if anything, at `now`.
     pub fn problem(&self, now: Timestamp) -> Option<&Trouble> {
         self.trouble.as_ref().filter(|trouble| {
-            trouble.kind != TroubleKind::Failed
+            !matches!(trouble.kind, TroubleKind::Failed | TroubleKind::Files)
                 || self.synced_at.is_none()
                 || now >= trouble.since.saturating_add(FAILING_GRACE)
         })
     }
 }
 
-/// The command, run on the Cloud Folder's Node, that ends trouble of
-/// `kind` with `name`, if one does.
-pub fn remedy(kind: TroubleKind, name: &CloudName) -> Option<String> {
-    match kind {
-        TroubleKind::Login => Some(format!("heighliner cloud login {name}")),
-        TroubleKind::Approval => Some(format!("heighliner cloud sync {name} --approve")),
-        TroubleKind::Disabled | TroubleKind::Failed => None,
-    }
+/// What ends trouble with a Cloud Folder: a command to run on its Node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remedy {
+    /// What introduces the command.
+    pub lead: &'static str,
+    pub command: String,
+}
+
+/// What ends trouble of `kind` with `name`, if a command does.
+pub fn remedy(kind: TroubleKind, name: &CloudName) -> Option<Remedy> {
+    let (lead, command) = match kind {
+        TroubleKind::Login => ("run", format!("heighliner cloud login {name}")),
+        TroubleKind::Approval => (
+            "if that's right, run",
+            format!("heighliner cloud sync {name} --approve"),
+        ),
+        TroubleKind::Disabled | TroubleKind::Files | TroubleKind::Failed => return None,
+    };
+    Some(Remedy { lead, command })
 }
 
 /// What each of a Node's Cloud Folders does, by name.

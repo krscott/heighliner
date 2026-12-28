@@ -1,5 +1,6 @@
 //! A client for rclone's remote control API on its unix socket.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -22,6 +23,9 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_EVERY: Duration = Duration::from_millis(100);
 
+/// How long stopped jobs may take to end.
+const STOP_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How soon a job is first checked, and how long the wait between checks
 /// grows to.
 const FIRST_CHECK: Duration = Duration::from_millis(50);
@@ -33,7 +37,11 @@ pub enum Error {
     /// rclone can't be asked.
     Unreachable(String),
     /// rclone did what it was asked, and this went wrong.
-    Rclone(String),
+    Rclone {
+        message: String,
+        /// The files it couldn't copy, and why.
+        files: BTreeMap<String, String>,
+    },
     /// The job was stopped, as asked.
     Stopped,
 }
@@ -45,7 +53,7 @@ impl fmt::Display for Error {
                 f,
                 "can't reach rclone: {error}; is heighliner-rclone.service running?"
             ),
-            Self::Rclone(error) => f.write_str(error),
+            Self::Rclone { message, .. } => f.write_str(message),
             Self::Stopped => f.write_str("stopped"),
         }
     }
@@ -92,7 +100,10 @@ impl Client {
             return Ok(answer);
         }
         let error = answer["error"].as_str().unwrap_or("it gave no reason");
-        Err(Error::Rclone(error.to_owned()))
+        Err(Error::Rclone {
+            message: error.to_owned(),
+            files: BTreeMap::new(),
+        })
     }
 
     async fn connect(&self) -> Result<UnixStream, Error> {
@@ -143,17 +154,48 @@ impl Client {
             if job["success"] == true {
                 return Ok(job["output"].clone());
             }
-            return Err(Error::Rclone(failure(&job)));
+            return Err(Error::Rclone {
+                message: failure(&job),
+                files: self.uncopied(&id).await?,
+            });
         }
     }
 
-    /// Stops every job, such as those a daemon that stopped left behind.
+    /// The files that the job `id` couldn't copy, and why.
+    async fn uncopied(&self, id: &Value) -> Result<BTreeMap<String, String>, Error> {
+        let group = json!({ "group": format!("job/{}", id["jobid"]) });
+        let copied = self.call("core/transferred", &group).await?;
+        let files = copied["transferred"].as_array().into_iter().flatten();
+        let failed = files.filter_map(|file| {
+            let error = file["error"].as_str().filter(|error| !error.is_empty())?;
+            Some((file["name"].as_str()?.to_owned(), error.to_owned()))
+        });
+        Ok(failed.collect())
+    }
+
+    /// Stops every job, such as those a daemon that stopped left behind, and
+    /// returns once they have ended.
     pub async fn stop_all(&self) -> Result<(), Error> {
-        let jobs = self.call("job/list", &json!({})).await?;
-        for id in jobs["runningIds"].as_array().into_iter().flatten() {
-            self.call("job/stop", &json!({ "jobid": id })).await?;
+        let give_up = Instant::now() + STOP_TIMEOUT;
+        loop {
+            let jobs = self.call("job/list", &json!({})).await?;
+            // This call is a job too.
+            let running = jobs["runningIds"].as_array().cloned().unwrap_or_default();
+            if running.len() <= 1 {
+                return Ok(());
+            }
+            if Instant::now() >= give_up {
+                return Err(Error::Unreachable("an earlier sync doesn't stop".into()));
+            }
+            for id in running {
+                // One may have ended meanwhile.
+                match self.call("job/stop", &json!({ "jobid": id })).await {
+                    Ok(_) | Err(Error::Rclone { .. }) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            tokio::time::sleep(CONNECT_EVERY).await;
         }
-        Ok(())
     }
 }
 
@@ -187,7 +229,9 @@ fn failure(job: &Value) -> String {
             reasons.push(reason);
         }
     }
-    if reasons.is_empty() || (error != "bisync aborted" && !log.contains(error)) {
+    if reasons.is_empty()
+        || (error != "bisync aborted" && !reasons.iter().any(|reason| reason.contains(error)))
+    {
         reasons.insert(0, error.to_owned());
     }
     reasons.join("; ")

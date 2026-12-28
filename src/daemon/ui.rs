@@ -25,7 +25,7 @@ use crate::api::{
     ReplicaStatus, Replication, Status,
 };
 use crate::bluetooth;
-use crate::cloud::TroubleKind;
+use crate::cloud::{Remedy, TroubleKind, remedy};
 use crate::config::Config;
 use crate::database::{DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
@@ -603,7 +603,9 @@ fn cloud_card(now: Timestamp, status: &Status, shown: &CloudStatus) -> Markup {
     let trouble = shown
         .state
         .as_ref()
-        .and_then(|state| state.trouble.as_ref());
+        .and_then(|state| state.trouble.as_ref())
+        .filter(|_| !cloud.paused);
+    let set_up = trouble.is_none_or(|trouble| trouble.kind != TroubleKind::Disabled);
     html! {
         li.card {
             p.title {
@@ -620,6 +622,7 @@ fn cloud_card(now: Timestamp, status: &Status, shown: &CloudStatus) -> Markup {
                     @match trouble.kind {
                         TroubleKind::Login => span.badge.bad { "not logged in" },
                         TroubleKind::Approval => span.badge.warn { "waiting for you" },
+                        TroubleKind::Files => span.badge.warn { "some files not synced" },
                         TroubleKind::Disabled | TroubleKind::Failed => span.badge.bad { "not syncing" },
                     }
                 } @else if shown.state.as_ref().is_some_and(|state| state.synced_at.is_some()) {
@@ -633,8 +636,8 @@ fn cloud_card(now: Timestamp, status: &Status, shown: &CloudStatus) -> Markup {
             }
             @if let Some(trouble) = trouble {
                 p.note { (trouble.message) }
-                @if let Some(command) = crate::cloud::remedy(trouble.kind, name) {
-                    p.note { (remedy_lead(trouble.kind)) " " code { (command) } " on " (shown.node_name()) }
+                @if let Some(Remedy { lead, command }) = remedy(trouble.kind, name) {
+                    p.note { "To go on, " (lead) " " code { (command) } " on " (shown.node_name()) }
                 }
             }
             @if let Some(state) = &shown.state {
@@ -670,7 +673,7 @@ fn cloud_card(now: Timestamp, status: &Status, shown: &CloudStatus) -> Markup {
             } @else if shown.state.is_none() && !shown.departed {
                 p.stale { "Its Node hasn't said how it goes" }
             }
-            @if here && !cloud.paused && syncing.is_none() {
+            @if here && set_up && !cloud.paused && syncing.is_none() {
                 div.actions {
                     form.inline method="post" action=(local(actions::sync_cloud(name))) {
                         button aria-label=(format!("Sync {name} now")) { "Sync now" }
@@ -678,14 +681,6 @@ fn cloud_card(now: Timestamp, status: &Status, shown: &CloudStatus) -> Markup {
                 }
             }
         }
-    }
-}
-
-/// What introduces the command that remedies `kind`.
-fn remedy_lead(kind: TroubleKind) -> &'static str {
-    match kind {
-        TroubleKind::Approval => "If that's right, run",
-        _ => "Run",
     }
 }
 

@@ -113,7 +113,30 @@ impl Node {
             .clouds
             .try_sync(rclone, &name, &self.cloud, &mut stopped);
         tokio::time::timeout(TIMEOUT, run).await.expect("it ends");
-        self.clouds.states().remove(&name).unwrap()
+        self.state()
+    }
+
+    fn declared(&self) -> NodeClouds {
+        declaring(&[(name(), self.cloud.clone())])
+    }
+
+    fn state(&self) -> CloudState {
+        self.clouds
+            .states(&self.declared())
+            .remove(&name())
+            .unwrap()
+    }
+
+    /// Makes the file at `path` unreadable, or returns false, as root reads
+    /// anything.
+    fn lock(&self, path: &str) -> bool {
+        let path = self.path(path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o0)).unwrap();
+        fs::read(&path).is_err()
+    }
+
+    fn unlock(&self, path: &str) {
+        fs::set_permissions(self.path(path), fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     #[track_caller]
@@ -252,7 +275,7 @@ async fn deleting_many_files_waits_for_approval() {
         );
         assert_eq!(files(&node.path("cloud-side")).len(), 30);
     }
-    node.clouds.ask(&name(), Ask::Approve);
+    node.clouds.ask(&name(), Ask::Approve).unwrap();
     assert_synced(&node.sync().await);
     assert_eq!(files(&node.path("cloud-side")).len(), 20);
 
@@ -272,7 +295,7 @@ async fn a_missing_directory_deletes_nothing_in_the_cloud() {
     node.fill_cloud();
     assert_synced(&node.sync().await);
     fs::rename(node.path("here"), node.path("elsewhere")).unwrap();
-    node.clouds.ask(&name(), Ask::Approve);
+    node.clouds.ask(&name(), Ask::Approve).unwrap();
     let state = node.sync().await;
     assert!(trouble(&state).1.contains("is missing or empty"));
     fs::create_dir(node.path("here")).unwrap();
@@ -285,29 +308,122 @@ async fn a_missing_directory_deletes_nothing_in_the_cloud() {
 }
 
 #[tokio::test]
-async fn a_file_that_cant_be_read_holds_up_no_other() {
+async fn a_file_that_cant_be_copied_holds_up_no_other() {
     let node = Node::new().await;
     node.fill_cloud();
     assert_synced(&node.sync().await);
-    node.write("here/secret", "secret");
-    let secret = node.path("here/secret");
-    fs::set_permissions(&secret, fs::Permissions::from_mode(0o0)).unwrap();
-    if fs::read(&secret).is_ok() {
-        return; // root reads anything
+    let bad = "here/a [b] {c} * d?.txt";
+    node.write(bad, "secret");
+    if !node.lock(bad) {
+        return;
     }
-    node.write("here/new", "new");
     fs::remove_file(node.path("cloud-side/file2")).unwrap();
-    for _ in 0..2 {
+    for text in ["1", "22", "333"] {
+        node.write("here/mine", text);
+        node.write("cloud-side/file3", text);
         let state = node.sync().await;
-        assert!(trouble(&state).1.contains("permission denied"), "{state:?}");
-        assert!(node.path("cloud-side/new").exists());
-        // It still knows a deleted file from a new one.
-        assert!(!node.path("cloud-side/file2").exists());
+        let (kind, message) = trouble(&state);
+        assert_eq!(kind, TroubleKind::Files);
+        assert!(message.contains("d?.txt"), "{message}");
+        assert!(message.contains("permission denied"), "{message}");
+        assert!(state.synced_at.is_some());
+        assert_eq!(state.conflicts, 0);
+        assert_eq!(files(&node.path("cloud-side"))["mine"], text);
+        assert_eq!(fs::read_to_string(node.path("here/file3")).unwrap(), text);
+        assert!(!node.path("here/file2").exists());
     }
-    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    node.unlock(bad);
     assert_synced(&node.sync().await);
     node.assert_same();
-    assert!(!node.path("here/file2").exists());
+}
+
+#[tokio::test]
+async fn a_first_sync_that_cant_copy_a_file_moves_no_later_edit_aside() {
+    let node = Node::new().await;
+    node.fill_cloud();
+    node.write("cloud-side/secret", "secret");
+    if !node.lock("cloud-side/secret") {
+        return;
+    }
+    assert_eq!(trouble(&node.sync().await).0, TroubleKind::Files);
+    node.write("here/file0", "edited here");
+    assert_eq!(trouble(&node.sync().await).0, TroubleKind::Files);
+    assert_eq!(files_of(&node, "cloud-side/file0"), "edited here");
+    assert_eq!(node.displaced(), BTreeSet::new());
+    node.unlock("cloud-side/secret");
+    assert_synced(&node.sync().await);
+    node.assert_same();
+}
+
+#[tokio::test]
+async fn a_first_sync_keeps_what_it_cant_read() {
+    let node = Node::new().await;
+    node.fill_cloud();
+    node.write("here/file0", "from the ....");
+    if !node.lock("here/file0") {
+        return;
+    }
+    assert_synced(&node.sync().await);
+    assert_eq!(files_of(&node, "here/file0"), "from the cloud");
+    assert!(node.clouds.displaced(&name()).exists());
+}
+
+fn files_of(node: &Node, path: &str) -> String {
+    fs::read_to_string(node.path(path)).unwrap()
+}
+
+#[tokio::test]
+async fn a_folder_of_one_file_syncs_its_edits() {
+    let node = Node::new().await;
+    node.write("cloud-side/only", "1");
+    assert_synced(&node.sync().await);
+    node.write("here/only", "two");
+    assert_synced(&node.sync().await);
+    node.write("cloud-side/only", "three");
+    assert_synced(&node.sync().await);
+    node.assert_same();
+    assert_eq!(files_of(&node, "here/only"), "three");
+}
+
+#[tokio::test]
+async fn an_emptied_cloud_deletes_nothing_here() {
+    let node = Node::new().await;
+    node.fill_cloud();
+    assert_synced(&node.sync().await);
+    for n in 0..30 {
+        fs::remove_file(node.path(&format!("cloud-side/file{n}"))).unwrap();
+    }
+    for _ in 0..2 {
+        let state = node.sync().await;
+        assert!(
+            trouble(&state).1.contains("the cloud's folder is empty"),
+            "{state:?}"
+        );
+    }
+    assert_eq!(files(&node.path("here")).len(), 30);
+}
+
+#[tokio::test]
+async fn a_file_put_on_each_side_of_an_empty_folder_merges() {
+    let node = Node::new().await;
+    assert_synced(&node.sync().await);
+    node.write("here/a", "from here");
+    node.write("cloud-side/b", "from the cloud");
+    assert_synced(&node.sync().await);
+    node.assert_same();
+    assert_eq!(files(&node.path("here")).len(), 2);
+    assert_eq!(node.displaced(), BTreeSet::new());
+}
+
+#[tokio::test]
+async fn a_cloud_folder_with_only_excluded_files_takes_what_is_here() {
+    let mut node = Node::new().await;
+    node.cloud.excludes = vec!["*.tmp".into()];
+    node.write("cloud-side/1.tmp", "scratch");
+    node.write("here/a", "from here");
+    assert_synced(&node.sync().await);
+    assert_eq!(files_of(&node, "cloud-side/a"), "from here");
+    assert_eq!(files_of(&node, "here/a"), "from here");
 }
 
 #[tokio::test]
@@ -319,7 +435,15 @@ async fn excluding_a_file_deletes_it_nowhere() {
     }
     assert_synced(&node.sync().await);
     node.cloud.excludes = vec!["*.tmp".into()];
-    assert_synced(&node.sync().await);
+    // Changes from before still go both ways, conflicts and deletions too.
+    fs::remove_file(node.path("here/file1")).unwrap();
+    node.write("cloud-side/file2", "older");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    node.write("here/file2", "newest");
+    let state = node.sync().await;
+    assert_synced(&state);
+    assert_eq!(state.conflicts, 1);
+    assert!(!node.path("cloud-side/file1").exists());
     fs::remove_file(node.path("here/0.tmp")).unwrap();
     assert_synced(&node.sync().await);
     assert!(node.path("cloud-side/0.tmp").exists());
@@ -333,13 +457,21 @@ async fn lost_listings_copy_what_either_side_lacks() {
     let node = Node::new().await;
     node.fill_cloud();
     assert_synced(&node.sync().await);
-    for listing in fs::read_dir(node.clouds.listings(&name())).unwrap() {
-        fs::remove_file(listing.unwrap().path()).unwrap();
+    let listings = node.clouds.listings(&name());
+    let truncate = || {
+        for listing in fs::read_dir(&listings).unwrap() {
+            fs::write(listing.unwrap().path(), "").unwrap();
+        }
+    };
+    let lose = || fs::remove_dir_all(&listings).unwrap();
+    let ways: [&dyn Fn(); 2] = [&truncate, &lose];
+    for (n, way) in ways.into_iter().enumerate() {
+        way();
+        node.write(&format!("here/new{n}"), "from here");
+        assert_synced(&node.sync().await);
+        node.assert_same();
+        assert_eq!(files(&node.path("cloud-side")).len(), 31 + n);
     }
-    node.write("here/new", "from here");
-    assert_synced(&node.sync().await);
-    node.assert_same();
-    assert_eq!(files(&node.path("cloud-side")).len(), 31);
 }
 
 #[tokio::test]
@@ -375,6 +507,22 @@ async fn it_goes_on_after_rclone_dies() {
     node.assert_same();
 }
 
+#[tokio::test]
+async fn a_sync_a_stopped_daemon_left_running_is_ended_first() {
+    let node = Node::new().await;
+    node.fill_cloud();
+    assert_synced(&node.sync().await);
+    let rclone = node.clouds.rclone.as_ref().unwrap();
+    let slow = json!({ "_async": true, "srcFs": node.path("here"),
+        "dstFs": node.path("elsewhere"), "_config": { "BwLimit": "1" } });
+    rclone.call("sync/copy", &slow).await.unwrap();
+    node.write("here/new", "new");
+    assert_synced(&node.sync().await);
+    node.assert_same();
+    let jobs = rclone.call("job/list", &json!({})).await.unwrap();
+    assert_eq!(jobs["runningIds"].as_array().unwrap().len(), 1, "{jobs}");
+}
+
 /// Records in which this Node declares `folders`.
 fn records(folders: &[(CloudName, CloudFolder)]) -> ConfigDb {
     let mut db = ConfigDb::new(NodeId::new("here").unwrap(), Store::default());
@@ -382,10 +530,14 @@ fn records(folders: &[(CloudName, CloudFolder)]) -> ConfigDb {
     db
 }
 
-fn declare(db: &mut ConfigDb, folders: &[(CloudName, CloudFolder)]) {
-    let clouds = NodeClouds {
+fn declaring(folders: &[(CloudName, CloudFolder)]) -> NodeClouds {
+    NodeClouds {
         folders: folders.iter().cloned().collect(),
-    };
+    }
+}
+
+fn declare(db: &mut ConfigDb, folders: &[(CloudName, CloudFolder)]) {
+    let clouds = declaring(folders);
     let declared = Declared {
         clouds,
         ..Default::default()
@@ -406,20 +558,20 @@ async fn declared_folders_sync_and_others_are_forgotten() {
     let node = Node::new().await;
     node.fill_cloud();
     let db = Mutex::new(records(&[(name(), node.cloud.clone())]));
-    let synced_at = || node.clouds.states().get(&name())?.synced_at;
+    let synced_at = || node.clouds.states(&node.declared()).get(&name())?.synced_at;
     let check = async {
         eventually(|| synced_at().is_some()).await;
         node.assert_same();
         // Not due for minutes, unless asked.
         let first = synced_at();
         node.write("here/new", "new");
-        node.clouds.ask(&name(), Ask::Sync);
+        node.clouds.ask(&name(), Ask::Sync).unwrap();
         eventually(|| synced_at() != first).await;
         node.assert_same();
 
         declare(&mut db.lock().unwrap(), &[]);
         node.clouds.changes.send_replace(());
-        eventually(|| node.clouds.states().is_empty()).await;
+        eventually(|| node.clouds.kept.lock().unwrap().is_empty()).await;
         let conf = fs::read_to_string(node.path("rclone.conf")).unwrap();
         assert!(!conf.contains("[box]"), "{conf}");
         assert_eq!(files(&node.path("here")).len(), 31);
@@ -430,25 +582,16 @@ async fn declared_folders_sync_and_others_are_forgotten() {
     }
 }
 
-#[tokio::test]
-async fn a_node_not_set_up_for_them_says_so() {
+#[test]
+fn a_node_not_set_up_for_them_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let changes = Arc::new(watch::Sender::new(()));
     let clouds = Clouds::open(dir.path(), None, Duration::ZERO, changes).unwrap();
     let path = AbsPath::new("/home/alice/box".to_owned()).unwrap();
     let cloud = CloudFolder::new(Service::new("drive").unwrap(), path);
-    let db = Mutex::new(records(&[(name(), cloud)]));
-    let said = eventually(|| {
-        let states = clouds.states();
-        states
-            .get(&name())
-            .and_then(|state| state.trouble.as_ref())
-            .is_some_and(|trouble| trouble.kind == TroubleKind::Disabled)
-    });
-    tokio::select! {
-        () = clouds.run(&db) => unreachable!("it runs until dropped"),
-        () = said => {}
-    }
+    let states = clouds.states(&declaring(&[(name(), cloud)]));
+    assert_eq!(trouble(&states[&name()]).0, TroubleKind::Disabled);
+    assert_eq!(clouds.ask(&name(), Ask::Sync), Err(NOT_SET_UP.into()));
 }
 
 #[test]

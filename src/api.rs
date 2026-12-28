@@ -921,7 +921,7 @@ pub fn cloud_login(name: &CloudName) -> String {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncCloud {
-    /// Whether to however much that deletes or changes.
+    /// Whether to however much that deletes.
     #[serde(default)]
     pub approve: bool,
 }

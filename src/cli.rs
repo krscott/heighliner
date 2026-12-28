@@ -22,7 +22,7 @@ use crate::api::{
     self, AddReplica, Reach, Refused, Replication, SetPaused, Status, Track, Tracked,
 };
 use crate::app::{AppName, AppState};
-use crate::cloud::{self, CloudName};
+use crate::cloud::{self, CloudName, Remedy, TroubleKind};
 use crate::http::{self, BoxError};
 use crate::model::{Direction, NodeId, ReplicaState};
 use crate::tailscale::{self, LocalApi};
@@ -262,7 +262,7 @@ impl Client {
     }
 
     /// Has the daemon's Node sync its Cloud Folder `name` now, and if
-    /// `approve`, however much that deletes or changes.
+    /// `approve`, however much that deletes.
     pub async fn sync_cloud(&self, name: &CloudName, approve: bool) -> Result<(), Error> {
         let sync = api::SyncCloud { approve };
         self.call(Method::POST, &api::cloud_sync(name), Some(&sync))
@@ -871,10 +871,15 @@ pub fn format_clouds(status: &Status) -> String {
             shown.cloud.place(),
             shown.cloud.path
         ));
-        if let Some(trouble) = &state.trouble {
-            out.push_str(&format!("    Not syncing: {}\n", trouble.message));
-            if let Some(command) = cloud::remedy(trouble.kind, &shown.name) {
-                out.push_str(&format!("      {command}\n"));
+        if let Some(trouble) = state.trouble.as_ref().filter(|_| !shown.cloud.paused) {
+            let what = match trouble.kind {
+                TroubleKind::Files => "Partly synced",
+                _ => "Not syncing",
+            };
+            out.push_str(&format!("    {what}: {}\n", trouble.message));
+            if let Some(Remedy { lead, command }) = cloud::remedy(trouble.kind, &shown.name) {
+                let node = shown.node_name();
+                out.push_str(&format!("      {lead} on {node}: {command}\n"));
             }
         }
         if state.conflicts > 0 {

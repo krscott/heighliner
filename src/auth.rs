@@ -5,8 +5,8 @@
 //! needs no keys of its own. It relies on the caller's address being its
 //! real tailnet address, so servers listen only on this Node's Tailscale
 //! addresses. Anything that sends from an owned device's tailnet address
-//! passes, including other local users and traffic the device forwards;
-//! Nodes are single-user devices.
+//! passes, including other local users and traffic the device forwards. On
+//! a Node, the NixOS module's firewall refuses both.
 
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;

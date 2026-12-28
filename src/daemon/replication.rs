@@ -6,12 +6,12 @@
 //! the forwarder accepts only the replication account's credential. It
 //! relays to the source Node's daemon over the tailnet. That daemon
 //! identifies the calling device with WhoIs, as for any request, so it
-//! trusts every local user of a participating Node, as the rest of
-//! heighliner does, and relays to its own CouchDB as the replication
-//! account. Each side relays only while both Nodes actively declare the
-//! Database, and only the requests a pull makes of its source, with no
-//! credentials or cookies from the request. Both sides check again while a
-//! request is open, such as a continuous feed, and end it once access ends.
+//! trusts whatever that device lets call it, as the rest of heighliner
+//! does, and relays to its own CouchDB as the replication account. Each
+//! side relays only while both Nodes actively declare the Database, and
+//! only the requests a pull makes of its source, with no credentials or
+//! cookies from the request. Both sides check again while a request is
+//! open, such as a continuous feed, and end it once access ends.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};

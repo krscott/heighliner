@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::app::NodeMenu;
 use crate::backup::{Backup, BackupName};
+use crate::cloud::NodeClouds;
 use crate::config_file::Declared;
 use crate::database::{self, DatabaseDeclaration, DatabaseId, DatabaseName};
 use crate::hlc::{Clock, Hlc, Timestamp};
@@ -34,6 +35,8 @@ pub const BACKUP_KIND: &str = "backup";
 const DATABASES_KIND: &str = "databases";
 /// What a Node puts in the Apps menu, as one [`NodeMenu`].
 const MENU_KIND: &str = "menu";
+/// A Node's Cloud Folders, as one [`NodeClouds`].
+const CLOUDS_KIND: &str = "clouds";
 pub const NODE_KIND: &str = "node";
 /// The record schema version this version of heighliner reads and writes.
 ///
@@ -65,6 +68,13 @@ fn databases_key(node: &NodeId) -> RecordKey {
 fn menu_key(node: &NodeId) -> RecordKey {
     RecordKey {
         kind: MENU_KIND.to_owned(),
+        id: node.to_string(),
+    }
+}
+
+fn clouds_key(node: &NodeId) -> RecordKey {
+    RecordKey {
+        kind: CLOUDS_KIND.to_owned(),
         id: node.to_string(),
     }
 }
@@ -276,6 +286,7 @@ impl Config {
             .chain(self.backups.keys())
             .chain(self.databases.keys())
             .chain(self.menus.keys())
+            .chain(self.clouds.keys())
     }
 
     /// The Nodes whose Replicas of `entry` send to its Replica on `node`:
@@ -505,6 +516,8 @@ pub struct Config {
     pub backups: BTreeMap<NodeId, BTreeMap<BackupName, Backup>>,
     /// What each Node puts in the Apps menu.
     pub menus: BTreeMap<NodeId, NodeMenu>,
+    /// Each Node's Cloud Folders.
+    pub clouds: BTreeMap<NodeId, NodeClouds>,
     /// Departed Nodes, which have left the Fleet; none syncs with them.
     pub departed: BTreeSet<NodeId>,
     pub problems: Vec<Problem>,
@@ -581,6 +594,19 @@ impl Config {
                     match (NodeId::new(&key.id), menu) {
                         (Ok(node), Ok(menu)) => {
                             config.menus.insert(node, menu);
+                        }
+                        (Err(e), _) => config.problems.push(unreadable(e.to_string())),
+                        (_, Err(e)) => config.problems.push(unreadable(e)),
+                    }
+                }
+                CLOUDS_KIND => {
+                    let Some(clouds) = parse_fields::<NodeClouds>(record.latest().1) else {
+                        continue;
+                    };
+                    let clouds = clouds.and_then(|clouds| clouds.check().map(|()| clouds));
+                    match (NodeId::new(&key.id), clouds) {
+                        (Ok(node), Ok(clouds)) => {
+                            config.clouds.insert(node, clouds);
                         }
                         (Err(e), _) => config.problems.push(unreadable(e.to_string())),
                         (_, Err(e)) => config.problems.push(unreadable(e)),
@@ -803,7 +829,7 @@ impl ConfigDb {
             .any(|(key, _)| match key.kind.as_str() {
                 REPLICA_KIND => key.id.ends_with(&suffix),
                 BACKUP_KIND => key.id.starts_with(&format!("{node}/")),
-                NODE_KIND | DATABASES_KIND | MENU_KIND => key.id == node.as_str(),
+                NODE_KIND | DATABASES_KIND | MENU_KIND | CLOUDS_KIND => key.id == node.as_str(),
                 _ => false,
             })
     }
@@ -879,19 +905,40 @@ impl ConfigDb {
         changed
             | self.declare_backups(now, &config, &declared.backups)
             | self.declare_databases(now, &config, &declared.databases)
-            | self.declare_menu(now, &config, &declared.menu)
+            | self.declare_whole(
+                now,
+                menu_key(&me),
+                config.menus.get(&me),
+                &declared.menu,
+                declared.menu.is_empty(),
+            )
+            | self.declare_whole(
+                now,
+                clouds_key(&me),
+                config.clouds.get(&me),
+                &declared.clouds,
+                declared.clouds.folders.is_empty(),
+            )
     }
 
-    fn declare_menu(&mut self, now: Timestamp, config: &Config, declared: &NodeMenu) -> bool {
-        let key = menu_key(self.node());
-        if declared.is_empty() {
+    /// Has the record at `key`, which holds `current`, hold `declared`, or
+    /// deletes it if that is `empty`.
+    fn declare_whole<D: PartialEq + Serialize>(
+        &mut self,
+        now: Timestamp,
+        key: RecordKey,
+        current: Option<&D>,
+        declared: &D,
+        empty: bool,
+    ) -> bool {
+        if empty {
             let live = is_live(self.store.get(&key));
             if live {
                 self.delete(now, key);
             }
             return live;
         }
-        if config.menus.get(self.node()) == Some(declared) {
+        if current == Some(declared) {
             return false;
         }
         self.write(now, key, declared);
@@ -997,6 +1044,7 @@ impl ConfigDb {
             backups: config.backups.remove(me).unwrap_or_default(),
             databases: config.databases.remove(me).unwrap_or_default(),
             menu: config.menus.remove(me).unwrap_or_default(),
+            clouds: config.clouds.remove(me).unwrap_or_default(),
             // Only the file declares TVs.
             ..Default::default()
         }
@@ -1019,16 +1067,30 @@ impl ConfigDb {
             }
             databases.read()?;
         }
-        if let Some(record) = self.store.get(&menu_key(self.node()))
+        self.knows_whole::<NodeMenu>(&menu_key(self.node()), "app or link")?;
+        self.knows_whole::<NodeClouds>(&clouds_key(self.node()), "cloud folder")?;
+        Ok(self.own())
+    }
+
+    /// Whether this version knows every setting in the record at `key`, of
+    /// `what`.
+    fn knows_whole<D: DeserializeOwned + Serialize>(
+        &self,
+        key: &RecordKey,
+        what: &str,
+    ) -> Result<(), String> {
+        if let Some(record) = self.store.get(key)
             && let content @ Content::Live { fields, .. } = record.latest().1
-            && let Some(menu) = parse_fields::<NodeMenu>(content)
+            && let Some(declared) = parse_fields::<D>(content)
         {
-            let known = serde_json::to_value(menu?).map_err(|e| e.to_string())?;
+            let known = serde_json::to_value(declared?).map_err(|e| e.to_string())?;
             if known != Value::Object(fields.clone()) {
-                return Err("unknown app or link settings require a newer heighliner".into());
+                return Err(format!(
+                    "unknown {what} settings require a newer heighliner"
+                ));
             }
         }
-        Ok(self.own())
+        Ok(())
     }
 
     /// Whether `edits` could be made, without making them.
@@ -1117,7 +1179,7 @@ impl ConfigDb {
                 if let Problem::Unreadable { key, .. } = problem {
                     let owner = match key.kind.as_str() {
                         REPLICA_KIND => parse_replica_id(&key.id).ok().map(|(_, id)| id),
-                        DATABASES_KIND | MENU_KIND => NodeId::new(&key.id).ok(),
+                        DATABASES_KIND | MENU_KIND | CLOUDS_KIND => NodeId::new(&key.id).ok(),
                         BACKUP_KIND => parse_backup_id(&key.id).ok().map(|(id, _)| id),
                         _ => None,
                     };
@@ -1136,6 +1198,9 @@ impl ConfigDb {
             }
             if config.menus.contains_key(node) {
                 db.delete(now, menu_key(node));
+            }
+            if config.clouds.contains_key(node) {
+                db.delete(now, clouds_key(node));
             }
             if let Some(backups) = config.backups.get(node) {
                 for name in backups.keys() {

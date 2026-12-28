@@ -1,6 +1,6 @@
 # One Node, not yet on a tailnet, and a host outside it: the machine can
-# reach the host, but neither of heighliner's services can, and the first
-# Syncthing configuration is hardened.
+# reach the host, but of heighliner's services only the rclone for Cloud
+# Folders can, and the first Syncthing configuration is hardened.
 {
   pkgs,
   module,
@@ -18,6 +18,7 @@ pkgs.testers.runNixOSTest {
         enable = true;
         user = "alice";
         audio.enable = true;
+        cloud.enable = true;
       }
       // pkgs.lib.optionalAttrs (package != null) { inherit package; };
       users.users.alice.isNormalUser = true;
@@ -96,6 +97,13 @@ pkgs.testers.runNixOSTest {
             for url in ["http://outside/", f"http://[{outside6}]/"]:
                 code, _ = machine.execute(f"in-unit {unit} curl -gsf --max-time 3 '{url}'")
                 assert code == 28, f"{unit}: curl {url} exited {code}"
+
+    with subtest("Only the user can drive the rclone, which reaches outside"):
+        machine.wait_until_succeeds("test -S /run/heighliner-rclone/rclone.sock")
+        machine.succeed("in-unit heighliner-rclone.service curl -sf --max-time 5 http://outside/")
+        ask = "curl -sf --unix-socket /run/heighliner-rclone/rclone.sock -X POST http://localhost/rc/noop"
+        machine.succeed(f"runuser -u alice -- {ask}")
+        machine.fail(f"runuser -u bob -- {ask}")
 
     with subtest("The ports are open only on Tailscale's interface"):
         rules = machine.succeed("iptables -S nixos-fw")

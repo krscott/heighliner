@@ -19,6 +19,7 @@ use crate::backup::BackupName;
 use crate::backup::retention::RetentionRun;
 use crate::backup::run::DestinationRun;
 use crate::bluetooth::Address;
+use crate::cloud::{CloudFolder, CloudName, CloudState};
 use crate::database::{DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
 use crate::model::{AbsPath, Direction, ItemId, NodeId, ReplicaState, Role};
@@ -119,6 +120,8 @@ pub struct Status {
     /// those still in the Fleet that put anything there.
     #[serde(default)]
     pub menus: Vec<MenuStatus>,
+    #[serde(default)]
+    pub clouds: Vec<CloudStatus>,
     /// The Fleet's problems.
     pub problems: Vec<Problem>,
 }
@@ -155,6 +158,7 @@ pub enum Subject {
     Item,
     /// A Backup or its record, or retention on a receiver.
     Backup,
+    Cloud,
 }
 
 /// A Backup, and how it last went at each destination, as its Node last
@@ -877,6 +881,49 @@ pub struct AppStatus {
     pub local_port: NonZeroU16,
     /// Its state, if its Node has said.
     pub state: Option<AppState>,
+}
+
+/// A Cloud Folder, and how it goes, as its Node last said.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudStatus {
+    pub node: NodeId,
+    /// Its Node's machine name, if the Node is on the tailnet.
+    pub node_name: Option<String>,
+    pub name: CloudName,
+    pub cloud: CloudFolder,
+    /// Whether its Node left the Fleet, so it doesn't sync.
+    pub departed: bool,
+    /// When its Node's states were last read, unless it is the Node
+    /// answering; None if they never were.
+    pub read_at: Option<Timestamp>,
+    /// How it goes, if its Node has said.
+    pub state: Option<CloudState>,
+}
+
+impl CloudStatus {
+    /// Its Node's machine name, or ID for want of one.
+    pub fn node_name(&self) -> &str {
+        self.node_name.as_deref().unwrap_or(self.node.as_str())
+    }
+}
+
+/// Syncs one of the answering Node's Cloud Folders now: POST a
+/// [`SyncCloud`].
+pub fn cloud_sync(name: &CloudName) -> String {
+    format!("/api/v1/clouds/{name}/sync")
+}
+
+/// Gives the answering Node a login for one of its Cloud Folders: POST the
+/// options rclone keeps for it.
+pub fn cloud_login(name: &CloudName) -> String {
+    format!("/api/v1/clouds/{name}/login")
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncCloud {
+    /// Whether to however much that deletes or changes.
+    #[serde(default)]
+    pub approve: bool,
 }
 
 /// An action that was carried out, with what went wrong along the way

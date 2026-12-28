@@ -4,7 +4,8 @@
 # and web UI see the Fleet, a Backup declared on one keeps snapshots on the
 # other, which only adds to them and alone deletes them as the Backup's
 # retention says, Remote Input sent from one reaches the other's kernel, an
-# App on one opens from the other, and
+# App on one opens from the other, a Cloud Folder on one syncs with a
+# directory standing in for a cloud, and
 # a Database declared on both Nodes, under different names, is placed in
 # each Node's private CouchDB and pulled both ways, through the daemons alone.
 {
@@ -56,6 +57,7 @@ pkgs.testers.runNixOSTest {
     alpha = {
       imports = [ node ];
       services.heighliner.remoteInput.enable = true;
+      services.heighliner.cloud.enable = true;
       # An application for the owner's devices, on localhost alone.
       systemd.services.gallery = {
         wantedBy = [ "multi-user.target" ];

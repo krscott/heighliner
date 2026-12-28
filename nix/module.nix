@@ -1,5 +1,6 @@
 # Runs heighliner and the Syncthing it drives as one user, reachable only
-# over Tailscale, and able to reach nothing else.
+# over Tailscale, and able to reach nothing else. Cloud Folders, if enabled,
+# add an rclone that reaches the internet, which only the user can drive.
 {
   config,
   lib,
@@ -15,6 +16,7 @@ let
   syncthingHome = "${stateDir}/syncthing";
   apiKeyFile = "${stateDir}/syncthing-api-key";
   socket = "/run/heighliner/syncthing.sock";
+  rcloneSocket = "/run/heighliner-rclone/rclone.sock";
   # The ports Apps are served on, fixed in the daemon.
   appPorts = {
     from = 7200;
@@ -178,10 +180,10 @@ in
         ~/.config/heighliner/config.toml in the user's home. The daemon
         creates the directory at startup if needed, so the home must then
         be writable. If the file is missing, the daemon recovers Replicas,
-        Database Declarations, Backups, Apps and web links from saved state
-        and the first pull of other Nodes' records. If it can't read its
-        Database Declarations, Apps or links, it leaves the file missing and
-        reports why. The daemon rereads the file when it changes and keeps
+        Database Declarations, Backups, Apps, web links and Cloud Folders
+        from saved state and the first pull of other Nodes' records. If it
+        can't read any of these but Replicas and Backups, it leaves the file
+        missing and reports why. The daemon rereads the file when it changes and keeps
         comments when the web UI or CLI edits it.
 
         It may be a symlink, for example into a checkout of your
@@ -231,6 +233,15 @@ in
           delete the snapshots their `keep` no longer keeps.
         '';
       };
+    };
+
+    cloud = {
+      enable = lib.mkEnableOption ''
+        Cloud Folders: syncing directories with cloud storage accounts, as
+        this Node's config file declares. Runs an rclone that, unlike the
+        daemon and Syncthing, can reach the internet
+      '';
+      package = lib.mkPackageOption pkgs "rclone" { };
     };
 
     audio.enable = lib.mkEnableOption ''
@@ -295,7 +306,9 @@ in
       cfg.package
       # For restoring Backups, with the restic that takes them.
       pkgs.restic
-    ];
+    ]
+    # For `heighliner cloud login`.
+    ++ lib.optional cfg.cloud.enable cfg.cloud.package;
 
     hardware.uinput.enable = lib.mkIf cfg.remoteInput.enable true;
 
@@ -365,6 +378,36 @@ in
       };
     };
 
+    # Moves Cloud Folders' files, as the daemon tells it to. It alone may
+    # reach the internet.
+    systemd.services.heighliner-rclone = lib.mkIf cfg.cloud.enable {
+      description = "rclone, driven by heighliner";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      serviceConfig =
+        removeAttrs service [
+          "IPAddressAllow"
+          "IPAddressDeny"
+        ]
+        // {
+          ExecStart = lib.escapeShellArgs [
+            (lib.getExe cfg.cloud.package)
+            "rcd"
+            "--config"
+            "${stateDir}/rclone/rclone.conf"
+            "--rc-addr"
+            "unix://${rcloneSocket}"
+            "--rc-no-auth"
+            "--color"
+            "NEVER"
+            # The daemon reads why a sync failed from this.
+            "--use-json-log"
+          ];
+          RuntimeDirectory = "heighliner-rclone";
+          RuntimeDirectoryMode = "0700";
+        };
+    };
+
     # Only the daemon can reach the socket. Start a helper on demand as
     # the desktop user, without sharing their PipeWire socket or home.
     users.groups.heighliner-audio = lib.mkIf cfg.audio.enable { };
@@ -417,11 +460,13 @@ in
       wants = [
         "heighliner-syncthing.service"
         "tailscaled.service"
-      ];
+      ]
+      ++ lib.optional cfg.cloud.enable "heighliner-rclone.service";
       after = [
         "heighliner-syncthing.service"
         "tailscaled.service"
-      ];
+      ]
+      ++ lib.optional cfg.cloud.enable "heighliner-rclone.service";
       # restic takes Backups' snapshots, rest-server receives them, and
       # systemd-analyze reads their schedules.
       path = [
@@ -457,6 +502,10 @@ in
             ++ lib.optionals (cfg.backups.passwordFile != null) [
               "--backup-password-file"
               cfg.backups.passwordFile
+            ]
+            ++ lib.optionals cfg.cloud.enable [
+              "--rclone-socket"
+              rcloneSocket
             ]
             ++ lib.optionals cfg.https.enable [
               "--https-pem"

@@ -34,6 +34,7 @@ use crate::api::Refused;
 use crate::app::{AppName, AppState};
 use crate::backup::BackupStates;
 use crate::bluetooth::{Address, Paired};
+use crate::cloud::CloudStates;
 use crate::config::{Change, ConfigDb};
 use crate::config_file::Edits;
 use crate::database::{DatabaseChange, DatabaseId};
@@ -53,8 +54,8 @@ const RECORDS_PATH: &str = "/node/v1/records";
 pub const STATES_PATH: &str = "/node/v1/states";
 
 /// The answer to `GET` [`STATES_PATH`]: the states of the answering Node's
-/// Replicas, as it last read them, and how its part in Backups and its
-/// Apps go.
+/// Replicas, as it last read them, and how its part in Backups, its Apps
+/// and its Cloud Folders go.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStates {
     pub states: BTreeMap<ItemId, NodeState>,
@@ -64,6 +65,9 @@ pub struct NodeStates {
     /// None from a Node that predates Apps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apps: Option<NodeApps>,
+    /// None from a Node that predates Cloud Folders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clouds: Option<CloudStates>,
 }
 
 /// How a Node serves the Apps it declares.

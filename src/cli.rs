@@ -22,6 +22,7 @@ use crate::api::{
     self, AddReplica, Reach, Refused, Replication, SetPaused, Status, Track, Tracked,
 };
 use crate::app::{AppName, AppState};
+use crate::cloud::{self, CloudName};
 use crate::http::{self, BoxError};
 use crate::model::{Direction, NodeId, ReplicaState};
 use crate::tailscale::{self, LocalApi};
@@ -257,6 +258,24 @@ impl Client {
 
     pub async fn remove_app(&self, name: &AppName) -> Result<(), Error> {
         self.call(Method::DELETE, &api::app(name), None::<&()>)
+            .await
+    }
+
+    /// Has the daemon's Node sync its Cloud Folder `name` now, and if
+    /// `approve`, however much that deletes or changes.
+    pub async fn sync_cloud(&self, name: &CloudName, approve: bool) -> Result<(), Error> {
+        let sync = api::SyncCloud { approve };
+        self.call(Method::POST, &api::cloud_sync(name), Some(&sync))
+            .await
+    }
+
+    /// Has this Node keep `login` for its Cloud Folder `name`.
+    pub async fn log_in_to_cloud(
+        &self,
+        name: &CloudName,
+        login: &cloud::login::Options,
+    ) -> Result<(), Error> {
+        self.call(Method::POST, &api::cloud_login(name), Some(login))
             .await
     }
 
@@ -593,6 +612,10 @@ pub fn format_status(status: &Status) -> String {
             out.push_str(&format!("    {}: {state}{retention}\n", shown.destination));
         }
     }
+    if !status.clouds.is_empty() {
+        out.push_str("Cloud Folders:\n");
+        out.push_str(&format_clouds(status));
+    }
     format_databases(status, &mut out);
     if !status.nodes.is_empty() {
         out.push_str("Nodes:\n");
@@ -815,6 +838,60 @@ pub fn format_tvs(view: &api::FleetTvs) -> String {
     if !unknown.is_empty() {
         out.push_str("Nodes not shown:\n");
         out.extend(unknown);
+    }
+    out
+}
+
+/// Every Node's Cloud Folders as text.
+pub fn format_clouds(status: &Status) -> String {
+    let mut out = String::new();
+    for shown in &status.clouds {
+        let state = shown.state.clone().unwrap_or_default();
+        let synced = state
+            .synced_at
+            .map_or("never synced".to_owned(), |at| format!("synced at {at}"));
+        let mut flags = String::new();
+        for (set, flag) in [
+            (shown.departed, ", departed"),
+            (status.offline(&shown.node), ", offline"),
+            (shown.cloud.paused, ", paused"),
+            (state.syncing_since.is_some(), ", syncing now"),
+        ] {
+            if set {
+                flags.push_str(flag);
+            }
+        }
+        if let Some(at) = shown.read_at {
+            flags.push_str(&format!(", as of {at}"));
+        }
+        out.push_str(&format!(
+            "  {} on {}: {synced}{flags}\n    {} and {}\n",
+            shown.name,
+            shown.node_name(),
+            shown.cloud.place(),
+            shown.cloud.path
+        ));
+        if let Some(trouble) = &state.trouble {
+            out.push_str(&format!("    Not syncing: {}\n", trouble.message));
+            if let Some(command) = cloud::remedy(trouble.kind, &shown.name) {
+                out.push_str(&format!("      {command}\n"));
+            }
+        }
+        if state.conflicts > 0 {
+            out.push_str(&format!(
+                "    Conflicting files, to delete or rename: {}\n",
+                state.conflicts
+            ));
+            for path in &state.conflicting {
+                out.push_str(&format!("      {}\n", quoted(path)));
+            }
+        }
+        if let Some(documents) = state.documents.filter(|documents| *documents > 0) {
+            out.push_str(&format!("    Google documents not synced: {documents}\n"));
+        }
+        if let Some(displaced) = &state.displaced {
+            out.push_str(&format!("    Replaced and deleted files: {displaced}\n"));
+        }
     }
     out
 }

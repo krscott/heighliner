@@ -4,7 +4,7 @@ Heighliner is a control plane for the user's Tailscale fleet. It keeps data
 replicated between nodes, continuing to work while LANs are cut off from each
 other, moves Bluetooth peripherals between them, lets the UI act as a node's
 keyboard and pointer, serves the web applications on its nodes to the user's
-devices, and controls TVs on the nodes' LANs.
+devices, syncs cloud storage with directories, and controls TVs on the nodes' LANs.
 
 ## Fleet
 
@@ -115,6 +115,18 @@ _Avoid_: Backup server
 A Backup at a Destination is waiting while its Node or Receiver is offline
 and there is no result yet, or until the next attempt after an offline miss.
 
+## Cloud storage
+
+**Cloud Folder**:
+A folder in a cloud storage account that a **Node** keeps in two-way sync with
+a local directory of its own, declared by name in its config file.
+_Avoid_: Mount, remote, drive, Item (Items sync between Nodes)
+
+**Conflicting File**:
+The older version of a file that both sides of a **Cloud Folder** changed, kept
+beside the newer one under a name such as `budget.conflict1.xlsx`.
+_Avoid_: Data Conflict (between **Replicas**)
+
 ## Peripherals
 
 **Peripheral**:
@@ -169,12 +181,14 @@ _Avoid_: Display, screen, device, Peripheral (a Peripheral is Bluetooth)
 - An **Item** exists while it has a **Replica**; removing its last **Replica** untracks it.
 - Each **Replica** gives its **Item** a name, excludes and retention, which every **Replica** of the **Item** should give alike; where they differ, each **Node** uses its own.
 - An **Item**'s **Direction** follows from its **Replicas**' **Roles**; a source alongside another **Replica** that sends fits neither **Direction**.
-- Each **Node** owns its **Replicas**, **Database Declarations**, **Backups** and **Apps**. Only that **Node** edits them while it belongs to the **Fleet**.
-- A **Departed Node**'s **Replicas**, **Database Declarations**, **Backups** and **Apps** stay until a **Node** explicitly removes them.
+- Each **Node** owns its **Replicas**, **Database Declarations**, **Backups**, **Apps** and **Cloud Folders**. Only that **Node** edits them while it belongs to the **Fleet**.
+- A **Departed Node**'s **Replicas**, **Database Declarations**, **Backups**, **Apps** and **Cloud Folders** stay until a **Node** explicitly removes them.
 - Removing a **Replica** or untracking an **Item** never deletes files.
 - **Items** move by ongoing replication between **Replicas**; there is no one-shot copy or move.
 - Removing a **Database Declaration** leaves the local documents in place.
 - A **Data Conflict** is resolved by keeping one side and making the other a **Displaced Version**, which can be reversed within the **Retention Window**.
+- **Nodes** that declare the same **Cloud Folder** each sync with the cloud directly, not with each other; its directory can't overlap a **Replica**'s.
+- A local file that syncing a **Cloud Folder** replaced or deleted is a **Displaced Version**.
 - A **Peripheral** can be handed off only to a **Node** it is paired with; a **Handoff** leaves it connected to that **Node** alone.
 - A **Peripheral** may have a different name on each **Node** until one name is chosen for all of them.
 - A **Node**'s **Active Desktop** can have a default **Audio Output** and a default **Audio Input**.

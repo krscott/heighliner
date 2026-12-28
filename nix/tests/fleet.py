@@ -113,6 +113,25 @@ with subtest("An App added on one Node opens from another, until it is removed")
         "su - alice -c 'heighliner app list' | grep -qx 'No Node has any Apps.'", timeout=30
     )
 
+with subtest("A Cloud Folder syncs both ways once its Node is logged in"):
+    # rclone's service for local files, which needs no account.
+    as_alice(alpha, "mkdir ~/account && echo hello >~/account/hello.txt")
+    section = "[clouds.box]\nservice = \"local\"\nfolder = \"home/alice/account\"\npath = \"~/box\"\n"
+    as_alice(alpha, f"printf %s {shlex.quote(section)} >>~/.config/heighliner/config.toml")
+    beta.wait_until_succeeds(
+        "su - alice -c 'heighliner cloud' | grep -qF 'heighliner cloud login box'", timeout=30
+    )
+    as_alice(alpha, "heighliner cloud login box")
+    alpha.wait_until_succeeds("grep -qx hello /home/alice/box/hello.txt", timeout=30)
+    as_alice(alpha, "echo bye >~/box/bye.txt")
+    # Asked from the other Node, long before it is due.
+    as_alice(beta, "heighliner --on alpha cloud sync box")
+    alpha.wait_until_succeeds("grep -qx bye /home/alice/account/bye.txt", timeout=30)
+    beta.wait_until_succeeds(
+        "su - alice -c 'heighliner cloud' | grep -q 'box on alpha: synced at'", timeout=30
+    )
+    alpha.succeed("test \"$(stat -c '%U %a' /var/lib/heighliner/rclone/rclone.conf)\" = 'alice 600'")
+
 with subtest("Remote Input sent from another Node reaches the kernel"):
     name = "heighliner Remote Input"
     event = alpha.wait_until_succeeds(

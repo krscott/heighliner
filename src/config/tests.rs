@@ -1204,3 +1204,44 @@ fn a_nodes_menu_reaches_the_others_until_it_is_forgotten() {
     assert!(a.config().menus.is_empty());
     assert!(a.recover().is_ok());
 }
+
+#[test]
+fn a_nodes_cloud_folders_reach_the_others_until_it_is_forgotten() {
+    let (mut a, mut b) = (db("a"), db("b"));
+    let folder =
+        json!({"service": "drive", "path": "/home/a/gdrive", "every_minutes": 5, "paused": false});
+    let declared = Declared {
+        clouds: serde_json::from_value(json!({"folders": {"gdrive": folder}})).unwrap(),
+        ..Declared::default()
+    };
+    assert!(a.declare(t(1), &declared));
+    assert!(!a.declare(t(2), &declared));
+    assert_eq!(a.own(), declared);
+    sync(&mut a, &mut b, t(3));
+    assert_eq!(b.config().clouds[&node("a")], declared.clouds);
+    assert!(b.knows_node(&node("a")));
+    b.forget(t(4), &node("a")).unwrap();
+    assert!(b.config().clouds.is_empty());
+
+    assert_eq!(a.recover().unwrap(), declared);
+    let mut newer = folder.clone();
+    newer["bandwidth"] = json!(1);
+    let newer = json!({"folders": {"gdrive": newer}});
+    a.write(t(5), clouds_key(&node("a")), &newer);
+    assert_eq!(a.config().clouds.len(), 1);
+    assert!(a.recover().is_err());
+    // One that would reach outside the account isn't followed.
+    let mut outside = folder;
+    outside["folder"] = json!("../b");
+    a.write(
+        t(6),
+        clouds_key(&node("a")),
+        &json!({"folders": {"gdrive": outside}}),
+    );
+    assert!(a.config().clouds.is_empty());
+    assert_eq!(a.config().problems.len(), 1);
+
+    a.declare(t(7), &Declared::default());
+    assert!(a.recover().is_ok());
+    assert!(a.config().problems.is_empty());
+}

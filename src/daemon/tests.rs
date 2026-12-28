@@ -1606,6 +1606,7 @@ fn backups_show_how_they_went_and_their_problems() {
     let mut remote = Remote::default();
     let nas_states = protocol::NodeStates {
         apps: None,
+        clouds: None,
         states: BTreeMap::new(),
         backups: Some(BackupStates {
             retention: BTreeMap::from([(
@@ -1627,6 +1628,7 @@ fn backups_show_how_they_went_and_their_problems() {
     // A Node that is off, whose snapshot was recent when it was last read.
     let away_states = protocol::NodeStates {
         apps: None,
+        clouds: None,
         states: BTreeMap::new(),
         backups: Some(BackupStates {
             runs: BTreeMap::from([(

@@ -13,7 +13,8 @@ use maud::{Markup, html};
 
 use super::actions;
 use super::{
-    BACKUPS, CONFLICTS, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes, respond, tv,
+    BACKUPS, CLOUDS, CONFLICTS, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes, respond,
+    tv,
 };
 use crate::api::{self, AppStatus, MenuStatus, Peripherals, Status, Subject};
 use crate::app::AppState;
@@ -208,6 +209,7 @@ pub(super) fn alerts(status: &Status, conflicts: &api::Conflicts) -> Vec<Alert> 
             Subject::Fleet => (None, None),
             Subject::Item => (Some(Section::Data), Some(ITEMS)),
             Subject::Backup => (Some(Section::Data), Some(BACKUPS)),
+            Subject::Cloud => (Some(Section::Data), Some(CLOUDS)),
         };
         Alert {
             section,

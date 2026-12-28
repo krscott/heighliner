@@ -22,6 +22,7 @@ use crate::api::{
 use crate::app::{AppState, NodeMenu};
 use crate::backup::{BackupStates, Backups};
 use crate::bluetooth::Bluetooth;
+use crate::cloud::run::Clouds;
 use crate::config::{
     BACKUP_KIND, Change, Config, ConfigDb, Edit, EditError, Problem, REPLICA_KIND,
 };
@@ -59,6 +60,8 @@ pub(super) struct Api<T> {
     pub(super) remote_input: RemoteInput,
     /// This Node's part in Backups, if it takes part.
     pub(super) backups: Option<Arc<Backups>>,
+    /// This Node's Cloud Folders, if it takes part in them.
+    pub(super) clouds: Option<Arc<Clouds>>,
     pub(super) tvs: Arc<Tvs>,
     pub(super) apps: super::apps::Here,
     /// What the local CouchDB last said of this Node's Databases, if it
@@ -83,6 +86,7 @@ impl<T: Clone> Clone for Api<T> {
             bluetooth: self.bluetooth.clone(),
             remote_input: self.remote_input.clone(),
             backups: self.backups.clone(),
+            clouds: self.clouds.clone(),
             tvs: self.tvs.clone(),
             apps: self.apps.clone(),
             database_health: self.database_health.clone(),
@@ -588,6 +592,9 @@ impl<T: LocalApi + Clone> Api<T> {
             &devices,
             Timestamp::now(),
         );
+        let mine = self.clouds.as_ref().map(|clouds| clouds.states());
+        let (clouds, cloud_problems) =
+            super::clouds::status(&config, &me, mine, &remote, name_of, Timestamp::now());
         let (databases, couchdb_problem) = match &self.database_health {
             Some(health) => {
                 let health = health.lock().unwrap();
@@ -615,6 +622,7 @@ impl<T: LocalApi + Clone> Api<T> {
             backups,
             databases,
             menus,
+            clouds,
             problems: file_error
                 .into_iter()
                 .chain(couchdb_problem)
@@ -641,6 +649,10 @@ impl<T: LocalApi + Clone> Api<T> {
                 .chain(backup_problems.into_iter().map(|text| api::Problem {
                     text,
                     about: Subject::Backup,
+                }))
+                .chain(cloud_problems.into_iter().map(|text| api::Problem {
+                    text,
+                    about: Subject::Cloud,
                 }))
                 .collect(),
         }
@@ -1224,7 +1236,7 @@ impl<T: LocalApi + Clone> Api<T> {
     pub(super) async fn forget(&self, request: &api::Forget) -> Result<(), Refusal> {
         if !request.confirm {
             return Err(invalid(
-                "confirm removal of this Node's replicas, database declarations, backups, apps and links",
+                "confirm removal of this Node's replicas, database declarations, backups, apps, links and cloud folders",
             ));
         }
         let node = &request.node;
@@ -1638,11 +1650,12 @@ async fn node_database_edit<T: LocalApi + Clone>(
     Ok(Json(api.edit_for_another(&Edits::Databases(edits))?))
 }
 
-/// This Node's Replicas' states, and how its part in Backups and its Apps
-/// go, for the other Nodes (Node protocol).
+/// This Node's Replicas' states, and how its part in Backups, its Apps
+/// and its Cloud Folders go, for the other Nodes (Node protocol).
 async fn node_states<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Json<NodeStates> {
     let backups = api.backups.as_ref().map(|backups| backups.states());
     let apps = Some(api.own_apps());
+    let clouds = api.clouds.as_ref().map(|clouds| clouds.states());
     let replicas = api.replicas.lock().unwrap();
     let states = replicas
         .states
@@ -1662,6 +1675,7 @@ async fn node_states<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Json<Nod
         states,
         backups,
         apps,
+        clouds,
     })
 }
 

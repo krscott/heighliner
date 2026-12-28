@@ -153,6 +153,7 @@ fn the_bar_switches_to_the_same_page_on_another_node() {
         backups: Vec::new(),
         databases: Vec::new(),
         menus: Vec::new(),
+        clouds: Vec::new(),
         problems: Vec::new(),
     };
     let item = format!("/items/{ITEM}");
@@ -321,6 +322,7 @@ fn status_with_menus(menus: Vec<crate::api::MenuStatus>) -> Status {
         backups: Vec::new(),
         databases: Vec::new(),
         menus,
+        clouds: Vec::new(),
         problems: Vec::new(),
     }
 }
@@ -763,10 +765,12 @@ fn problems_count_against_the_section_they_are_about() {
         backups: Vec::new(),
         databases: Vec::new(),
         menus: Vec::new(),
+        clouds: Vec::new(),
         problems: vec![
             problem("config", crate::api::Subject::Fleet),
             problem("item", crate::api::Subject::Item),
             problem("backup", crate::api::Subject::Backup),
+            problem("cloud", crate::api::Subject::Cloud),
         ],
     };
     let conflicts = crate::api::Conflicts {
@@ -783,8 +787,104 @@ fn problems_count_against_the_section_they_are_about() {
             ("config".to_owned(), None, None),
             ("item".to_owned(), Some(Section::Data), Some(ITEMS)),
             ("backup".to_owned(), Some(Section::Data), Some(BACKUPS)),
+            ("cloud".to_owned(), Some(Section::Data), Some(CLOUDS)),
         ]
     );
+}
+
+fn cloud(node: &str, state: crate::cloud::CloudState) -> CloudStatus {
+    CloudStatus {
+        node: crate::model::NodeId::new(format!("n-{node}")).unwrap(),
+        node_name: Some(node.to_owned()),
+        name: "gdrive".parse().unwrap(),
+        cloud: crate::cloud::CloudFolder::new(
+            crate::cloud::Service::new("drive").unwrap(),
+            AbsPath::new("/home/alice/gdrive").unwrap(),
+        ),
+        departed: false,
+        read_at: None,
+        state: Some(state),
+    }
+}
+
+#[test]
+fn a_cloud_folders_card_says_what_it_needs() {
+    let now = Timestamp::now();
+    let status = status_with_menus(Vec::new());
+    let render = |shown: &CloudStatus| cloud_card(now, &status, shown).into_string();
+    let mut shown = cloud(
+        "laptop",
+        crate::cloud::CloudState {
+            synced_at: Some(now),
+            conflicts: 2,
+            conflicting: vec!["a.conflict1.txt".into()],
+            documents: Some(1),
+            ..Default::default()
+        },
+    );
+    let html = render(&shown);
+    for expected in [
+        "Google Drive and /home/alice/gdrive",
+        ">in sync<",
+        "2 conflicting files",
+        "a.conflict1.txt",
+        "and 1 more",
+        "1 Google document not synced",
+        "action=\"/ui/clouds/gdrive/sync\"",
+        "Sync gdrive now",
+    ] {
+        assert!(html.contains(expected), "{expected}: {html}");
+    }
+
+    shown.state.as_mut().unwrap().trouble = Some(crate::cloud::Trouble {
+        kind: TroubleKind::Approval,
+        message: "10 of 30 files are gone here".into(),
+        since: now,
+    });
+    let html = render(&shown);
+    assert!(html.contains(">waiting for you<"), "{html}");
+    assert!(html.contains("10 of 30 files are gone here"), "{html}");
+    let command = "<code>heighliner cloud sync gdrive --approve</code>";
+    assert!(html.contains(command), "{html}");
+
+    // It can't be synced while paused, or from another Node's page.
+    shown.cloud.paused = true;
+    assert!(!render(&shown).contains("Sync now"));
+    let elsewhere = render(&cloud("nas", Default::default()));
+    assert!(!elsewhere.contains("Sync now"), "{elsewhere}");
+    assert!(elsewhere.contains("hasn't been reached"), "{elsewhere}");
+}
+
+#[tokio::test]
+async fn only_a_declared_cloud_folder_can_be_synced_from_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = daemon(dir.path())
+        .await
+        .with_clouds(dir.path(), None)
+        .unwrap();
+    let path = "/ui/clouds/gdrive/sync";
+    let (code, _, body) = post_form(&daemon, path, "", OURS).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+    let declared = crate::config_file::Declared {
+        clouds: crate::cloud::NodeClouds {
+            folders: [(
+                "gdrive".parse().unwrap(),
+                cloud("laptop", Default::default()).cloud,
+            )]
+            .into(),
+        },
+        ..Default::default()
+    };
+    daemon
+        .db()
+        .lock()
+        .unwrap()
+        .declare(Timestamp::now(), &declared);
+    let (code, to, body) = post_form(&daemon, path, "", OURS).await;
+    assert_eq!(code, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(to.as_deref(), Some(CLOUDS));
+    let (_, _, body) = get_page(&daemon, ITEMS).await;
+    assert!(body.contains("<section id=\"clouds\">"), "{body}");
 }
 
 /// Posts `form` to `path` from `origin`, if any, as a browser would, and
@@ -2509,6 +2609,7 @@ fn database_cards_say_how_each_pull_and_conflict_stands() {
         backups: Vec::new(),
         databases: Vec::new(),
         menus: Vec::new(),
+        clouds: Vec::new(),
         problems: Vec::new(),
     };
     let pull = |source: &str, state| PullStatus {

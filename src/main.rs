@@ -8,6 +8,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 
 use heighliner::app::AppName;
 use heighliner::backup::dump::restore;
+use heighliner::cloud::{self, CloudName, TroubleKind};
 use heighliner::daemon::{self, DEFAULT_PORT};
 use heighliner::database::{ClientName, DatabaseClient};
 use heighliner::tailscale::{self, DEFAULT_SOCKET};
@@ -99,6 +100,10 @@ enum Command {
         /// receives other Nodes'.
         #[arg(long)]
         backup_password_file: Option<PathBuf>,
+        /// The API socket of an rclone, run with `rclone rcd`, that syncs
+        /// this Node's Cloud Folders. Without it, none are synced.
+        #[arg(long)]
+        rclone_socket: Option<PathBuf>,
     },
     /// Track a directory as a new item, adopting the files already in it.
     Track {
@@ -192,6 +197,12 @@ enum Command {
         #[command(subcommand)]
         action: AppCommand,
     },
+    /// List the Fleet's Cloud Folders, folders in cloud storage accounts
+    /// kept in sync with local directories, or act on one of this Node's.
+    Cloud {
+        #[command(subcommand)]
+        action: Option<CloudCommand>,
+    },
     /// Open this Node's web UI, or another's with --on, in a browser.
     Ui,
     /// Forget a departed Node's declarations. Local data and snapshots stay.
@@ -281,6 +292,28 @@ enum AppCommand {
     Remove { name: AppName },
     /// List every Node's Apps and web links.
     List,
+}
+
+#[derive(Subcommand)]
+enum CloudCommand {
+    /// Log this Node in to a Cloud Folder's storage service, usually in
+    /// the browser.
+    Login {
+        /// Its name in this Node's config file.
+        name: CloudName,
+        /// Ask for every option rclone has for the service, as one
+        /// without a browser login needs.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Sync a Cloud Folder now rather than when it is next due.
+    Sync {
+        name: CloudName,
+        /// Go on with a sync that stopped since it would delete or replace
+        /// many files.
+        #[arg(long)]
+        approve: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -387,6 +420,7 @@ fn main() -> ExitCode {
             https_port,
             backup_port,
             backup_password_file,
+            rclone_socket,
         } => daemon_config_file(config_file).and_then(|config_file| {
             if let Some(name) = repeated_client(&database_client) {
                 return Err(format!("--database-client names {name} more than once"));
@@ -408,6 +442,7 @@ fn main() -> ExitCode {
                 https: https_pem.map(|path| (https_port, path)),
                 backup_port,
                 backup_password_file,
+                rclone_socket,
                 databases: databases.then_some(database_client),
             })
             .map_err(|error| error.to_string())
@@ -438,6 +473,40 @@ fn runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .expect("a tokio runtime starts")
+}
+
+/// Logs this Node in to the service of its Cloud Folder `name`.
+async fn log_in_to_cloud(
+    client: &cli::Client,
+    name: &CloudName,
+    ask_all: bool,
+) -> Result<(), String> {
+    if !client.is_here() {
+        return Err(
+            "cloud login opens a browser on this machine; run it on that Node, without --on".into(),
+        );
+    }
+    let status = client.status().await.map_err(|error| error.to_string())?;
+    let shown = status
+        .clouds
+        .into_iter()
+        .find(|shown| shown.node == status.node && shown.name == *name)
+        .ok_or_else(|| {
+            format!("this Node's config file declares no Cloud Folder named {name}; add a [clouds.{name}] section to it first")
+        })?;
+    if let Some(trouble) = shown.state.and_then(|state| state.trouble)
+        && trouble.kind == TroubleKind::Disabled
+    {
+        return Err(trouble.message);
+    }
+    println!("Logging in to {} with rclone.", shown.cloud.service);
+    let login = cloud::login::login(name, &shown.cloud, ask_all)?;
+    client
+        .log_in_to_cloud(name, &login)
+        .await
+        .map_err(|error| error.to_string())?;
+    println!("Logged in. Syncing {name}; `heighliner cloud` says how it goes.");
+    Ok(())
 }
 
 /// Loads `dump` into a new database of the local CouchDB.
@@ -702,6 +771,20 @@ async fn run_command(
                 print!("{}", cli::format_apps(&status));
             }),
         },
+        Command::Cloud { action: None } => client.status().await.map(|status| {
+            if status.clouds.is_empty() {
+                println!("No Node has any Cloud Folders.");
+            }
+            print!("{}", cli::format_clouds(&status));
+        }),
+        Command::Cloud {
+            action: Some(CloudCommand::Login { name, all }),
+        } => return log_in_to_cloud(&client, &name, all).await,
+        Command::Cloud {
+            action: Some(CloudCommand::Sync { name, approve }),
+        } => client.sync_cloud(&name, approve).await.map(|()| {
+            println!("Syncing {name}; `heighliner cloud` says how it goes.");
+        }),
         Command::Ui => match client.status().await {
             Ok(_) => {
                 let url = client.url().await;
@@ -714,7 +797,7 @@ async fn run_command(
         },
         Command::Forget { node, yes: false } => {
             return Err(format!(
-                "forgetting {node} removes all its replicas, database declarations, backups, apps and links; run it again with --yes to confirm"
+                "forgetting {node} removes all its replicas, database declarations, backups, apps, links and cloud folders; run it again with --yes to confirm"
             ));
         }
         Command::Forget { node, yes: true } => client.forget(node.clone()).await.map(|()| {

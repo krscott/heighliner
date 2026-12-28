@@ -540,8 +540,9 @@ impl Clouds {
             // Those of a sync that the daemon didn't see the end of.
             run.put_back(listings.as_ref()).await?;
         }
-        run.finish_displacing().await?;
         if !joined {
+            // Those of another folder or directory.
+            run.finish_displacing().await?;
             run.join(stop).await?;
             run.finish_displacing().await?;
             self.update(name, |kept| {
@@ -557,7 +558,10 @@ impl Clouds {
                 Ok(_) => true,
                 // A local directory that can't be read, which the new ones
                 // may well leave out.
-                Err(Failure::Trouble(_, why)) => why.contains("failed to open directory"),
+                Err(Failure::Trouble(_, why)) => {
+                    why.contains("failed to open directory")
+                        || why.contains("failed to get info about directory entry")
+                }
                 Err(Failure::Stopped) => false,
             };
             if *excludes == cloud.excludes || !go_on {
@@ -727,7 +731,8 @@ impl Run<'_> {
         // Even if the sync was told to stop.
         let (_, mut never) = watch::channel(false);
         self.rclone.run("sync/move", back, &mut never).await?;
-        Ok(())
+        // The rest have been replaced or deleted for good.
+        self.finish_displacing().await
     }
 
     /// Files what was moved out under the current time, to be kept for the

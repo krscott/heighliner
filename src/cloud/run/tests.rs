@@ -487,6 +487,43 @@ async fn a_deletion_the_daemon_didnt_see_the_end_of_stays_done() {
     assert_eq!(node.displaced().len(), 1);
 }
 
+/// How many files are here, without those that rclone is writing.
+fn finished(node: &Node) -> usize {
+    let files = fs::read_dir(node.path("here")).unwrap().flatten();
+    let names = files.map(|file| file.file_name().into_string().unwrap());
+    names.filter(|name| !name.ends_with(PARTIAL_SUFFIX)).count()
+}
+
+#[tokio::test]
+async fn a_stopped_sync_leaves_nothing_moved_out() {
+    let node = Node::new().await;
+    node.fill_cloud();
+    node.write("cloud-side/big", "small");
+    assert_synced(&node.sync().await);
+    // One file is replaced here before the sync is stopped.
+    node.write("cloud-side/file0", "2, from the cloud");
+    node.write("cloud-side/big", &"y".repeat(3 << 20));
+    limit(&node, "1M").await;
+    let (stop, mut stopped) = watch::channel(false);
+    let rclone = node.clouds.rclone.as_ref().unwrap();
+    let name = name();
+    let sync = node
+        .clouds
+        .try_sync(rclone, &name, &node.cloud, &mut stopped);
+    let replaced = async {
+        let here = node.path("here/file0");
+        eventually(|| fs::read_to_string(&here).is_ok_and(|text| text.starts_with('2'))).await;
+        stop.send_replace(true);
+    };
+    tokio::join!(sync, replaced);
+    limit(&node, "off").await;
+    assert_eq!(files_of(&node, "here/file0"), "2, from the cloud");
+    assert!(!node.clouds.displaced(&name).join("unfinished").exists());
+    assert_eq!(files_of(&node, "here/big"), "small");
+    assert_synced(&node.sync().await);
+    node.assert_same();
+}
+
 #[tokio::test]
 async fn an_interrupted_download_deletes_nothing() {
     let node = Node::new().await;
@@ -506,12 +543,12 @@ async fn an_interrupted_download_deletes_nothing() {
         // As when the daemon dies.
         tokio::select! {
             () = sync => panic!("it takes seconds"),
-            () = eventually(|| files(&node.path("here")).len() < 28) => {}
+            () = eventually(|| finished(&node) < 28) => {}
         }
     }
     limit(&node, "off").await;
     rclone.stop_all().await.unwrap();
-    assert!(files(&node.path("here")).len() < 30);
+    assert!(finished(&node) < 30);
     assert_synced(&node.sync().await);
     node.assert_same();
     assert_eq!(files(&node.path("here")).len(), 30);
@@ -634,23 +671,28 @@ async fn excluding_a_file_deletes_it_nowhere() {
 
 #[tokio::test]
 async fn excluding_a_directory_that_cant_be_read_ends_the_trouble() {
-    let mut node = Node::new().await;
-    node.fill_cloud();
-    assert_synced(&node.sync().await);
-    fs::create_dir(node.path("here/locked")).unwrap();
-    node.lock("here/locked");
-    if fs::read_dir(node.path("here/locked")).is_ok() {
-        return;
+    // One that can't be listed, and one whose files can't be looked at.
+    for mode in [0o000, 0o444] {
+        let mut node = Node::new().await;
+        node.fill_cloud();
+        assert_synced(&node.sync().await);
+        node.write("here/locked/file", "locked");
+        let locked = node.path("here/locked");
+        let set = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+        set(mode);
+        if locked.join("file").exists() {
+            return; // root reads anything
+        }
+        let state = node.sync().await;
+        let (kind, message) = trouble(&state);
+        assert_eq!(kind, TroubleKind::Failed);
+        assert!(message.contains("locked"), "{message}");
+        node.cloud.excludes = vec!["/locked/**".into()];
+        node.write("cloud-side/new", "new");
+        assert_synced(&node.sync().await);
+        assert_eq!(files_of(&node, "here/new"), "new");
+        set(0o700);
     }
-    let state = node.sync().await;
-    let (kind, message) = trouble(&state);
-    assert_eq!(kind, TroubleKind::Failed);
-    assert!(message.contains("locked"), "{message}");
-    node.cloud.excludes = vec!["/locked/**".into()];
-    node.write("cloud-side/new", "new");
-    assert_synced(&node.sync().await);
-    assert_eq!(files_of(&node, "here/new"), "new");
-    fs::set_permissions(node.path("here/locked"), fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[tokio::test]

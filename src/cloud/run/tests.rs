@@ -338,6 +338,167 @@ async fn a_file_that_cant_be_copied_holds_up_no_other() {
 }
 
 #[tokio::test]
+async fn a_large_first_sync_goes_on_without_a_file_that_cant_be_copied() {
+    let node = Node::new().await;
+    // rclone remembers only its last hundred transfers.
+    for n in 0..300 {
+        node.write(&format!("cloud-side/file{n}"), "from the cloud");
+    }
+    node.write("cloud-side/a-secret", "secret");
+    if !node.lock("cloud-side/a-secret") {
+        return;
+    }
+    assert_eq!(trouble(&node.sync().await).0, TroubleKind::Files);
+    assert_eq!(files(&node.path("here")).len(), 300);
+    fs::remove_file(node.path("here/file1")).unwrap();
+    assert_eq!(trouble(&node.sync().await).0, TroubleKind::Files);
+    assert!(!node.path("cloud-side/file1").exists());
+    assert!(!node.path("here/file1").exists());
+}
+
+#[tokio::test]
+async fn a_file_left_out_keeps_its_history() {
+    let node = Node::new().await;
+    node.fill_cloud();
+    let doc = "a \"doc\" [1].txt";
+    let (here, cloud) = (format!("here/{doc}"), format!("cloud-side/{doc}"));
+    node.write(&cloud, "1");
+    assert_synced(&node.sync().await);
+
+    node.write(&here, "2, from here");
+    if !node.lock(&here) {
+        return;
+    }
+    for _ in 0..2 {
+        assert_eq!(trouble(&node.sync().await).0, TroubleKind::Files);
+        assert_eq!(files_of(&node, &cloud), "1");
+    }
+    node.unlock(&here);
+    let state = node.sync().await;
+    assert_synced(&state);
+    assert_eq!(state.conflicts, 0);
+    assert_eq!(files_of(&node, &cloud), "2, from here");
+
+    // The old version stays here until the new one can be had.
+    node.write(&cloud, "3, from the cloud");
+    node.lock(&cloud);
+    for _ in 0..2 {
+        assert_eq!(trouble(&node.sync().await).0, TroubleKind::Files);
+        assert_eq!(files_of(&node, &here), "2, from here");
+    }
+    fs::remove_file(node.path(&cloud)).unwrap();
+    assert_synced(&node.sync().await);
+    assert!(!node.path(&here).exists());
+    node.assert_same();
+}
+
+#[tokio::test]
+async fn many_files_that_cant_be_copied_hold_up_no_other() {
+    let node = Node::new().await;
+    node.fill_cloud();
+    assert_synced(&node.sync().await);
+    for n in 0..150 {
+        let file = format!("here/locked/{n}");
+        node.write(&file, "locked");
+        if !node.lock(&file) {
+            return;
+        }
+    }
+    for text in ["1", "22"] {
+        node.write("here/mine", text);
+        node.write("cloud-side/file3", text);
+        let state = node.sync().await;
+        let (kind, message) = trouble(&state);
+        assert_eq!(kind, TroubleKind::Files);
+        assert!(message.contains("and 147 more"), "{message}");
+        assert_eq!(files_of(&node, "cloud-side/mine"), text);
+        assert_eq!(files_of(&node, "here/file3"), text);
+        assert_eq!(files(&node.path("cloud-side")).len(), 31);
+    }
+}
+
+/// Has rclone copy at `rate` at most.
+async fn limit(node: &Node, rate: &str) {
+    let rclone = node.clouds.rclone.as_ref().unwrap();
+    let limit = json!({ "rate": rate });
+    rclone.call("core/bwlimit", &limit).await.unwrap();
+}
+
+#[tokio::test]
+async fn deletions_during_a_sync_with_a_bad_file_wait_for_approval_too() {
+    let node = Node::new().await;
+    node.fill_cloud();
+    assert_synced(&node.sync().await);
+    node.write("here/big", &"x".repeat(3 << 20));
+    node.write("here/bad", "bad");
+    if !node.lock("here/bad") {
+        return;
+    }
+    limit(&node, "1M").await;
+    let delete = async {
+        // Once it uploads, and so has listed both sides.
+        let uploading = || {
+            let files = fs::read_dir(node.path("cloud-side")).unwrap().flatten();
+            let mut names = files.map(|file| file.file_name().into_string().unwrap());
+            names.any(|name| name.starts_with("big"))
+        };
+        eventually(uploading).await;
+        for n in 0..15 {
+            fs::remove_file(node.path(&format!("here/file{n}"))).unwrap();
+        }
+    };
+    let (state, ()) = tokio::join!(node.sync(), delete);
+    assert_eq!(trouble(&state).0, TroubleKind::Approval);
+    assert!(node.path("cloud-side/file0").exists());
+}
+
+#[tokio::test]
+async fn a_deletion_the_daemon_didnt_see_the_end_of_stays_done() {
+    let node = Node::new().await;
+    node.fill_cloud();
+    assert_synced(&node.sync().await);
+    fs::remove_file(node.path("cloud-side/file1")).unwrap();
+    assert_synced(&node.sync().await);
+    // As if the daemon had stopped before the end of that sync.
+    let displaced = node.clouds.displaced(&name());
+    let run = fs::read_dir(&displaced).unwrap().next().unwrap().unwrap();
+    fs::rename(run.path(), displaced.join("unfinished")).unwrap();
+    assert_synced(&node.sync().await);
+    assert!(!node.path("here/file1").exists());
+    assert_eq!(node.displaced().len(), 1);
+}
+
+#[tokio::test]
+async fn an_interrupted_download_deletes_nothing() {
+    let node = Node::new().await;
+    node.fill_cloud();
+    assert_synced(&node.sync().await);
+    for n in 0..8 {
+        node.write(&format!("cloud-side/file{n}"), &"y".repeat(1 << 20));
+    }
+    limit(&node, "1M").await;
+    let (_stop, mut stopped) = watch::channel(false);
+    let rclone = node.clouds.rclone.as_ref().unwrap();
+    let name = name();
+    {
+        let sync = node
+            .clouds
+            .try_sync(rclone, &name, &node.cloud, &mut stopped);
+        // As when the daemon dies.
+        tokio::select! {
+            () = sync => panic!("it takes seconds"),
+            () = eventually(|| files(&node.path("here")).len() < 28) => {}
+        }
+    }
+    limit(&node, "off").await;
+    rclone.stop_all().await.unwrap();
+    assert!(files(&node.path("here")).len() < 30);
+    assert_synced(&node.sync().await);
+    node.assert_same();
+    assert_eq!(files(&node.path("here")).len(), 30);
+}
+
+#[tokio::test]
 async fn a_first_sync_that_cant_copy_a_file_moves_no_later_edit_aside() {
     let node = Node::new().await;
     node.fill_cloud();
@@ -359,7 +520,7 @@ async fn a_first_sync_that_cant_copy_a_file_moves_no_later_edit_aside() {
 async fn a_first_sync_keeps_what_it_cant_read() {
     let node = Node::new().await;
     node.fill_cloud();
-    node.write("here/file0", "from the ....");
+    node.write("here/file0", "from the .....");
     if !node.lock("here/file0") {
         return;
     }

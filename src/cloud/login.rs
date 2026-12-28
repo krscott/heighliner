@@ -23,7 +23,10 @@ pub fn login(name: &CloudName, cloud: &CloudFolder, ask_all: bool) -> Result<Opt
     let _interrupts = signal(SignalKind::interrupt())
         .map_err(|error| format!("can't handle signals: {error}"))?;
     // Holds the login until the daemon has it, for this user alone.
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let dir = runtime
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(std::env::temp_dir);
     let dir = dir.join(format!("heighliner-login-{}", std::process::id()));
     fs::DirBuilder::new()
         .mode(0o700)

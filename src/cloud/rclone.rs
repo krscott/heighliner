@@ -39,11 +39,20 @@ pub enum Error {
     /// rclone did what it was asked, and this went wrong.
     Rclone {
         message: String,
-        /// The files it couldn't copy, and why.
+        /// The files it couldn't sync, and why.
         files: BTreeMap<String, String>,
     },
     /// The job was stopped, as asked.
     Stopped,
+}
+
+impl Error {
+    fn rclone(message: &str) -> Self {
+        Self::Rclone {
+            message: message.to_owned(),
+            files: BTreeMap::new(),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -100,10 +109,7 @@ impl Client {
             return Ok(answer);
         }
         let error = answer["error"].as_str().unwrap_or("it gave no reason");
-        Err(Error::Rclone {
-            message: error.to_owned(),
-            files: BTreeMap::new(),
-        })
+        Err(Error::rclone(error))
     }
 
     async fn connect(&self) -> Result<UnixStream, Error> {
@@ -140,7 +146,7 @@ impl Client {
                 true = async { stop.wait_for(|stop| *stop).await.is_ok() }, if !stopped => {
                     stopped = true;
                     wait = FIRST_CHECK;
-                    self.call("job/stop", &id).await?;
+                    self.stop(&id).await?;
                 }
             }
             wait = (wait * 2).min(CHECK_EVERY);
@@ -154,23 +160,16 @@ impl Client {
             if job["success"] == true {
                 return Ok(job["output"].clone());
             }
-            return Err(Error::Rclone {
-                message: failure(&job),
-                files: self.uncopied(&id).await?,
-            });
+            return Err(failure(&job));
         }
     }
 
-    /// The files that the job `id` couldn't copy, and why.
-    async fn uncopied(&self, id: &Value) -> Result<BTreeMap<String, String>, Error> {
-        let group = json!({ "group": format!("job/{}", id["jobid"]) });
-        let copied = self.call("core/transferred", &group).await?;
-        let files = copied["transferred"].as_array().into_iter().flatten();
-        let failed = files.filter_map(|file| {
-            let error = file["error"].as_str().filter(|error| !error.is_empty())?;
-            Some((file["name"].as_str()?.to_owned(), error.to_owned()))
-        });
-        Ok(failed.collect())
+    /// Tells a job to stop, unless it has ended meanwhile.
+    async fn stop(&self, id: &Value) -> Result<(), Error> {
+        match self.call("job/stop", id).await {
+            Ok(_) | Err(Error::Rclone { .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Stops every job, such as those a daemon that stopped left behind, and
@@ -185,14 +184,12 @@ impl Client {
                 return Ok(());
             }
             if Instant::now() >= give_up {
-                return Err(Error::Unreachable("an earlier sync doesn't stop".into()));
+                return Err(Error::rclone(
+                    "an earlier sync doesn't stop; restart heighliner-rclone.service",
+                ));
             }
             for id in running {
-                // One may have ended meanwhile.
-                match self.call("job/stop", &json!({ "jobid": id })).await {
-                    Ok(_) | Err(Error::Rclone { .. }) => {}
-                    Err(error) => return Err(error),
-                }
+                self.stop(&json!({ "jobid": id })).await?;
             }
             tokio::time::sleep(CONNECT_EVERY).await;
         }
@@ -201,11 +198,12 @@ impl Client {
 
 /// Why `job` failed. bisync's own error often says only that it aborted,
 /// and its log, one JSON object a line, says why and for which file.
-fn failure(job: &Value) -> String {
+fn failure(job: &Value) -> Error {
     let error = job["error"].as_str().unwrap_or_default().trim();
     let error = error.lines().next().unwrap_or_default();
     let log = job["output"]["output"].as_str().unwrap_or_default();
     let mut reasons: Vec<String> = Vec::new();
+    let mut files = BTreeMap::new();
     for entry in log
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -214,6 +212,14 @@ fn failure(job: &Value) -> String {
         // What follows the first line is advice on running rclone by hand.
         let message = entry["msg"].as_str().unwrap_or_default().trim();
         let message = message.lines().next().unwrap_or_default();
+        // Such as "*drive.Object", rather than a file system.
+        let is_file = |kind: &str| kind.ends_with("Object");
+        if let Some(file) = entry["object"].as_str()
+            && entry["objectType"].as_str().is_some_and(is_file)
+        {
+            let why = message.trim_start_matches("Failed to copy: ");
+            files.entry(file.to_owned()).or_insert(why.to_owned());
+        }
         let reason = match entry["object"].as_str() {
             Some(file) if !message.contains(file) => format!("{file}: {message}"),
             _ => message.to_owned(),
@@ -234,5 +240,8 @@ fn failure(job: &Value) -> String {
     {
         reasons.insert(0, error.to_owned());
     }
-    reasons.join("; ")
+    Error::Rclone {
+        message: reasons.join("; "),
+        files,
+    }
 }

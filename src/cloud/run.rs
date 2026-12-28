@@ -7,7 +7,7 @@
 //! those that differ. Before a folder's first merge, local files that the
 //! cloud doesn't have alike are moved out, so that the cloud's side wins.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::login::Options;
@@ -47,14 +47,10 @@ const NAMED_CONFLICTS: usize = 20;
 const NOT_SET_UP: &str = "this Node isn't set up to sync Cloud Folders; run the daemon with --rclone-socket (services.heighliner.cloud.enable on NixOS)";
 
 /// How many times a sync runs, each time without the files that the last
-/// couldn't copy.
+/// couldn't sync.
 const PASSES: usize = 4;
 
-/// How many files a sync leaves out. More that can't be copied have a
-/// common cause, such as a full disk.
-const MAX_LEFT_OUT: usize = 20;
-
-/// Files that can't be copied, and why.
+/// Files that can't be synced, and why.
 type LeftOut = BTreeMap<String, String>;
 
 /// What a user asked of a Cloud Folder.
@@ -134,6 +130,11 @@ fn explain(error: &str) -> Failure {
     if has("Empty current Path1 listing") {
         return failed(
             "the cloud's folder is empty, though it had files at the last sync, so nothing is synced; to go on, put any file in it",
+        );
+    }
+    if has("Empty current Path2 listing") {
+        return failed(
+            "the directory has no files to sync left, though it had at the last sync, so nothing is synced; to go on, put any file in it",
         );
     }
     let login = [
@@ -237,9 +238,9 @@ impl Clouds {
 
     /// Keeps `login`, rclone's options for the Cloud Folder `name`, and has
     /// it synced.
-    pub async fn login(&self, name: &CloudName, mut login: Options) -> Result<(), Error> {
+    pub async fn login(&self, name: &CloudName, mut login: Options) -> Result<(), String> {
         let Some(rclone) = &self.rclone else {
-            return Err(Error::Unreachable(NOT_SET_UP.into()));
+            return Err(NOT_SET_UP.into());
         };
         let service = login.remove("type").unwrap_or_default();
         // What rclone would otherwise ask about a login that it has.
@@ -254,11 +255,13 @@ impl Clouds {
                 "parameters": login,
                 "opt": { "nonInteractive": true, "noObscure": true },
             });
-            rclone.call("config/create", &create).await?;
+            let kept = rclone.call("config/create", &create).await;
+            kept.map_err(|error| error.to_string())?;
             // It keeps using the old login otherwise.
-            rclone.call("fscache/clear", &json!({})).await?;
+            let cleared = rclone.call("fscache/clear", &json!({})).await;
+            cleared.map_err(|error| error.to_string())?;
         }
-        self.ask(name, Ask::Sync).map_err(Error::Unreachable)
+        self.ask(name, Ask::Sync)
     }
 
     /// Changes what is kept of `name`, saves it and shows it.
@@ -424,7 +427,7 @@ impl Clouds {
             kept.asked = None;
             kept.state.syncing_since = Some(started);
         });
-        let result = self.sync(rclone, name, cloud, &before, started, stop).await;
+        let result = self.sync(rclone, name, cloud, &before, stop).await;
         let ended = Timestamp::now();
         let (path, displaced) = (PathBuf::from(cloud.path.as_str()), self.displaced(name));
         let looked = in_blocking(move || {
@@ -434,7 +437,7 @@ impl Clouds {
             Ok((conflicts(&path, NAMED_CONFLICTS), displaced))
         });
         let looked = looked.await;
-        let stopped = matches!(result, Err(Failure::Stopped));
+        let synced = result.is_ok();
         self.update(name, |kept| {
             let state = &mut kept.state;
             state.syncing_since = None;
@@ -478,7 +481,7 @@ impl Clouds {
             }
             kept.tried = Some((cloud.clone(), ended));
         });
-        if !stopped {
+        if synced {
             self.count_documents(rclone, name, cloud, stop).await;
         }
     }
@@ -490,7 +493,6 @@ impl Clouds {
         name: &CloudName,
         cloud: &CloudFolder,
         kept: &Kept,
-        started: Timestamp,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<LeftOut, Failure> {
         {
@@ -509,43 +511,48 @@ impl Clouds {
             name,
             cloud,
             listings: self.listings(name),
-            displaced: self.displaced(name).join(started.to_string()),
+            displaced: self.displaced(name),
         };
         let joined = kept.joined.as_ref().is_some_and(|joined| {
             (&joined.service, &joined.folder, &joined.path)
                 == (&cloud.service, &cloud.folder, &cloud.path)
         });
-        let mut comparable = false;
+        let mut listings = None;
         if joined {
-            let (path, listings) = (PathBuf::from(cloud.path.as_str()), run.listings.clone());
+            let (path, dir) = (PathBuf::from(cloud.path.as_str()), run.listings.clone());
             let empty = in_blocking(move || Ok(fs::read_dir(path)?.next().is_none())).await;
-            comparable = kept.listed.is_some()
-                && in_blocking(move || restore_listings(&listings))
-                    .await
-                    .map_err(|error| run.unusable(&error))?;
+            if kept.listed.is_some() {
+                let read = in_blocking(move || Listings::read(&dir)).await;
+                listings = read.map_err(|error| unusable(&run.listings, &error))?;
+            }
             // An empty one is fine if it was so at the last sync.
-            if empty.map_or(true, |empty| empty && comparable) {
+            if empty.map_or(true, |empty| empty && listings.is_some()) {
                 return Err(failed(format!(
                     "{} is missing or empty, so it isn't synced; is its disk there? If you emptied it yourself, put any file in it to go on",
                     cloud.path
                 )));
             }
-        } else {
+            // Those of a sync that the daemon didn't see the end of.
+            run.put_back(listings.as_ref()).await?;
+        }
+        run.finish_displacing().await?;
+        if !joined {
             run.join(stop).await?;
+            run.finish_displacing().await?;
             self.update(name, |kept| {
                 kept.joined = Some(cloud.clone());
                 kept.listed = None;
             });
         }
         let approved = kept.asked == Some(Ask::Approve);
-        if let Some(listed) = kept.listed.as_ref().filter(|_| comparable) {
+        if let (Some(listed), Some(listings)) = (&kept.listed, listings) {
             // Changes made under other excludes, first.
-            let left_out = run.bisync(listed, true, approved, stop).await?;
+            let left_out = run.sync(listed, Some(&listings), approved, stop).await?;
             if *listed == cloud.excludes {
                 return Ok(left_out);
             }
         }
-        run.bisync(&cloud.excludes, false, approved, stop).await
+        run.sync(&cloud.excludes, None, approved, stop).await
     }
 
     /// Counts the documents of `cloud` that a service keeps but that aren't
@@ -595,15 +602,11 @@ struct Run<'a> {
     cloud: &'a CloudFolder,
     /// The directory with bisync's listings.
     listings: PathBuf,
-    /// Where this sync moves files that it replaces or deletes locally.
+    /// The directory with the files that syncs replaced or deleted locally.
     displaced: PathBuf,
 }
 
 impl Run<'_> {
-    fn unusable(&self, error: &io::Error) -> Failure {
-        failed(format!("{}: {error}", self.listings.display()))
-    }
-
     /// Moves files out of the local directory that the cloud's folder
     /// doesn't have alike, unless that has none at all. Makes the directory
     /// if it is missing.
@@ -649,49 +652,111 @@ impl Run<'_> {
                 .collect()
         };
         let mut unlike = files("differ");
+        // Such as one that can't be read here.
+        unlike.append(&mut files("error"));
         if unlike.is_empty() && files("match").is_empty() && files("missingOnDst").is_empty() {
             return Ok(());
         }
         unlike.append(&mut files("missingOnSrc"));
-        // Such as one that can't be read here.
-        unlike.append(&mut files("error"));
         if unlike.is_empty() {
             return Ok(());
         }
-        // The merge that follows clears it.
-        let list = self.listings.join("unlike");
-        let (written, text) = (list.clone(), unlike.join("\n") + "\n");
-        in_blocking(move || {
-            fs::create_dir_all(written.parent().expect("in the state directory"))?;
-            fs::write(written, text)
-        })
-        .await
-        .map_err(|error| failed(format!("{}: {error}", list.display())))?;
         let set_aside = json!({
             "srcFs": path,
-            "dstFs": self.displaced,
-            "_filter": { "FilesFromRaw": [list] },
+            "dstFs": self.displacing(),
+            "_filter": self.only(unlike).await?,
         });
         self.rclone.run("sync/move", set_aside, stop).await?;
         Ok(())
     }
 
-    /// Runs bisync, comparing with its listings if `compare`, and merging
-    /// both sides otherwise. If it can't copy some files, it runs again
-    /// without them, as it would otherwise hold up most of the rest, and
-    /// they are returned.
-    async fn bisync(
+    /// rclone's filter for `files` alone.
+    async fn only(&self, files: Vec<String>) -> Result<Value, Failure> {
+        let (dir, list) = (self.listings.clone(), self.listings.join("files"));
+        let filter = json!({ "FilesFromRaw": [list] });
+        let written = in_blocking(move || {
+            fs::create_dir_all(dir)?;
+            fs::write(list, files.join("\n") + "\n")
+        });
+        written
+            .await
+            .map_err(|error| unusable(&self.listings, &error))?;
+        Ok(filter)
+    }
+
+    /// Where files go that this sync replaces or deletes locally, until it
+    /// finishes.
+    fn displacing(&self) -> PathBuf {
+        self.displaced.join("unfinished")
+    }
+
+    /// Puts files that an unfinished sync moved out back where there is
+    /// none now. rclone moves a file out before it gets the new version,
+    /// so it would look deleted. Those that `listings` don't have were
+    /// deleted by a sync that did finish, though the daemon didn't see it.
+    async fn put_back(&self, listings: Option<&Listings>) -> Result<(), Failure> {
+        let displacing = self.displacing();
+        let exists = in_blocking(move || displacing.try_exists()).await;
+        if !exists.map_err(|error| unusable(&self.displaced, &error))? {
+            return Ok(());
+        }
+        let filter = match listings {
+            Some(listings) => self.only(listings.files()).await?,
+            // A merge deletes nothing.
+            None => json!({}),
+        };
+        let back = json!({
+            "srcFs": self.displacing(),
+            "dstFs": self.cloud.path,
+            "deleteEmptySrcDirs": true,
+            "_config": { "IgnoreExisting": true },
+            "_filter": filter,
+        });
+        // Even if the sync was told to stop.
+        let (_, mut never) = watch::channel(false);
+        self.rclone.run("sync/move", back, &mut never).await?;
+        Ok(())
+    }
+
+    /// Files what was moved out under the current time, to be kept for the
+    /// Retention Window.
+    async fn finish_displacing(&self) -> Result<(), Failure> {
+        let (from, to) = (self.displacing(), self.displaced.clone());
+        let finished = in_blocking(move || {
+            if !from.try_exists()? || fs::remove_dir(&from).is_ok() {
+                return Ok(());
+            }
+            let now = Timestamp::now().to_string();
+            let mut to = to.join(&now);
+            for n in 2.. {
+                if !to.try_exists()? {
+                    break;
+                }
+                to.set_file_name(format!("{now}-{n}"));
+            }
+            fs::rename(from, to)
+        });
+        finished
+            .await
+            .map_err(|error| unusable(&self.displaced, &error))
+    }
+
+    /// Makes both sides the same, comparing them with `listings`, or
+    /// without any, merging them. Returns the files that it left out as they
+    /// can't be synced.
+    async fn sync(
         &self,
         excludes: &[String],
-        compare: bool,
+        listings: Option<&Listings>,
         approved: bool,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<LeftOut, Failure> {
-        // Until it finishes, a merge leaves listings of what it meant to do.
         let listed = |listed: Option<Vec<String>>| {
             self.clouds.update(self.name, |kept| kept.listed = listed);
         };
-        if !compare {
+        if listings.is_none() {
+            // Until it finishes, a merge leaves listings of what it meant to
+            // do.
             listed(None);
             let listings = self.listings.clone();
             in_blocking(move || {
@@ -699,9 +764,56 @@ impl Run<'_> {
                 fs::create_dir_all(&listings)
             })
             .await
-            .map_err(|error| self.unusable(&error))?;
+            .map_err(|error| unusable(&self.listings, &error))?;
         }
         let mut left_out = LeftOut::new();
+        let synced = self
+            .bisync(excludes, listings, approved, &mut left_out, stop)
+            .await;
+        // The files left out keep their history, or else the next sync would
+        // take them for new on both sides.
+        if let Some(listings) = listings.cloned() {
+            let (failed, left_out) = (synced.is_err(), left_out.clone());
+            in_blocking(move || {
+                if failed {
+                    listings.write_without(&LeftOut::new()).map(|_| ())
+                } else {
+                    listings.append(&left_out)
+                }
+            })
+            .await
+            .map_err(|error| unusable(&self.listings, &error))?;
+        }
+        match synced {
+            Ok(()) => {
+                self.finish_displacing().await?;
+                listed(Some(excludes.to_vec()));
+                Ok(left_out)
+            }
+            Err(error) => {
+                if error
+                    .to_string()
+                    .contains("cannot find prior Path1 or Path2 listings")
+                {
+                    // They are another folder's, so the next sync merges.
+                    listed(None);
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Runs bisync. If it can't sync some files, it runs again without
+    /// them, as they would otherwise hold up most of the rest, and they are
+    /// added to `left_out`.
+    async fn bisync(
+        &self,
+        excludes: &[String],
+        listings: Option<&Listings>,
+        approved: bool,
+        left_out: &mut LeftOut,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<(), Error> {
         let mut force = approved;
         let mut pass = 1;
         loop {
@@ -709,9 +821,9 @@ impl Run<'_> {
                 "path1": remote(self.name, self.cloud, ""),
                 "path2": self.cloud.path,
                 "workdir": self.listings,
-                "backupdir2": self.displaced,
-                "resync": !compare,
-                "resyncMode": if compare { "none" } else { "newer" },
+                "backupdir2": self.displacing(),
+                "resync": listings.is_none(),
+                "resyncMode": if listings.is_none() { "newer" } else { "none" },
                 "force": force,
                 "maxDelete": MAX_DELETE,
                 "conflictResolve": "newer",
@@ -723,42 +835,45 @@ impl Run<'_> {
                     "PartialSuffix": PARTIAL_SUFFIX,
                     "UseListR": true,
                 },
-                "_filter": { "ExcludeRule": excluding(excludes, &left_out) },
+                "_filter": { "ExcludeRule": excluding(excludes, left_out) },
             });
-            let error = match self.rclone.run("sync/bisync", sync, stop).await {
-                Ok(_) => {
-                    listed(Some(excludes.to_vec()));
-                    return Ok(left_out);
-                }
-                Err(error) => error,
+            let Err(error) = self.rclone.run("sync/bisync", sync, stop).await else {
+                return Ok(());
             };
-            let Error::Rclone { message, files } = &error else {
-                return Err(error.into());
-            };
-            if message.contains("cannot find prior Path1 or Path2 listings") {
-                // They are another folder's, so the next sync merges.
-                listed(None);
+            if let Err(Failure::Trouble(_, problem)) = self.put_back(listings).await {
+                // The next sync tries that again first.
+                tracing::warn!(cloud = %self.name, error = problem, "can't put files back");
+                return Err(error);
             }
+            let Error::Rclone { message, files } = &error else {
+                return Err(error);
+            };
             let known = left_out.len();
             left_out.extend(files.clone());
-            let again = left_out.len() > known && left_out.len() <= MAX_LEFT_OUT;
-            // It refuses to replace every file, as when there is only one.
+            // It refuses to replace every file, as when there is only one,
+            // but not before it has checked how many it would delete.
             let all_changed = !force && message.contains("all files were changed");
-            if pass == PASSES || !(again || all_changed) {
-                return Err(error.into());
+            force |= all_changed;
+            if pass == PASSES || !(left_out.len() > known || all_changed) {
+                return Err(error);
             }
             pass += 1;
-            // It got past its check of how much it would delete, and files
-            // left out would look deleted.
-            force = true;
-            if compare {
-                let listings = self.listings.clone();
-                in_blocking(move || restore_listings(&listings))
-                    .await
-                    .map_err(|error| self.unusable(&error))?;
+            if let Some(listings) = listings.cloned() {
+                // Or else those left out would look deleted.
+                let left_out = left_out.clone();
+                let written = in_blocking(move || listings.write_without(&left_out)).await;
+                // Without any others, there is nothing left to compare.
+                if !written.unwrap_or(false) {
+                    return Err(error);
+                }
             }
         }
     }
+}
+
+/// That heighliner's own `path` can't be used.
+fn unusable(path: &Path, error: &io::Error) -> Failure {
+    failed(format!("{}: {error}", path.display()))
 }
 
 /// `left_out` as a sentence.
@@ -772,7 +887,7 @@ fn describe(left_out: &LeftOut) -> String {
         0 => String::new(),
         more => format!(" and {more} more"),
     };
-    format!("can't copy {}{more}; the rest is in sync", named.join(", "))
+    format!("can't sync {}{more}; the rest is in sync", named.join(", "))
 }
 
 /// rclone's patterns for leaving out what matches `excludes`, the files of
@@ -816,42 +931,106 @@ fn declared(db: &Mutex<ConfigDb>) -> BTreeMap<CloudName, CloudFolder> {
     clouds.unwrap_or_default().folders
 }
 
-/// Readies the listings in `dir` for the next sync to compare with, and
-/// returns whether there are any of both sides.
-///
-/// bisync sets them aside when it fails, to be told what to do. They still
-/// serve: what that sync did get to is the same on both sides, which bisync
-/// leaves be, and the rest still differs from them. Those of an empty folder
-/// don't, nor do ones lost in a crash, which are empty too.
-fn restore_listings(dir: &Path) -> io::Result<bool> {
-    let mut found = 0;
-    // Read whole first, as what is renamed could come up again.
-    let entries: Vec<_> = match fs::read_dir(dir) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        entries => entries?.collect::<Result<_, _>>()?,
-    };
-    for entry in entries {
-        let path = entry.path();
-        let listing = match path.extension().and_then(OsStr::to_str) {
-            Some("lst") => path,
-            Some("lst-err") => {
-                let listing = path.with_extension("lst");
-                fs::rename(&path, &listing)?;
-                listing
-            }
-            // No other sync runs, so its rclone died.
-            Some("lck") => {
-                fs::remove_file(&path)?;
-                continue;
-            }
-            _ => continue,
+/// bisync's listings of both sides, by path, as the last sync that finished
+/// left them.
+#[derive(Clone)]
+struct Listings(BTreeMap<PathBuf, String>);
+
+impl Listings {
+    /// Reads those in `dir`, if there are any files in both.
+    ///
+    /// bisync sets them aside when it fails, to be told what to do. They
+    /// still serve: what that sync did get to is the same on both sides,
+    /// which bisync leaves be, and the rest still differs from them. Those of
+    /// an empty folder don't, nor do ones lost in a crash, which are empty
+    /// too.
+    fn read(dir: &Path) -> io::Result<Option<Self>> {
+        let mut found = BTreeMap::new();
+        let entries = match fs::read_dir(dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            entries => entries?,
         };
-        let listing = fs::read_to_string(listing)?;
-        if listing.lines().any(|line| !line.starts_with('#')) {
-            found += 1;
+        for entry in entries {
+            let path = entry?.path();
+            match path.extension().and_then(OsStr::to_str) {
+                Some("lst") => {
+                    let text = fs::read_to_string(&path)?;
+                    found.entry(path).or_insert(text);
+                }
+                Some("lst-err") => {
+                    let text = fs::read_to_string(&path)?;
+                    found.insert(path.with_extension("lst"), text);
+                }
+                // No other sync runs, so its rclone died.
+                Some("lck") => fs::remove_file(path)?,
+                _ => {}
+            }
         }
+        found.retain(|_, text| has_entries(text));
+        let listings = Self(found);
+        if listings.0.len() != 2 {
+            return Ok(None);
+        }
+        listings.write_without(&LeftOut::new())?;
+        Ok(Some(listings))
     }
-    Ok(found == 2)
+
+    /// Writes them for bisync to compare with, but for the lines of
+    /// `left_out`, and returns whether both still have any files.
+    fn write_without(&self, left_out: &LeftOut) -> io::Result<bool> {
+        let mut any = true;
+        for (path, text) in &self.0 {
+            let lines = text.split_inclusive('\n');
+            let kept: String = lines.filter(|line| !lists(line, left_out)).collect();
+            any &= has_entries(&kept);
+            atomic::write(path, kept.as_bytes(), 0o600)?;
+            match fs::remove_file(path.with_extension("lst-err")) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(any)
+    }
+
+    /// The paths they list.
+    fn files(&self) -> Vec<String> {
+        let lines = self.0.values().flat_map(|text| text.lines());
+        let files: BTreeSet<String> = lines.filter_map(listed_path).collect();
+        files.into_iter().collect()
+    }
+
+    /// Adds their lines of `left_out` to the listings that bisync has since
+    /// written.
+    fn append(&self, left_out: &LeftOut) -> io::Result<()> {
+        if left_out.is_empty() {
+            return Ok(());
+        }
+        for (path, text) in &self.0 {
+            let mut now = fs::read_to_string(path)?;
+            now.extend(
+                text.split_inclusive('\n')
+                    .filter(|line| lists(line, left_out)),
+            );
+            atomic::write(path, now.as_bytes(), 0o600)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether `listing` lists anything.
+fn has_entries(listing: &str) -> bool {
+    listing.lines().any(|line| !line.starts_with('#'))
+}
+
+/// The path that `line` of a listing ends in, in quotes.
+fn listed_path(line: &str) -> Option<String> {
+    let (_, path) = line.split_once(" \"")?;
+    serde_json::from_str(&format!("\"{path}")).ok()
+}
+
+/// Whether `line` of a listing is of one of `files`.
+fn lists(line: &str, files: &LeftOut) -> bool {
+    listed_path(line).is_some_and(|path| files.contains_key(&path))
 }
 
 /// How many files under `dir` a sync set aside as the older version of one

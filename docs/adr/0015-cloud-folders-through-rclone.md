@@ -32,10 +32,14 @@ the user can open, as it does Syncthing.
   only way back for what syncing deletes there; what it replaces or deletes
   locally is kept for the Retention Window.
 - Google's own documents aren't files, so they aren't synced, only counted.
-- One file that bisync can't copy fails its whole run, so heighliner puts back
-  the listings it compares with and runs it again without that file, which it
-  reports. This relies on the listings' file names, which tests with a real
-  rclone cover.
+- One file that bisync can't copy fails its whole run, so heighliner runs it
+  again without that file, which it reports. It takes the file's line out of
+  the listings that bisync compares with, so that the file doesn't look
+  deleted, and puts it back afterwards, so that it doesn't look new. This
+  relies on the listings' names and format, which tests with a real rclone
+  cover.
+- rclone moves a local file out before it downloads the new version, so after
+  a sync that didn't finish, heighliner puts back what is missing.
 - If the listings are lost, the next sync merges both sides: deletions since
   the last one come undone, and the newer version of a file wins.
 - Two Nodes don't know of each other's syncs. If both changed a file and sync

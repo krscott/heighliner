@@ -101,7 +101,8 @@ enum Command {
         #[arg(long)]
         backup_password_file: Option<PathBuf>,
         /// The API socket of an rclone, run with `rclone rcd
-        /// --use-json-log`, that syncs this Node's Cloud Folders. Without it, none are synced.
+        /// --use-json-log`, that syncs this Node's Cloud Folders. Without
+        /// it, none are synced.
         #[arg(long)]
         rclone_socket: Option<PathBuf>,
     },

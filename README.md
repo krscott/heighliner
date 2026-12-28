@@ -466,7 +466,8 @@ empty, it gets the directory's files instead. After that:
   anything sync while either side is missing or suddenly empty, as when a disk
   isn't mounted; to go on, put any file in it.
 - A file that can't be copied, such as one without read permission, is left out
-  and reported, and the rest syncs.
+  and reported, and the rest syncs. A directory that can't be read stops the
+  sync; exclude it, as `/lost+found/**`.
 - Google Docs, Sheets and Slides aren't files, so they aren't synced, or in a
   Backup of the directory. The Data page says how many there are. A directory
   deleted locally comes back empty if the cloud's has any. Drive shortcuts and
@@ -479,9 +480,9 @@ directory in a [Backup](#backups) on one Node. See [ADR
 
 ## Config file
 
-Each Node's Replicas, Databases, [Backups](#backups), [Apps](#apps),
-[Cloud Folders](#cloud-folders), TVs and web links are declared in its config file, TOML at
-`services.heighliner.configFile`, by default `~/.config/heighliner/config.toml`
+Each Node's Replicas, Databases, [Backups](#backups), [Apps](#apps), [Cloud
+Folders](#cloud-folders), TVs and web links are declared in its config file,
+TOML at `services.heighliner.configFile`, by default `~/.config/heighliner/config.toml`
 (`$XDG_CONFIG_HOME/heighliner/config.toml` when the daemon runs with that set
 to an absolute path). It's the source of truth for them: the daemon rereads it
 when it changes, and the CLI and web UI edit it, on any Node, by asking the

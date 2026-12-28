@@ -4,8 +4,9 @@
 
 A control plane for your Tailscale fleet. It tracks directories across the fleet
 and keeps them replicated with Syncthing, moves Bluetooth Peripherals, such
-as a headset, from one Node to another, and turns your phone into a Node's
-touchpad and keyboard, or into the remote of a TV on a Node's LAN. See
+as a headset, from one Node to another, turns your phone into a Node's
+touchpad and keyboard, or into the remote of a TV on a Node's LAN, and syncs
+directories with cloud storage such as Google Drive. See
 [GLOSSARY.md](GLOSSARY.md) for the vocabulary and [docs/adr](docs/adr) for the
 foundational decisions.
 
@@ -13,7 +14,8 @@ Each Node runs a heighliner daemon and a Syncthing instance that heighliner
 configures completely. Each Node declares its Replicas in a config file of its
 own, and Nodes find each other over Tailscale and share what they declare.
 Replication keeps going while Nodes can't reach each other. Syncthing only
-talks over the tailnet.
+talks over the tailnet; only [Cloud Folders](#cloud-folders), if you enable
+them, use the internet.
 
 ## Install
 
@@ -407,11 +409,80 @@ Jellyfin = "http://media:8096"
 Links and Apps open in the same tab. Use an HTTP or HTTPS URL reachable from
 the device running the browser.
 
+## Cloud Folders
+
+A Cloud Folder is a folder in a cloud storage account that a Node keeps in
+two-way sync with a local directory, through [rclone](https://rclone.org).
+The directory holds full copies, so it opens as fast as any other and works
+offline. Only Google Drive is tested, but any service rclone supports can be
+declared.
+
+On each Node that wants one, set `services.heighliner.cloud.enable = true;` and
+declare it in the Node's [config file](#config-file):
+
+```toml
+[clouds.gdrive]
+service = "drive"          # rclone's name for the storage service
+path = "~/gdrive"          # absolute, or under the user's home
+folder = "work"            # optional; all of the account otherwise
+excludes = ["*.iso"]       # optional; rclone filter patterns
+every_minutes = 5          # optional; how often it syncs
+paused = false             # optional
+client_id_file = "/run/secrets/id"         # optional, with the next: an app
+client_secret_file = "/run/secrets/secret" # of your own to log in with
+```
+
+Then log in, once per Node, in the browser that opens on it:
+
+```console
+$ heighliner cloud login gdrive
+$ heighliner cloud
+  gdrive on laptop: synced at 2026-11-21T07:39:10Z
+    Google Drive and /home/alice/gdrive
+```
+
+Google limits the app rclone logs in with by default, so [make your
+own](https://rclone.org/drive/#making-your-own-client-id) for a large Drive. For
+a service without a browser login, add `--all` to answer all of rclone's
+questions, such as for a key. Heighliner keeps the login in
+`/var/lib/heighliner/rclone`, apart from rclone's own configuration, and
+deletes it when the Cloud Folder is removed from the config file.
+
+The first sync makes the directory like the cloud's folder: files there that
+the cloud doesn't have, or has another version of, are moved out. Start from
+an existing copy to download only what differs. If the cloud's folder is
+empty, it gets the directory's files instead. After that:
+
+- Changes go both ways every few minutes, or at once with
+  `heighliner cloud sync gdrive` or the Data page's **Sync now**.
+- If both sides changed a file, the newer version keeps the name and the older
+  is kept beside it, as `budget.conflict1.xlsx`. Heighliner reports it until
+  you delete or rename it.
+- Files that syncing replaces or deletes in the directory are kept under
+  `/var/lib/heighliner/cloud` for the Retention Window. Those it deletes in the
+  cloud go to the service's trash; a service without one deletes them for good.
+- A sync that would delete more than 10% of either side's files does nothing
+  until you approve it with `heighliner cloud sync gdrive --approve`. Nor does
+  anything sync while either side is missing or suddenly empty, as when a disk
+  isn't mounted; to go on, put any file in it.
+- A file that can't be copied, such as one without read permission, is left out
+  and reported, and the rest syncs. A directory that can't be read stops the
+  sync; exclude it, as `/lost+found/**`.
+- Google Docs, Sheets and Slides aren't files, so they aren't synced, or in a
+  Backup of the directory. The Data page says how many there are. A directory
+  deleted locally comes back empty if the cloud's has any. Drive shortcuts and
+  local symlinks aren't synced either.
+
+Declare it on as many Nodes as you like; each syncs with the cloud by itself.
+Its directory can't overlap an Item's Replica. To keep history, name the
+directory in a [Backup](#backups) on one Node. See [ADR
+0015](docs/adr/0015-cloud-folders-through-rclone.md).
+
 ## Config file
 
-Each Node's Replicas, Databases, [Backups](#backups), [Apps](#apps), TVs and
-web links are declared in its config file, TOML at
-`services.heighliner.configFile`, by default `~/.config/heighliner/config.toml`
+Each Node's Replicas, Databases, [Backups](#backups), [Apps](#apps), [Cloud
+Folders](#cloud-folders), TVs and web links are declared in its config file,
+TOML at `services.heighliner.configFile`, by default `~/.config/heighliner/config.toml`
 (`$XDG_CONFIG_HOME/heighliner/config.toml` when the daemon runs with that set
 to an absolute path). It's the source of truth for them: the daemon rereads it
 when it changes, and the CLI and web UI edit it, on any Node, by asking the
@@ -429,7 +500,8 @@ retention_days = 90      # optional; the Retention Window otherwise
 adopt = true             # optional; may start where files already are
 ```
 
-TVs are declared only by hand, each by its name, as `[tvs.den]` above.
+TVs and Cloud Folders are declared only by hand, each by its name, as
+`[tvs.den]` and `[clouds.gdrive]` above.
 
 `heighliner app add` declares an App:
 

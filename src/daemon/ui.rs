@@ -20,11 +20,12 @@ use maud::{DOCTYPE, Markup, html};
 use self::bar::{Here, Place, Section};
 use super::api::Api;
 use crate::api::{
-    self, BackupStatus, DatabaseStatus, DestinationStatus, DocumentConflicts, ItemStatus,
-    NodeStatus, Peripheral, Peripherals, Placement, PullState, PullStatus, Reach, ReplicaStatus,
-    Replication, Status,
+    self, BackupStatus, CloudStatus, DatabaseStatus, DestinationStatus, DocumentConflicts,
+    ItemStatus, NodeStatus, Peripheral, Peripherals, Placement, PullState, PullStatus, Reach,
+    ReplicaStatus, Replication, Status,
 };
 use crate::bluetooth;
+use crate::cloud::{Remedy, TroubleKind, remedy};
 use crate::config::Config;
 use crate::database::{DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
@@ -37,6 +38,7 @@ use crate::tailscale::LocalApi;
 const ITEMS: &str = "/items";
 /// The Data page's Backups.
 const BACKUPS: &str = "/items#backups";
+const CLOUDS: &str = "/items#clouds";
 /// The Data page's Databases.
 const DATABASES: &str = "/items#databases";
 
@@ -587,6 +589,101 @@ fn backup_card(now: Timestamp, status: &Status, backup: &BackupStatus) -> Markup
     }
 }
 
+/// A Cloud Folder: where it is on both sides, how it goes, and, on its own
+/// Node's page, a button to sync it now.
+fn cloud_card(now: Timestamp, status: &Status, shown: &CloudStatus) -> Markup {
+    let (name, cloud) = (&shown.name, &shown.cloud);
+    let here = shown.node == status.node;
+    let live = here
+        || status
+            .nodes
+            .iter()
+            .any(|node| node.node == shown.node && matches!(node.reach, Reach::Live { .. }));
+    let syncing = shown.state.as_ref().and_then(|state| state.syncing_since);
+    let trouble = shown
+        .state
+        .as_ref()
+        .and_then(|state| state.trouble.as_ref())
+        .filter(|_| !cloud.paused);
+    let set_up = trouble.is_none_or(|trouble| trouble.kind != TroubleKind::Disabled);
+    html! {
+        li.card {
+            p.title {
+                (name) " " span.note { "on " (shown.node_name()) }
+                @if shown.departed { " " span.badge.idle { "departed" } }
+            }
+            p.note { (cloud.place()) " and " (cloud.path) }
+            p {
+                @if cloud.paused {
+                    span.badge.idle { "paused" }
+                } @else if let Some(since) = syncing {
+                    span.badge.busy { "syncing" } " " span.note { "started " (time_ago(now, since)) }
+                } @else if let Some(trouble) = trouble {
+                    @match trouble.kind {
+                        TroubleKind::Login => span.badge.bad { "not logged in" },
+                        TroubleKind::Approval => span.badge.warn { "waiting for you" },
+                        TroubleKind::Files => span.badge.warn { "some files not synced" },
+                        TroubleKind::Disabled | TroubleKind::Failed => span.badge.bad { "not syncing" },
+                    }
+                } @else if shown.state.as_ref().is_some_and(|state| state.synced_at.is_some()) {
+                    span.badge.good { "in sync" }
+                } @else {
+                    span.badge.unknown { "not synced yet" }
+                }
+                @if let Some(at) = shown.state.as_ref().and_then(|state| state.synced_at) {
+                    " " span.note { "last synced " (time_ago(now, at)) }
+                }
+            }
+            @if let Some(trouble) = trouble {
+                p.note { (trouble.message) }
+                @if let Some(Remedy { lead, command }) = remedy(trouble.kind, name) {
+                    p.note { "To go on, " (lead) " " code { (command) } " on " (shown.node_name()) }
+                }
+            }
+            @if let Some(state) = &shown.state {
+                @if state.conflicts > 0 {
+                    p {
+                        span.badge.warn { (count(state.conflicts as u64, "conflicting file", "conflicting files")) }
+                        " " span.note { "changed on both sides; delete or rename each once you've kept what you need" }
+                    }
+                    ul.replicas {
+                        @for path in &state.conflicting { li { code { (crate::cli::quoted(path)) } } }
+                    }
+                    @if state.conflicts > state.conflicting.len() {
+                        p.note { "and " (state.conflicts - state.conflicting.len()) " more" }
+                    }
+                }
+                @if let Some(documents) = state.documents.filter(|documents| *documents > 0) {
+                    p.note {
+                        (count(documents, "Google document", "Google documents"))
+                        " not synced, as only files are"
+                    }
+                }
+                @if let Some(displaced) = &state.displaced {
+                    p.note { "Files that syncing replaced or deleted here: " code { (displaced) } }
+                }
+            }
+            @if !live && !shown.departed {
+                p.stale {
+                    @match shown.read_at {
+                        Some(at) => { "As of " (time_ago(now, at)) "; its Node is unreachable" }
+                        None => "Its Node hasn't been reached",
+                    }
+                }
+            } @else if shown.state.is_none() && !shown.departed {
+                p.stale { "Its Node hasn't said how it goes" }
+            }
+            @if here && set_up && !cloud.paused && syncing.is_none() {
+                div.actions {
+                    form.inline method="post" action=(local(actions::sync_cloud(name))) {
+                        button aria-label=(format!("Sync {name} now")) { "Sync now" }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `n` things, as `one` or `many` of them.
 fn count(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
@@ -956,7 +1053,7 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                             details.confirm {
                                 summary.danger { "Forget Node" }
                                 p.note {
-                                    "Remove all this Node's Replicas, Database Declarations, Backups, Apps and links from the Fleet. Local data and snapshots stay. If the Node returns, its configuration applies again."
+                                    "Remove all this Node's Replicas, Database Declarations, Backups, Apps, links and Cloud Folders from the Fleet. Local data and snapshots stay. If the Node returns, its configuration applies again."
                                 }
                                 form method="post" action=(local(actions::FORGET)) {
                                     input type="hidden" name="node" value=(node.node);
@@ -977,8 +1074,8 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     page(status, &api.here(), place, "Fleet", StatusCode::OK, main)
 }
 
-/// The Data section's page: its alerts, the Items, the Backups and this
-/// Node's Databases.
+/// The Data section's page: its alerts, the Items, the Backups, the Cloud
+/// Folders and this Node's Databases.
 async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
     let status = &status;
@@ -1028,6 +1125,14 @@ async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
                 h2 { "Backups" }
                 ul.cards {
                     @for backup in &status.backups { (backup_card(now, status, backup)) }
+                }
+            }
+        }
+        @if !status.clouds.is_empty() {
+            section #clouds {
+                h2 { "Cloud Folders" }
+                ul.cards {
+                    @for cloud in &status.clouds { (cloud_card(now, status, cloud)) }
                 }
             }
         }

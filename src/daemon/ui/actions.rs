@@ -17,10 +17,11 @@ use axum::routing::post;
 use maud::html;
 use serde::Deserialize;
 
-use super::{CONFLICTS, DATABASES, ITEMS, PERIPHERALS, item_href, outcome_page};
+use super::{CLOUDS, CONFLICTS, DATABASES, ITEMS, PERIPHERALS, item_href, outcome_page};
 use crate::api::{
     self, AddDatabase, AddReplica, CreateDatabase, Done, PeripheralAction, Resolve, Track,
 };
+use crate::cloud::CloudName;
 use crate::daemon::api::{Api, Refusal};
 use crate::database::DatabaseId;
 use crate::http::percent_encode;
@@ -41,6 +42,10 @@ pub(super) fn database_paused(database: DatabaseId) -> String {
 
 pub(super) fn remove_database(database: DatabaseId) -> String {
     format!("/ui/databases/{database}/remove")
+}
+
+pub(super) fn sync_cloud(name: &CloudName) -> String {
+    format!("/ui/clouds/{name}/sync")
 }
 
 pub(super) fn item_paused(item: ItemId) -> String {
@@ -80,6 +85,7 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
         .route(KEEP, post(keep::<T>))
         .route(SWAP, post(swap::<T>))
         .route(FORGET, post(forget::<T>))
+        .route("/ui/clouds/{name}/sync", post(sync_cloud_now::<T>))
         .route(PERIPHERAL, post(peripheral::<T>))
         .route(CREATE_DATABASE, post(create_database::<T>))
         .route(JOIN_DATABASE, post(join_database::<T>))
@@ -356,6 +362,20 @@ async fn to_databases<T: LocalApi + Clone, R>(
     match result {
         Ok(_) => Redirect::to(&super::local(DATABASES)).into_response(),
         Err(refused) => done(api, what, Err(refused), ITEMS.to_owned()).await,
+    }
+}
+
+/// Syncs one of this Node's Cloud Folders now.
+async fn sync_cloud_now<T: LocalApi + Clone>(
+    State(api): State<Api<T>>,
+    Path(name): Path<CloudName>,
+) -> Response {
+    match api.sync_cloud(&name, false) {
+        Ok(()) => Redirect::to(&super::local(CLOUDS)).into_response(),
+        Err(refused) => {
+            let what = "sync the Cloud Folder";
+            done(&api, what, Err(refused), ITEMS.to_owned()).await
+        }
     }
 }
 

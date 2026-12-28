@@ -927,3 +927,75 @@ fn apps_that_cant_be_served_are_refused() {
         assert!(error.contains(expected), "{text}: {error}");
     }
 }
+
+#[test]
+fn cloud_folders_are_read_and_recovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = file(&dir.path().join("config.toml"));
+    let text = r#"
+[clouds.gdrive]
+service = "drive"
+path = "~/gdrive"
+
+[clouds.work]
+service = "dropbox"
+path = "/srv/work"
+folder = "Teams/a"
+excludes = ["*.iso"]
+every_minutes = 30
+paused = true
+client_id_file = "/run/secrets/id"
+client_secret_file = "~/secret"
+"#;
+    let declared = config.parse(text).unwrap();
+    let folder = |name: &str| &declared.clouds.folders[&CloudName::new(name).unwrap()];
+    assert_eq!(folder("gdrive").every_minutes.get(), 5);
+    assert!(!folder("gdrive").paused);
+    assert_eq!(folder("work").folder, "Teams/a");
+    config.create(&declared).unwrap();
+    assert_eq!(
+        config.parse(&config.read().unwrap().unwrap()).unwrap(),
+        declared
+    );
+}
+
+#[test]
+fn cloud_folders_that_cant_sync_are_refused() {
+    let config = file(Path::new("config.toml"));
+    let replica = "[replicas.0f8fad5b-d9cb-469f-a165-70867728950e]\nname = 'docs'\npath = '/a/docs'\nrole = 'peer'\n";
+    for (settings, expected) in [
+        ("path = '/a'", "service"),
+        ("service = 'drive'", "path"),
+        ("service = 'drive,x'\npath = '/b'", "clouds.g.service"),
+        ("service = 'drive'\npath = 'b'", "clouds.g.path"),
+        (
+            "service = 'drive'\npath = '/b'\nfolder = '/x'",
+            "clouds.g.folder",
+        ),
+        (
+            "service = 'drive'\npath = '/b'\nexcludes = ['']",
+            "clouds.g.excludes",
+        ),
+        (
+            "service = 'drive'\npath = '/b'\nevery_minutes = 0",
+            "nonzero",
+        ),
+        (
+            "service = 'drive'\npath = '/b'\nclient_id_file = '/x'",
+            "client_secret_file",
+        ),
+        ("service = 'drive'\npath = '/b'\nmount = true", "mount"),
+        (
+            "service = 'drive'\npath = '/a'",
+            "overlaps the replica of docs at /a/docs",
+        ),
+        (
+            "service = 'drive'\npath = '/b'\n[clouds.h]\nservice = 'drive'\npath = '/b/c'",
+            "clouds.h.path: overlaps clouds.g's",
+        ),
+    ] {
+        let text = format!("{replica}[clouds.g]\n{settings}");
+        let error = config.parse(&text).unwrap_err().to_string();
+        assert!(error.contains(expected), "{settings}: {error}");
+    }
+}

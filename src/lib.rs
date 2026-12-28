@@ -9,6 +9,7 @@ pub mod auth;
 pub mod backup;
 pub mod bluetooth;
 pub mod cli;
+pub mod cloud;
 pub mod config;
 pub mod config_file;
 pub mod couchdb;

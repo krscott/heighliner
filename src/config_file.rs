@@ -59,6 +59,21 @@
 //! Jellyfin = "http://media:8096"
 //! ```
 //!
+//! and its Cloud Folders, each keyed by its name (ADR-0015), which are only
+//! declared by hand:
+//!
+//! ```toml
+//! [clouds.gdrive]
+//! service = "drive"          # rclone's name for the storage service
+//! path = "~/gdrive"          # absolute, or under the home
+//! folder = "work"            # optional; all of the account otherwise
+//! excludes = ["*.tmp"]       # optional; rclone filter patterns
+//! every_minutes = 5          # optional; how often it syncs
+//! paused = false             # optional
+//! client_id_file = "/run/secrets/id"         # optional, with the next:
+//! client_secret_file = "/run/secrets/secret" # an app of your own to log in with
+//! ```
+//!
 //! Edits keep the file's comments and ordering. A write resolves symlinks
 //! first, then writes a temporary file next to the target and renames it
 //! over the target, so the write is atomic and a symlinked file stays a
@@ -78,6 +93,7 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::app::{App, AppName, AppPort, LinkUrl, NodeMenu};
 use crate::backup::{Backup, BackupName, Count, Destination, Keep};
+use crate::cloud::{ClientFiles, CloudFolder, CloudName, NodeClouds, Service};
 use crate::config::Change;
 use crate::database::{self, DatabaseChange, DatabaseDeclaration, DatabaseId, DatabaseName};
 use crate::model::{AbsPath, ExcludePattern, ItemId, Replica, Role};
@@ -124,6 +140,7 @@ pub struct Declared {
     pub backups: BTreeMap<BackupName, Backup>,
     pub tvs: BTreeMap<TvName, Tv>,
     pub menu: NodeMenu,
+    pub clouds: NodeClouds,
 }
 
 /// Edits of what one Node's config file declares, made all or none.
@@ -297,6 +314,23 @@ struct AppDeclaration {
     local_port: NonZeroU16,
 }
 
+/// A Cloud Folder as the file declares it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloudDeclaration {
+    service: String,
+    path: String,
+    #[serde(default)]
+    folder: String,
+    #[serde(default)]
+    excludes: Vec<String>,
+    every_minutes: Option<NonZeroU32>,
+    #[serde(default)]
+    paused: bool,
+    client_id_file: Option<String>,
+    client_secret_file: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contents {
@@ -312,6 +346,8 @@ struct Contents {
     apps: BTreeMap<String, AppDeclaration>,
     #[serde(default)]
     links: BTreeMap<String, String>,
+    #[serde(default)]
+    clouds: BTreeMap<String, CloudDeclaration>,
 }
 
 /// A Node's config file at `path`, where `~` in a path on this Node stands
@@ -464,7 +500,53 @@ impl ConfigFile {
             declared.menu.links.insert(name, url);
         }
         declared.menu.check().map_err(invalid)?;
+        for (key, declaration) in contents.clouds {
+            let name = CloudName::new(key.clone())
+                .map_err(|error| invalid(format!("clouds.{key}: {error}")))?;
+            let cloud = self
+                .cloud(declaration)
+                .map_err(|error| invalid(format!("clouds.{key}.{error}")))?;
+            // Each would sync the other's changes, and its unfinished files.
+            if let Some(replica) = declared
+                .replicas
+                .values()
+                .find(|replica| replica.path().overlaps(&cloud.path))
+            {
+                return Err(invalid(format!(
+                    "clouds.{key}.path: overlaps the replica of {} at {}",
+                    replica.name,
+                    replica.path()
+                )));
+            }
+            declared.clouds.folders.insert(name, cloud);
+        }
+        declared.clouds.check().map_err(invalid)?;
         Ok(declared)
+    }
+
+    fn cloud(&self, declaration: CloudDeclaration) -> Result<CloudFolder, String> {
+        let expand = |what: &str, path: &str| {
+            self.expand(path)
+                .map_err(|error| format!("{what}: {error}"))
+        };
+        let service =
+            Service::new(declaration.service).map_err(|error| format!("service: {error}"))?;
+        let mut cloud = CloudFolder::new(service, expand("path", &declaration.path)?);
+        cloud.folder = declaration.folder;
+        cloud.excludes = declaration.excludes;
+        cloud.paused = declaration.paused;
+        if let Some(every) = declaration.every_minutes {
+            cloud.every_minutes = every;
+        }
+        cloud.client = match (declaration.client_id_file, declaration.client_secret_file) {
+            (None, None) => None,
+            (Some(id), Some(secret)) => Some(ClientFiles {
+                id: expand("client_id_file", &id)?,
+                secret: expand("client_secret_file", &secret)?,
+            }),
+            _ => return Err("client_id_file: it needs client_secret_file, and that it".into()),
+        };
+        Ok(cloud)
     }
 
     /// `path`, a path on this Node, with a leading `~` standing for the
@@ -633,6 +715,10 @@ fn recover(
         doc.insert("links", Item::Table(links));
     }
     declared.menu = recovered.menu.clone();
+    for (name, cloud) in &recovered.clouds.folders {
+        section(doc, "clouds").insert(name.as_str(), Item::Table(cloud_declaration(cloud)));
+    }
+    declared.clouds = recovered.clouds.clone();
     Ok(())
 }
 
@@ -859,6 +945,32 @@ fn app_declaration(app: &App) -> Table {
     let mut table = Table::new();
     table.insert("port", value(i64::from(u16::from(app.port))));
     table.insert("local_port", value(i64::from(app.local_port.get())));
+    table
+}
+
+/// How `cloud` is written to the file, leaving out the settings at their
+/// defaults.
+fn cloud_declaration(cloud: &CloudFolder) -> Table {
+    let mut table = Table::new();
+    table.insert("service", value(cloud.service.as_str()));
+    table.insert("path", value(cloud.path.as_str()));
+    if !cloud.folder.is_empty() {
+        table.insert("folder", value(cloud.folder.as_str()));
+    }
+    if !cloud.excludes.is_empty() {
+        let excludes: Array = cloud.excludes.iter().map(String::as_str).collect();
+        table.insert("excludes", value(excludes));
+    }
+    if cloud.every_minutes != crate::cloud::DEFAULT_EVERY_MINUTES {
+        table.insert("every_minutes", value(i64::from(cloud.every_minutes.get())));
+    }
+    if cloud.paused {
+        table.insert("paused", value(true));
+    }
+    if let Some(client) = &cloud.client {
+        table.insert("client_id_file", value(client.id.as_str()));
+        table.insert("client_secret_file", value(client.secret.as_str()));
+    }
     table
 }
 

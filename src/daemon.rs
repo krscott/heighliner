@@ -24,6 +24,7 @@ use crate::app::{App, AppName};
 use crate::auth::{self, Authorizer};
 use crate::backup::Backups;
 use crate::bluetooth::{Bluetooth, Bluez};
+use crate::cloud::run::Clouds;
 use crate::config::{BACKUP_KIND, Config, ConfigDb};
 use crate::config_file::{self, ConfigFile, Declared};
 use crate::couchdb;
@@ -286,6 +287,8 @@ pub struct Daemon<T> {
     https: Option<(u16, PathBuf)>,
     /// This Node's part in Backups, if it takes part.
     backups: Option<Arc<Backups>>,
+    /// This Node's Cloud Folders, if it takes part in them.
+    clouds: Option<Arc<Clouds>>,
     tvs: Arc<Tvs>,
     /// What came of serving each of this Node's Apps.
     app_outcomes: apps::Outcomes,
@@ -331,7 +334,8 @@ impl StateFile {
 }
 
 /// This Node's config file and what it last declared, which the records
-/// of this Node's Replicas, Databases, Backups, Apps and links follow.
+/// of this Node's Replicas, Databases, Backups, Apps, links and Cloud
+/// Folders follow.
 ///
 /// A daemon that starts without the file writes it after its first pull
 /// round, from the records it saved and what the Nodes it reaches know of
@@ -421,6 +425,7 @@ impl Declarations {
                             backups = own.backups.len(),
                             apps = own.menu.apps.len(),
                             links = own.menu.links.len(),
+                            clouds = own.clouds.folders.len(),
                             "wrote this Node's declarations to its new config file"
                         );
                         self.reload(db, true)
@@ -645,6 +650,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             remote_input: RemoteInput::Off,
             https: None,
             backups: None,
+            clouds: None,
             tvs: Arc::new(Tvs::open(state_dir)),
             app_outcomes: Arc::default(),
             couchdb: None,
@@ -701,6 +707,14 @@ impl<T: LocalApi + Clone> Daemon<T> {
             replicator: self.couchdb.as_ref()?.replicator(),
             claimed: self.claimed.clone(),
         }))
+    }
+
+    /// Makes the daemon sync this Node's Cloud Folders through the rclone at
+    /// `socket`, if any, keeping their state in `state_dir`.
+    pub fn with_clouds(mut self, state_dir: &Path, socket: Option<PathBuf>) -> io::Result<Self> {
+        let clouds = Clouds::open(state_dir, socket, self.retention, self.changes.clone())?;
+        self.clouds = Some(Arc::new(clouds));
+        Ok(self)
     }
 
     /// Makes the daemon control this Node's TVs through `tvs`.
@@ -764,6 +778,7 @@ impl<T: LocalApi + Clone> Daemon<T> {
             bluetooth: self.bluetooth.clone(),
             remote_input: self.remote_input.clone(),
             backups: self.backups.clone(),
+            clouds: self.clouds.clone(),
             tvs: self.tvs.clone(),
             apps: apps::Here {
                 https: self.serves_https(),
@@ -835,7 +850,8 @@ impl<T: LocalApi + Clone> Daemon<T> {
                 .merge(ui::https::http(web, me.clone(), addr, secure_port))
                 .merge(peripherals::router(api.clone()))
                 .merge(tvs::router(api.clone()))
-                .merge(apps::router(api));
+                .merge(apps::router(api.clone()))
+                .merge(clouds::router(api));
             if let Some(transport) = self.replication() {
                 router = router.merge(replication::peer_router(transport));
             }
@@ -1368,6 +1384,9 @@ pub struct Options {
     /// A file holding the restic repositories' password, without which
     /// this Node takes no snapshots of its Backups.
     pub backup_password_file: Option<PathBuf>,
+    /// The API socket of the rclone that syncs Cloud Folders, without which
+    /// this Node syncs none.
+    pub rclone_socket: Option<PathBuf>,
     /// Whether to replicate Databases through the local CouchDB, whose
     /// credential systemd supplies, and the Database Clients to give
     /// accounts there, whose credentials systemd supplies too.
@@ -1415,6 +1434,12 @@ pub async fn run(options: Options) -> Result<(), Error> {
         source,
     })?;
     daemon = daemon.with_backups(backups);
+    daemon = daemon
+        .with_clouds(&options.state_dir, options.rclone_socket)
+        .map_err(|source| Error::State {
+            path: options.state_dir.clone(),
+            source,
+        })?;
     if let Some(couchdb) = couchdb {
         daemon = daemon.with_databases(couchdb);
     }
@@ -1492,6 +1517,10 @@ async fn serve(daemon: &mut Daemon<Client>, pull_every: Duration) -> Result<(), 
         tasks.spawn(async move { receiver.receive(&api, &db).await });
         let (api, db) = (daemon.api.clone(), daemon.db.clone());
         tasks.spawn(async move { backups.retain(&api, &db).await });
+    }
+    if let Some(clouds) = daemon.clouds.clone() {
+        let db = daemon.db.clone();
+        tasks.spawn(async move { clouds.run(&db).await });
     }
     if let (Some(couchdb), Some(transport)) = (daemon.couchdb.clone(), daemon.replication()) {
         let forwarder = replication::local_router(transport);
@@ -1672,6 +1701,7 @@ mod api;
 mod apps;
 mod audio;
 mod clients;
+mod clouds;
 pub use audio::serve_audio;
 mod conflicts;
 mod peripherals;

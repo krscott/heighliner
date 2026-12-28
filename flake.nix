@@ -101,6 +101,7 @@
             shfmt
             shellcheck
             syncthing
+            rclone
             restic
             couchdb3
             restic-rest-server

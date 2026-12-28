@@ -384,6 +384,7 @@ fn status_names_flags_replication_and_nodes() {
         }],
         databases: Vec::new(),
         menus: Vec::new(),
+        clouds: Vec::new(),
         problems: vec![crate::api::Problem {
             text: "config file can't be used: line 2\n  | x\n  ^".into(),
             about: crate::api::Subject::Fleet,
@@ -489,6 +490,7 @@ fn status_shows_each_database_its_pulls_and_conflicts() {
         items: Vec::new(),
         backups: Vec::new(),
         menus: Vec::new(),
+        clouds: Vec::new(),
         databases: vec![
             database(
                 "notes",
@@ -717,6 +719,7 @@ fn apps_are_listed_under_their_nodes() {
         backups: Vec::new(),
         databases: Vec::new(),
         menus: Vec::new(),
+        clouds: Vec::new(),
         problems: Vec::new(),
     };
     assert_eq!(format_apps(&status), "No Node has any Apps.\n");
@@ -755,4 +758,64 @@ nas (offline)
   scans: no address (localhost:8000)
 "
     );
+}
+
+#[test]
+fn cloud_folders_say_how_they_go() {
+    let cloud = crate::cloud::CloudFolder::new(
+        crate::cloud::Service::new("drive").unwrap(),
+        crate::model::AbsPath::new("/home/alice/gdrive").unwrap(),
+    );
+    let shown = |node: &str, state| crate::api::CloudStatus {
+        node: NodeId::new(format!("n-{node}")).unwrap(),
+        node_name: Some(node.to_owned()),
+        name: "gdrive".parse().unwrap(),
+        cloud: cloud.clone(),
+        departed: false,
+        read_at: None,
+        state,
+    };
+    let at = crate::hlc::Timestamp::from_millis(1_795_247_999_000);
+    let synced = crate::cloud::CloudState {
+        synced_at: Some(at),
+        conflicts: 1,
+        conflicting: vec!["a.conflict1.txt".into()],
+        documents: Some(32),
+        displaced: Some("/var/lib/heighliner/cloud/gdrive/displaced".into()),
+        ..Default::default()
+    };
+    let unlogged = crate::cloud::CloudState {
+        trouble: Some(crate::cloud::Trouble {
+            kind: crate::cloud::TroubleKind::Login,
+            message: "nobody has logged in to Google Drive on this Node".into(),
+            since: at,
+        }),
+        ..Default::default()
+    };
+    let status = Status {
+        node: NodeId::new("n-desk").unwrap(),
+        nodes: Vec::new(),
+        items: Vec::new(),
+        backups: Vec::new(),
+        databases: Vec::new(),
+        menus: Vec::new(),
+        clouds: vec![shown("desk", Some(synced)), shown("nas", Some(unlogged))],
+        problems: Vec::new(),
+    };
+    assert_eq!(
+        format_clouds(&status),
+        "  \
+  gdrive on desk: synced at 2026-11-21T07:59:59Z
+    Google Drive and /home/alice/gdrive
+    Conflicting files, to delete or rename: 1
+      a.conflict1.txt
+    Google documents not synced: 32
+    Replaced and deleted files: /var/lib/heighliner/cloud/gdrive/displaced
+  gdrive on nas: never synced
+    Google Drive and /home/alice/gdrive
+    Not syncing: nobody has logged in to Google Drive on this Node
+      run on nas: heighliner cloud login gdrive
+"
+    );
+    assert!(format_status(&status).contains("Cloud Folders:\n  gdrive on desk"));
 }

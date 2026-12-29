@@ -352,7 +352,7 @@ fn on_this_node<T>(api: &Api<T>, database: &str) -> Result<(DatabaseId, NodeId),
     Ok((id, api.db.lock().unwrap().node().clone()))
 }
 
-/// Goes to the Data page's Databases once a Database Declaration is edited, or
+/// Goes to the Databases tab once a Database Declaration is edited, or
 /// shows why `what` failed.
 async fn to_databases<T: LocalApi + Clone, R>(
     api: &Api<T>,
@@ -361,7 +361,7 @@ async fn to_databases<T: LocalApi + Clone, R>(
 ) -> Response {
     match result {
         Ok(_) => Redirect::to(&super::local(DATABASES)).into_response(),
-        Err(refused) => done(api, what, Err(refused), ITEMS.to_owned()).await,
+        Err(refused) => done(api, what, Err(refused), DATABASES.to_owned()).await,
     }
 }
 
@@ -374,7 +374,7 @@ async fn sync_cloud_now<T: LocalApi + Clone>(
         Ok(()) => Redirect::to(&super::local(CLOUDS)).into_response(),
         Err(refused) => {
             let what = "sync the Cloud Folder";
-            done(&api, what, Err(refused), ITEMS.to_owned()).await
+            done(&api, what, Err(refused), CLOUDS.to_owned()).await
         }
     }
 }

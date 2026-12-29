@@ -117,6 +117,10 @@ fn each_page_is_in_a_section() {
         ("/items", Section::Data),
         ("/items/x/replicas/n-a", Section::Data),
         ("/conflicts", Section::Data),
+        ("/backups", Section::Data),
+        ("/clouds", Section::Data),
+        ("/databases", Section::Data),
+        ("/databases-old", Section::Home),
         ("/peripherals", Section::Peripherals),
         ("/input", Section::Kbm),
         ("/tv/living-room", Section::Tv),
@@ -503,8 +507,8 @@ fn offline_backups_wait_only_for_unanswered_attempts() {
 async fn data_shows_the_backups() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
-    let (_, _, body) = get_page(&daemon, ITEMS).await;
-    assert!(!body.contains("<h2>Backups</h2>"), "{body}");
+    let (_, _, body) = get_page(&daemon, BACKUPS).await;
+    assert!(body.contains("No Node declares a Backup."), "{body}");
     let backup = crate::backup::Backup::new(
         vec![AbsPath::new("/srv/docs").unwrap()],
         vec!["nas:/srv/backups".parse().unwrap()],
@@ -519,18 +523,65 @@ async fn data_shows_the_backups() {
         .lock()
         .unwrap()
         .declare(Timestamp::now(), &declared);
-    let (_, _, home) = get_page(&daemon, "/").await;
-    assert!(!home.contains("<h2>Backups</h2>"), "{home}");
-    let (_, _, body) = get_page(&daemon, ITEMS).await;
-    assert!(body.contains("<h2>Backups</h2>"), "{body}");
-    // Backups' alerts link here.
-    assert!(body.contains("<section id=\"backups\">"), "{body}");
-    assert!(body.contains("on laptop"), "{body}");
+    let (_, _, body) = get_page(&daemon, BACKUPS).await;
+    assert!(!body.contains("No Node declares a Backup."), "{body}");
+    assert!(body.contains("<li><p>laptop</p>"), "{body}");
     assert!(body.contains("daily; keeps 30 daily, 12 monthly"), "{body}");
-    assert!(body.contains("nas:/srv/backups"), "{body}");
+    assert!(body.contains("to nas:/srv/backups"), "{body}");
     // This Node runs no Backups, so can't say how they went.
     assert!(body.contains(">unknown<"), "{body}");
     assert!(body.contains("doesn't say how its Backups go"), "{body}");
+}
+
+#[test]
+fn backups_of_one_name_share_a_card() {
+    let now = Timestamp::now();
+    let status = status_with_menus(Vec::new());
+    let backup = |node: &str, paths: &[&str], destinations: &[&str]| BackupStatus {
+        node: crate::model::NodeId::new(format!("n-{node}")).unwrap(),
+        node_name: Some(node.to_owned()),
+        name: BackupName::new("docs").unwrap(),
+        paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        databases: Vec::new(),
+        schedule: "daily".to_owned(),
+        keep: "30 daily".to_owned(),
+        departed: false,
+        read_at: None,
+        reported: true,
+        unscheduled: None,
+        destinations: destinations
+            .iter()
+            .map(|to| DestinationStatus {
+                destination: (*to).to_owned(),
+                off_node: true,
+                receiver_offline: false,
+                run: None,
+                retention: None,
+            })
+            .collect(),
+    };
+    let laptop = backup("laptop", &["/srv/docs"], &["nas:/b"]);
+    let render = |other: &BackupStatus| {
+        backup_card(now, &status, &laptop.name, &[&laptop, other]).into_string()
+    };
+    // What they share is said once.
+    let html = render(&backup("desktop", &["/srv/docs"], &["nas:/b"]));
+    for once in ["/srv/docs", "daily; keeps 30 daily", "to nas:/b"] {
+        assert_eq!(html.matches(once).count(), 1, "{once}: {html}");
+    }
+    assert!(html.contains("<p>laptop</p>") && html.contains("<p>desktop</p>"));
+    // What differs is said of each, and destinations on one Node are told
+    // apart.
+    let html = render(&backup("desktop", &["/home/docs"], &["nas:/b", "nas:/c"]));
+    for once in [
+        "/srv/docs",
+        "/home/docs",
+        "to nas:/b, nas:/c",
+        "<li>nas:/c ",
+        "<li>nas ",
+    ] {
+        assert_eq!(html.matches(once).count(), 1, "{once}: {html}");
+    }
 }
 
 #[tokio::test]
@@ -743,10 +794,21 @@ async fn data_problems_are_the_data_sections_alerts() {
         .api()
         .edit_for_another(&Edits::Replicas(vec![(ITEM, Change::Add(replica))]))
         .unwrap();
-    let alert = format!("<a href=\"/items\">no replica of item {ITEM} sends changes</a>");
-    for path in ["/", ITEMS] {
-        let (_, _, body) = get_page(&daemon, path).await;
-        assert!(body.contains(&alert), "{body}");
+    let alert = format!("no replica of item {ITEM} sends changes");
+    let (_, _, home) = get_page(&daemon, "/").await;
+    assert!(
+        home.contains(&format!("<a href=\"/items\">{alert}</a>")),
+        "{home}"
+    );
+    // Every tab counts it, and its own says it.
+    for tab in DataTab::ALL {
+        let (_, _, body) = get_page(&daemon, tab.href()).await;
+        assert!(body.contains("aria-label=\"Items, 1 alert\""), "{body}");
+        let said = body.contains(&format!("<p class=\"callout alert\">{alert}</p>"));
+        assert_eq!(said, tab == DataTab::Items, "{body}");
+        let current = format!("<a href=\"{}\" aria-current=\"page\"", tab.href());
+        assert!(body.contains(&current), "{body}");
+        assert!(!body.contains("id=\"up\""), "{body}");
     }
     let (_, _, menu) = get_page(&daemon, bar::APP_MENU).await;
     assert!(menu.contains("aria-label=\"Data, 1 alert\""), "{menu}");
@@ -811,7 +873,8 @@ fn cloud(node: &str, state: crate::cloud::CloudState) -> CloudStatus {
 fn a_cloud_folders_card_says_what_it_needs() {
     let now = Timestamp::now();
     let status = status_with_menus(Vec::new());
-    let render = |shown: &CloudStatus| cloud_card(now, &status, shown).into_string();
+    let render =
+        |shown: &CloudStatus| cloud_card(now, &status, &shown.name, &[shown]).into_string();
     let mut shown = cloud(
         "laptop",
         crate::cloud::CloudState {
@@ -884,8 +947,11 @@ async fn only_a_declared_cloud_folder_can_be_synced_from_the_page() {
     // This Node isn't set up to, though, so the page doesn't offer it.
     let (code, _, body) = post_form(&daemon, path, "", OURS).await;
     assert_eq!(code, StatusCode::CONFLICT, "{body}");
-    let (_, _, body) = get_page(&daemon, ITEMS).await;
-    assert!(body.contains("<section id=\"clouds\">"), "{body}");
+    let (_, _, body) = get_page(&daemon, CLOUDS).await;
+    assert!(
+        body.contains("Google Drive and /home/alice/gdrive"),
+        "{body}"
+    );
     assert!(body.contains("isn't set up to sync"), "{body}");
     assert!(!body.contains("Sync gdrive now"), "{body}");
 
@@ -1997,7 +2063,17 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     assert!(items.contains(r#"action="/via/n-desktop/ui/track""#));
     // Only links back to the entry Node, TV discovery and installation
     // assets may escape the selected Node's prefix. Never submit there.
-    for page in ["", "input", "items", "peripherals", "conflicts", "tv"] {
+    for page in [
+        "",
+        "input",
+        "items",
+        "backups",
+        "clouds",
+        "databases",
+        "peripherals",
+        "conflicts",
+        "tv",
+    ] {
         let html = get(&format!("/via/n-desktop/{page}")).await;
         let back = format!("/{page}");
         for attribute in ["href", "action", "src", "data-src", "data-socket"] {
@@ -2044,12 +2120,13 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
     );
     assert_eq!(destination.db().lock().unwrap().config().items.len(), 1);
     assert!(entry.db().lock().unwrap().config().items.is_empty());
-    assert!(items.contains(r#"action="/via/n-desktop/ui/databases""#));
+    let databases = get("/via/n-desktop/databases").await;
+    assert!(databases.contains(r#"action="/via/n-desktop/ui/databases""#));
     let response = post("/via/n-desktop/ui/databases", "name=notes").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         response.headers()[header::LOCATION],
-        "/via/n-desktop/items#databases"
+        "/via/n-desktop/databases"
     );
     let declares = |daemon: &Daemon<Fake>, node: &str| {
         let node = crate::model::NodeId::new(node).unwrap();
@@ -2077,14 +2154,17 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
         .id;
     let paused = format!("/via/n-desktop/ui/databases/{notes}/paused");
     let remove = format!("/via/n-desktop/ui/databases/{notes}/remove");
-    let items = get("/via/n-desktop/items").await;
+    let databases = get("/via/n-desktop/databases").await;
     for (action, form, after) in [(&paused, "paused=true", Some(true)), (&remove, "", None)] {
-        assert!(items.contains(&format!(r#"action="{action}""#)), "{action}");
+        assert!(
+            databases.contains(&format!(r#"action="{action}""#)),
+            "{action}"
+        );
         let response = post(action, form).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER, "{action}");
         assert_eq!(
             response.headers()[header::LOCATION],
-            "/via/n-desktop/items#databases"
+            "/via/n-desktop/databases"
         );
         assert_eq!(paused_on(&destination, "n-desktop", notes), after);
     }
@@ -2144,8 +2224,11 @@ async fn installed_app_keeps_navigation_and_input_on_the_selected_node() {
 async fn data_shows_databases_only_when_this_node_runs_couchdb() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path()).await;
-    let (_, _, body) = get_page(&daemon, ITEMS).await;
-    assert!(!body.contains("id=\"databases\""), "{body}");
+    let (_, _, body) = get_page(&daemon, DATABASES).await;
+    assert!(
+        body.contains("laptop doesn't run its local CouchDB"),
+        "{body}"
+    );
     // Without its local CouchDB, a Node that declares Databases says so on
     // Home rather than list them as if known.
     let notes = crate::database::DatabaseId::generate();
@@ -2165,8 +2248,11 @@ async fn data_shows_databases_only_when_this_node_runs_couchdb() {
         .lock()
         .unwrap()
         .declare(Timestamp::now(), &declared);
-    let (_, _, body) = get_page(&daemon, ITEMS).await;
-    assert!(!body.contains("id=\"databases\""), "{body}");
+    let (_, _, body) = get_page(&daemon, DATABASES).await;
+    assert!(
+        body.contains("laptop doesn't run its local CouchDB"),
+        "{body}"
+    );
     assert!(!body.contains(actions::CREATE_DATABASE), "{body}");
     let (_, _, home) = get_page(&daemon, "/").await;
     assert!(home.contains("doesn't run its local CouchDB"), "{home}");
@@ -2201,12 +2287,9 @@ async fn data_shows_databases_only_when_this_node_runs_couchdb() {
         crate::couchdb::test_instance::PASSWORD,
     );
     let daemon = daemon.with_databases(couchdb);
-    let (code, _, body) = get_page(&daemon, ITEMS).await;
+    let (code, _, body) = get_page(&daemon, DATABASES).await;
     assert_eq!(code, StatusCode::OK);
-    assert!(
-        body.contains("<section id=\"databases\"><h2>Databases on laptop</h2>"),
-        "{body}"
-    );
+    assert!(body.contains("<h2>Databases on laptop</h2>"), "{body}");
     assert!(body.contains(">not checked yet<"), "{body}");
 }
 
@@ -2224,7 +2307,7 @@ fn declared_here(daemon: &Daemon<Fake>) -> Vec<(String, crate::database::Databas
 }
 
 #[tokio::test]
-async fn databases_are_created_and_joined_on_the_data_page() {
+async fn databases_are_created_and_joined_on_their_tab() {
     use crate::database::{DatabaseDeclaration, DatabaseId, DatabaseName};
 
     let dir = tempfile::tempdir().unwrap();
@@ -2239,7 +2322,7 @@ async fn databases_are_created_and_joined_on_the_data_page() {
         .unwrap()
         .with_databases(couchdb);
     // The first Database can be created; there is none to join.
-    let (_, _, body) = get_page(&daemon, ITEMS).await;
+    let (_, _, body) = get_page(&daemon, DATABASES).await;
     assert!(body.contains("This Node declares no Databases."), "{body}");
     assert!(
         body.contains(&format!(r#"action="{}""#, actions::CREATE_DATABASE)),
@@ -2281,7 +2364,7 @@ async fn databases_are_created_and_joined_on_the_data_page() {
             .unwrap()
             .merge(db.store(), Timestamp::now());
     }
-    let (_, _, body) = get_page(&daemon, ITEMS).await;
+    let (_, _, body) = get_page(&daemon, DATABASES).await;
     let option =
         |id: DatabaseId, name: &str| format!(r#"<option value="{id}">{name} · {id}</option>"#);
     // Each is offered by name and UUID, after a choice that joins none.
@@ -2311,7 +2394,10 @@ async fn databases_are_created_and_joined_on_the_data_page() {
         assert_eq!(got, code, "{body}");
         assert!(body.contains("Couldn't create the Database"), "{body}");
         assert!(body.contains(says), "{body}");
-        assert!(body.contains(&crumbs(&[(ITEMS, "Data")])), "{body}");
+        assert!(
+            body.contains(&crumbs(&[(DATABASES, "Databases")])),
+            "{body}"
+        );
     }
     assert_eq!(declared_here(&daemon), []);
 
@@ -2319,7 +2405,7 @@ async fn databases_are_created_and_joined_on_the_data_page() {
         post_form(&daemon, actions::CREATE_DATABASE, "name=+journal+", OURS).await;
     assert_eq!(
         (code, location.as_deref()),
-        (StatusCode::SEE_OTHER, Some("/items#databases"))
+        (StatusCode::SEE_OTHER, Some(DATABASES))
     );
     let journal = match &declared_here(&daemon)[..] {
         [(name, id)] if name == "journal" && ![notes, old].contains(id) => *id,
@@ -2366,7 +2452,7 @@ async fn databases_are_created_and_joined_on_the_data_page() {
     let (code, location, _) = post_form(&daemon, actions::JOIN_DATABASE, &form, OURS).await;
     assert_eq!(
         (code, location.as_deref()),
-        (StatusCode::SEE_OTHER, Some("/items#databases"))
+        (StatusCode::SEE_OTHER, Some(DATABASES))
     );
     assert_eq!(
         declared_here(&daemon),
@@ -2379,7 +2465,7 @@ async fn databases_are_created_and_joined_on_the_data_page() {
     assert!(body.contains("already declares database"), "{body}");
 
     // What this Node declares is no longer offered to join.
-    let (_, _, body) = get_page(&daemon, ITEMS).await;
+    let (_, _, body) = get_page(&daemon, DATABASES).await;
     assert!(!body.contains(&option(notes, "notes")), "{body}");
     assert!(body.contains(&option(old, "notes-old")), "{body}");
     assert!(!body.contains("This Node declares no Databases."), "{body}");
@@ -2445,7 +2531,7 @@ async fn databases_are_paused_and_removed_here_by_uuid() {
         .unwrap()
         .merge(db.store(), Timestamp::now());
 
-    let (_, _, body) = get_page(&daemon, ITEMS).await;
+    let (_, _, body) = get_page(&daemon, DATABASES).await;
     for (id, name) in [(notes, "notes"), (journal, "journal")] {
         let pause = format!(
             r#"action="/ui/databases/{id}/paused"><input type="hidden" name="paused" value="true"><button aria-label="Pause replication of {name}">Pause replication</button>"#
@@ -2512,12 +2598,12 @@ async fn databases_are_paused_and_removed_here_by_uuid() {
             post_form(&daemon, &actions::database_paused(notes), &form, OURS).await;
         assert_eq!(
             (code, location.as_deref()),
-            (StatusCode::SEE_OTHER, Some("/items#databases")),
+            (StatusCode::SEE_OTHER, Some(DATABASES)),
             "{body}"
         );
         assert_eq!(paused_on(&daemon, "n-laptop", notes), Some(paused));
         if paused {
-            let (_, _, page) = get_page(&daemon, ITEMS).await;
+            let (_, _, page) = get_page(&daemon, DATABASES).await;
             assert!(
                 page.contains("That alone doesn't change local access to it."),
                 "{page}"
@@ -2551,7 +2637,10 @@ async fn databases_are_paused_and_removed_here_by_uuid() {
             let (got, _, body) = post_form(&daemon, &path, "paused=true", OURS).await;
             assert_eq!(got, code, "{path}: {body}");
             assert!(body.contains(&says), "{body}");
-            assert!(body.contains(&crumbs(&[(ITEMS, "Data")])), "{body}");
+            assert!(
+                body.contains(&crumbs(&[(DATABASES, "Databases")])),
+                "{body}"
+            );
         }
     }
     assert_eq!(paused_on(&daemon, "n-nas", tasks), Some(false));
@@ -2561,7 +2650,7 @@ async fn databases_are_paused_and_removed_here_by_uuid() {
         post_form(&daemon, &actions::remove_database(journal), "", OURS).await;
     assert_eq!(
         (code, location.as_deref()),
-        (StatusCode::SEE_OTHER, Some("/items#databases"))
+        (StatusCode::SEE_OTHER, Some(DATABASES))
     );
     assert_eq!(declared_here(&daemon), [("notes".to_owned(), notes)]);
     let file = std::fs::read_to_string(&path).unwrap();

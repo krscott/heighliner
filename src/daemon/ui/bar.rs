@@ -13,8 +13,8 @@ use maud::{Markup, html};
 
 use super::actions;
 use super::{
-    BACKUPS, CLOUDS, CONFLICTS, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes, respond,
-    tv,
+    BACKUPS, CLOUDS, CONFLICTS, DataTab, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes,
+    respond, tv,
 };
 use crate::api::{self, AppStatus, MenuStatus, Peripherals, Status, Subject};
 use crate::app::AppState;
@@ -49,6 +49,12 @@ async fn script() -> impl IntoResponse {
             include_str!("bar.js")
         },
     )
+}
+
+/// Whether the page at `path` is the one at `root` or under it.
+pub(super) fn within(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// The sections of the UI, in the Apps sidebar's order. They aren't Apps,
@@ -113,11 +119,8 @@ impl Section {
 
     /// The section the page at `path` is in.
     pub(super) fn of(path: &str) -> Section {
-        let within = |root: &str| {
-            path.strip_prefix(root)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        };
-        if within(ITEMS) || within(CONFLICTS) {
+        let within = |root| within(path, root);
+        if DataTab::of(path).is_some() {
             Section::Data
         } else if within(PERIPHERALS) {
             Section::Peripherals
@@ -248,6 +251,12 @@ pub(super) fn alert(alert: &Alert) -> Markup {
             None => (alert.text),
         }
     }
+}
+
+/// What to call a link to `name`, which shows only the number of its alerts,
+/// if it has any.
+pub(super) fn alert_label(name: &str, count: usize) -> Option<String> {
+    (count > 0).then(|| format!("{name}, {}", super::count(count as u64, "alert", "alerts")))
 }
 
 /// Icons, as the lines they draw on a 24-pixel square.
@@ -432,15 +441,10 @@ fn app_menu(status: &Status, here: Option<Section>, alerts: &[Alert]) -> Markup 
         ul.sections {
             @for section in Section::ALL {
                 @let count = alerts.iter().filter(|alert| alert.section == Some(section)).count();
-                @let alerts = match count {
-                    0 => None,
-                    1 => Some(format!("{}, 1 alert", section.name())),
-                    count => Some(format!("{}, {count} alerts", section.name())),
-                };
                 li {
                     a href=(local(section.href()))
                         aria-current=[(Some(section) == here).then_some("page")]
-                        aria-label=[alerts] {
+                        aria-label=[alert_label(section.name(), count)] {
                         (section.icon()) (section.name())
                         @if count > 0 { " " span.badge.warn { (count) } }
                     }

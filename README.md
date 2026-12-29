@@ -112,9 +112,9 @@ since the pull began and retries a document only once it changes again, so such
 a pull isn't shown caught up again; the local CouchDB's log names each document
 it couldn't write. Status shows no document bodies, and heighliner resolves no
 conflicts: an application picks the winner and deletes the other revisions.
-The web UI's Data page shows the same for the Node serving it, without
+The web UI's Databases tab, under Data, shows the same for the Node serving it, without
 first-seen times. Both name at most 10 conflicted documents per Database.
-When the Node runs its local CouchDB, the page also creates a Database there,
+When the Node runs its local CouchDB, the tab also creates a Database there,
 or joins one other Nodes declare, chosen by name and submitted by UUID. Each
 Database's card pauses or resumes its replication there, or removes its
 declaration there, by UUID. Removing warns of the Node's Backups that dump it,
@@ -226,9 +226,11 @@ Open the web UI from any of your devices, including a phone, at
 `http://<node>.<tailnet>.ts.net:7130/` or the Node's Tailscale IP. The short
 MagicDNS name isn't accepted. Open Apps to find Home, Data, Peripherals, KB/M
 (Remote Input) and TV Remote. Home shows the Nodes and anything needing your
-attention. Data lists Items, Backups, the Node's Databases and Data Conflicts.
-The Data page lets you create, join, pause, resume or remove a Database on the
-Node serving it. Use `heighliner db` for the other Database operations.
+attention. Data has a tab each for Items, Backups, Cloud Folders and the Node's
+Databases, with counts of their alerts; Items' count Data Conflicts. A Backup
+or Cloud Folder that several Nodes declare under one name is on one card.
+The Databases tab lets you create, join, pause, resume or remove a Database on
+the Node serving it. Use `heighliner db` for the other Database operations.
 
 To install Heighliner on a phone, choose a Node that stays online. Enable
 [MagicDNS and HTTPS certificates](https://tailscale.com/docs/how-to/set-up-https-certificates)
@@ -458,7 +460,7 @@ an existing copy to download only what differs. If the cloud's folder is
 empty, it gets the directory's files instead. After that:
 
 - Changes go both ways every few minutes, or at once with
-  `heighliner cloud sync gdrive` or the Data page's **Sync now**.
+  `heighliner cloud sync gdrive` or the Cloud Folders tab's **Sync now**.
 - If both sides changed a file, the newer version keeps the name and the older
   is kept beside it, as `budget.conflict1.xlsx`. Heighliner reports it until
   you delete or rename it.
@@ -473,7 +475,7 @@ empty, it gets the directory's files instead. After that:
   and reported, and the rest syncs. A directory that can't be read stops the
   sync; exclude it, as `/lost+found/**`.
 - Google Docs, Sheets and Slides aren't files, so they aren't synced, or in a
-  Backup of the directory. The Data page says how many there are. A directory
+  Backup of the directory. The Cloud Folders tab says how many there are. A directory
   deleted locally comes back empty if the cloud's has any. Drive shortcuts and
   local symlinks aren't synced either.
 
@@ -515,7 +517,7 @@ port = 7292        # where your devices open it, 7200 to 7299
 local_port = 8000  # where it listens on this Node's localhost
 ```
 
-Declare a Database with `heighliner db`, the web UI's Data page or by hand.
+Declare a Database with `heighliner db`, the web UI's Databases tab or by hand.
 Nodes exchange these declarations and remember them while disconnected.
 Heighliner reports a Problem if the same name refers to different UUIDs. See
 [Local CouchDB](#local-couchdb) for replication.

@@ -24,7 +24,8 @@ use crate::backup::{BackupStates, Backups};
 use crate::bluetooth::Bluetooth;
 use crate::cloud::run::Clouds;
 use crate::config::{
-    BACKUP_KIND, Change, Config, ConfigDb, Edit, EditError, Problem, REPLICA_KIND,
+    BACKUP_KIND, CLOUDS_KIND, Change, Config, ConfigDb, DATABASES_KIND, Edit, EditError, Problem,
+    REPLICA_KIND,
 };
 use crate::config_file::{self, ConfigFile, Declared, Edits};
 use crate::daemon::placement::health::Health;
@@ -624,21 +625,26 @@ impl<T: LocalApi + Clone> Api<T> {
             menus,
             clouds,
             problems: file_error
-                .into_iter()
-                .chain(couchdb_problem)
                 .map(|text| api::Problem {
                     text,
                     about: Subject::Fleet,
                 })
+                .into_iter()
+                .chain(couchdb_problem.map(|text| api::Problem {
+                    text,
+                    about: Subject::Database,
+                }))
                 .chain(config.problems.iter().map(|problem| api::Problem {
                     text: problem.to_string(),
                     about: match problem {
                         Problem::Unreadable { key, .. } => match key.kind.as_str() {
                             REPLICA_KIND => Subject::Item,
                             BACKUP_KIND => Subject::Backup,
+                            CLOUDS_KIND => Subject::Cloud,
+                            DATABASES_KIND => Subject::Database,
                             _ => Subject::Fleet,
                         },
-                        Problem::DatabaseNameConflict { .. } => Subject::Fleet,
+                        Problem::DatabaseNameConflict { .. } => Subject::Database,
                         Problem::DuplicateName { .. }
                         | Problem::Disagreement { .. }
                         | Problem::MixedRoles { .. }

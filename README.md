@@ -112,8 +112,8 @@ since the pull began and retries a document only once it changes again, so such
 a pull isn't shown caught up again; the local CouchDB's log names each document
 it couldn't write. Status shows no document bodies, and heighliner resolves no
 conflicts: an application picks the winner and deletes the other revisions.
-The web UI's Databases tab, under Data, shows the same for the Node serving it, without
-first-seen times. Both name at most 10 conflicted documents per Database.
+The web UI's Databases tab, under Data, shows the same for the Node serving it,
+without first-seen times. Both name at most 10 conflicted documents per Database.
 When the Node runs its local CouchDB, the tab also creates a Database there,
 or joins one other Nodes declare, chosen by name and submitted by UUID. Each
 Database's card pauses or resumes its replication there, or removes its
@@ -227,7 +227,7 @@ Open the web UI from any of your devices, including a phone, at
 MagicDNS name isn't accepted. Open Apps to find Home, Data, Peripherals, KB/M
 (Remote Input) and TV Remote. Home shows the Nodes and anything needing your
 attention. Data has a tab each for Items, Backups, Cloud Folders and the Node's
-Databases, with counts of their alerts; Items' count Data Conflicts. A Backup
+Databases, with counts of their alerts. Data Conflicts count as Items' alerts. A Backup
 or Cloud Folder that several Nodes declare under one name is on one card.
 The Databases tab lets you create, join, pause, resume or remove a Database on
 the Node serving it. Use `heighliner db` for the other Database operations.

@@ -13,8 +13,8 @@ use maud::{Markup, html};
 
 use super::actions;
 use super::{
-    BACKUPS, CLOUDS, CONFLICTS, DataTab, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes,
-    respond, tv,
+    BACKUPS, CLOUDS, CONFLICTS, DATABASES, DataTab, ITEMS, LOGO, PERIPHERALS, input, node_name,
+    other_nodes, respond, tv,
 };
 use crate::api::{self, AppStatus, MenuStatus, Peripherals, Status, Subject};
 use crate::app::AppState;
@@ -135,8 +135,8 @@ impl Section {
 }
 
 /// Where a page is: its path, and the pages above it, from its section's own
-/// page down, which its breadcrumbs lead to. A section's own page has none
-/// above it; any other's Back leads to the last.
+/// page down, which its breadcrumbs lead to. A section's own page and
+/// Data's tabs have none above them; any other's Back leads to the last.
 #[derive(Clone, Debug)]
 pub(super) struct Place<'a> {
     pub path: &'a str,
@@ -151,7 +151,7 @@ pub(super) struct Crumb {
 }
 
 impl Place<'_> {
-    /// The page Back leads to, unless this is a section's own page.
+    /// The page Back leads to, if there is one above this.
     fn back(&self) -> Option<&Crumb> {
         self.trail.last()
     }
@@ -213,6 +213,7 @@ pub(super) fn alerts(status: &Status, conflicts: &api::Conflicts) -> Vec<Alert> 
             Subject::Item => (Some(Section::Data), Some(ITEMS)),
             Subject::Backup => (Some(Section::Data), Some(BACKUPS)),
             Subject::Cloud => (Some(Section::Data), Some(CLOUDS)),
+            Subject::Database => (Some(Section::Data), Some(DATABASES)),
         };
         Alert {
             section,

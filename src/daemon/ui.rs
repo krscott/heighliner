@@ -501,20 +501,19 @@ fn role(role: Role) -> &'static str {
     }
 }
 
-/// Whether `replica`'s state is as last read from a Node that can't be
-/// reached now.
-fn is_stale(status: &Status, replica: &ReplicaStatus) -> bool {
-    replica.node != status.node
-        && !status
+/// Whether what `node` says of itself is current.
+fn is_live(status: &Status, node: &crate::model::NodeId) -> bool {
+    *node == status.node
+        || status
             .nodes
             .iter()
-            .any(|node| node.node == replica.node && matches!(node.reach, Reach::Live { .. }))
+            .any(|known| known.node == *node && matches!(known.reach, Reach::Live { .. }))
 }
 
 /// A Replica's state, as a badge with what it means.
 fn state(now: Timestamp, status: &Status, replica: &ReplicaStatus) -> Markup {
     let offline = status.offline(&replica.node);
-    let stale = is_stale(status, replica);
+    let stale = !is_live(status, &replica.node);
     html! {
         span.state {
             @match &replica.state {
@@ -622,15 +621,6 @@ fn common<T: PartialEq>(values: impl IntoIterator<Item = T>) -> Option<T> {
     values.all(|value| value == first).then_some(first)
 }
 
-/// Whether what `node` says of itself is current.
-fn is_live(status: &Status, node: &crate::model::NodeId) -> bool {
-    *node == status.node
-        || status
-            .nodes
-            .iter()
-            .any(|known| known.node == *node && matches!(known.reach, Reach::Live { .. }))
-}
-
 /// The Backups named `name`, one for each Node that declares it, with how
 /// each last went at each destination. What they have in common is said
 /// once.
@@ -642,15 +632,12 @@ fn backup_card(
 ) -> Markup {
     let taken = |backup: &BackupStatus| backup.taken(", ");
     let kept = |backup: &BackupStatus| format!("{}; keeps {}", backup.schedule, backup.keep);
-    let sent = |backup: &BackupStatus| {
-        let to: Vec<_> = backup
-            .destinations
-            .iter()
-            .map(|to| to.destination.as_str())
-            .collect();
-        format!("to {}", to.join(", "))
+    let destinations = |backup: &BackupStatus| -> Vec<String> {
+        let all = backup.destinations.iter();
+        all.map(|to| to.destination.clone()).collect()
     };
-    let facts: [&dyn Fn(&BackupStatus) -> String; 3] = [&taken, &kept, &sent];
+    let to = common(backups.iter().map(|backup| destinations(backup)));
+    let facts: [&dyn Fn(&BackupStatus) -> String; 2] = [&taken, &kept];
     let (shared, own): (Vec<_>, Vec<_>) = facts
         .into_iter()
         .partition(|fact| common(backups.iter().map(|backup| fact(backup))).is_some());
@@ -660,6 +647,7 @@ fn backup_card(
             @if let Some(first) = backups.first() {
                 @for fact in &shared { p.note { (fact(first)) } }
             }
+            @if let Some(to) = &to { p.note { "to " (to.join(", ")) } }
             ul.by-node {
                 @for backup in backups {
                     li {
@@ -670,7 +658,7 @@ fn backup_card(
                         }
                         div {
                             @for fact in &own { p.note { (fact(backup)) } }
-                            (backup_state(now, status, backup))
+                            (backup_state(now, status, backup, to.is_some()))
                         }
                     }
                 }
@@ -679,29 +667,28 @@ fn backup_card(
     }
 }
 
-/// How `backup` last went at each destination.
-fn backup_state(now: Timestamp, status: &Status, backup: &BackupStatus) -> Markup {
+/// How `backup` last went at each destination: named in full, unless its
+/// card has `said` them, when its Node is enough if it has only one there.
+fn backup_state(now: Timestamp, status: &Status, backup: &BackupStatus, said: bool) -> Markup {
     let offline = status.offline(&backup.node);
-    // Only the Node, unless the Backup has another destination there.
-    let label = |to: &str| {
-        let node = to.split_once(':').map_or(to, |(node, _)| node);
-        let there = |other: &&DestinationStatus| {
-            other
-                .destination
-                .split_once(':')
-                .is_some_and(|(other, _)| other == node)
-        };
-        let count = backup.destinations.iter().filter(there).count();
-        if count > 1 {
-            to.to_owned()
+    fn node(to: &DestinationStatus) -> &str {
+        let to = to.destination.as_str();
+        to.split_once(':').map_or(to, |(node, _)| node)
+    }
+    let label = |to: &DestinationStatus| {
+        let there = backup.destinations.iter();
+        let alone = there.filter(|other| node(other) == node(to)).count() == 1;
+        let name = if said && alone {
+            node(to)
         } else {
-            node.to_owned()
-        }
+            &to.destination
+        };
+        name.to_owned()
     };
     html! {
         ul.replicas {
             @for shown in &backup.destinations {
-                li { (label(&shown.destination)) " " (destination_state(now, backup.reported, offline, shown)) }
+                li { (label(shown)) " " (destination_state(now, backup.reported, offline, shown)) }
             }
         }
         @if offline {
@@ -740,18 +727,10 @@ fn cloud_card(
 ) -> Markup {
     let place = |shown: &CloudStatus| format!("{} and {}", shown.cloud.place(), shown.cloud.path);
     let shared_place = common(clouds.iter().map(|shown| place(shown)));
-    let displaced = |shown: &CloudStatus| shown.state.as_ref()?.displaced.clone();
-    let shared_displaced = common(clouds.iter().filter_map(|shown| displaced(shown)));
-    let displaced_note = |path: &str| {
-        html! {
-            p.note { "Files that syncing replaced or deleted: " code { (path) } }
-        }
-    };
     html! {
         li.card {
             p.title { (name) }
             @if let Some(place) = &shared_place { p.note { (place) } }
-            @if let Some(path) = &shared_displaced { (displaced_note(path)) }
             ul.by-node {
                 @for shown in clouds {
                     li {
@@ -762,9 +741,6 @@ fn cloud_card(
                         div {
                             @if shared_place.is_none() { p.note { (place(shown)) } }
                             (cloud_state(now, status, shown))
-                            @if shared_displaced.is_none() && let Some(path) = displaced(shown) {
-                                (displaced_note(&path))
-                            }
                         }
                     }
                 }
@@ -831,6 +807,9 @@ fn cloud_state(now: Timestamp, status: &Status, shown: &CloudStatus) -> Markup {
                     (count(documents, "Google document", "Google documents"))
                     " not synced, as only files are"
                 }
+            }
+            @if let Some(displaced) = &state.displaced {
+                p.note { "Files that syncing replaced or deleted here: " code { (displaced) } }
             }
         }
         @if !is_live(status, &shown.node) && !shown.departed {

@@ -570,17 +570,24 @@ fn backups_of_one_name_share_a_card() {
         assert_eq!(html.matches(once).count(), 1, "{once}: {html}");
     }
     assert!(html.contains("<p>laptop</p>") && html.contains("<p>desktop</p>"));
-    // What differs is said of each, and destinations on one Node are told
-    // apart.
+    assert_eq!(html.matches("<li>nas ").count(), 2, "{html}");
+    // Destinations on one Node are told apart.
+    let both = backup("laptop", &["/srv/docs"], &["nas:/b", "nas:/c"]);
+    let html = backup_card(now, &status, &both.name, &[&both]).into_string();
+    assert!(html.contains("to nas:/b, nas:/c"), "{html}");
+    assert!(
+        html.contains("<li>nas:/b ") && html.contains("<li>nas:/c "),
+        "{html}"
+    );
+    // What differs is said of each.
     let html = render(&backup("desktop", &["/home/docs"], &["nas:/b", "nas:/c"]));
-    for once in [
-        "/srv/docs",
-        "/home/docs",
-        "to nas:/b, nas:/c",
-        "<li>nas:/c ",
-        "<li>nas ",
+    for (said, times) in [
+        ("/srv/docs", 1),
+        ("/home/docs", 1),
+        ("<li>nas:/b ", 2),
+        ("<li>nas:/c ", 1),
     ] {
-        assert_eq!(html.matches(once).count(), 1, "{once}: {html}");
+        assert_eq!(html.matches(said).count(), times, "{said}: {html}");
     }
 }
 
@@ -833,6 +840,7 @@ fn problems_count_against_the_section_they_are_about() {
             problem("item", crate::api::Subject::Item),
             problem("backup", crate::api::Subject::Backup),
             problem("cloud", crate::api::Subject::Cloud),
+            problem("database", crate::api::Subject::Database),
         ],
     };
     let conflicts = crate::api::Conflicts {
@@ -850,6 +858,7 @@ fn problems_count_against_the_section_they_are_about() {
             ("item".to_owned(), Some(Section::Data), Some(ITEMS)),
             ("backup".to_owned(), Some(Section::Data), Some(BACKUPS)),
             ("cloud".to_owned(), Some(Section::Data), Some(CLOUDS)),
+            ("database".to_owned(), Some(Section::Data), Some(DATABASES)),
         ]
     );
 }
@@ -914,6 +923,13 @@ fn a_cloud_folders_card_says_what_it_needs() {
     shown.cloud.paused = true;
     let paused = render(&shown);
     assert!(!paused.contains("Sync now") && !paused.contains(command));
+    // Displaced files are said of the Node that has them, not of all.
+    let nas = cloud("nas", Default::default());
+    shown.state.as_mut().unwrap().displaced = Some("/state/displaced".into());
+    let both = cloud_card(now, &status, &shown.name, &[&nas, &shown]).into_string();
+    assert_eq!(both.matches("Google Drive and").count(), 1, "{both}");
+    let (_, laptop) = both.split_once("<p>laptop</p>").unwrap();
+    assert!(laptop.contains("/state/displaced"), "{both}");
     let elsewhere = render(&cloud("nas", Default::default()));
     assert!(!elsewhere.contains("Sync now"), "{elsewhere}");
     assert!(elsewhere.contains("hasn't been reached"), "{elsewhere}");
@@ -2254,6 +2270,11 @@ async fn data_shows_databases_only_when_this_node_runs_couchdb() {
         "{body}"
     );
     assert!(!body.contains(actions::CREATE_DATABASE), "{body}");
+    assert!(
+        body.contains("aria-label=\"Databases, 1 alert\"")
+            && body.contains("<p class=\"callout alert\">this Node declares Databases, but"),
+        "{body}"
+    );
     let (_, _, home) = get_page(&daemon, "/").await;
     assert!(home.contains("doesn't run its local CouchDB"), "{home}");
     // A page left open from before can't declare, pause or remove one
@@ -2424,7 +2445,7 @@ async fn databases_are_created_and_joined_on_their_tab() {
             "00000000-0000-4000-8000-000000000000",
             "",
             StatusCode::NOT_FOUND,
-            "any more; reload the Data page",
+            "any more; reload the Databases tab",
         ),
         (
             &notes.to_string(),

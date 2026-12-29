@@ -159,6 +159,8 @@ pub enum Subject {
     /// A Backup or its record, or retention on a receiver.
     Backup,
     Cloud,
+    /// A Node's Databases or their record, or its local CouchDB.
+    Database,
 }
 
 /// A Backup, and how it last went at each destination, as its Node last

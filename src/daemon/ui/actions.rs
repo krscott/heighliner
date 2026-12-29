@@ -283,7 +283,7 @@ async fn join_database<T: LocalApi + Clone>(
                 StatusCode::NOT_FOUND => Refusal(
                     code,
                     format!(
-                        "no Node declares database {id} any more; reload the Data page to see which can be joined"
+                        "no Node declares database {id} any more; reload the Databases tab to see which can be joined"
                     ),
                 ),
                 _ => Refusal(code, message),
@@ -359,10 +359,7 @@ async fn to_databases<T: LocalApi + Clone, R>(
     what: &str,
     result: Result<R, Refusal>,
 ) -> Response {
-    match result {
-        Ok(_) => Redirect::to(&super::local(DATABASES)).into_response(),
-        Err(refused) => done(api, what, Err(refused), DATABASES.to_owned()).await,
-    }
+    done(api, what, result.map(drop), DATABASES.to_owned()).await
 }
 
 /// Syncs one of this Node's Cloud Folders now.
@@ -370,13 +367,8 @@ async fn sync_cloud_now<T: LocalApi + Clone>(
     State(api): State<Api<T>>,
     Path(name): Path<CloudName>,
 ) -> Response {
-    match api.sync_cloud(&name, false) {
-        Ok(()) => Redirect::to(&super::local(CLOUDS)).into_response(),
-        Err(refused) => {
-            let what = "sync the Cloud Folder";
-            done(&api, what, Err(refused), CLOUDS.to_owned()).await
-        }
-    }
+    let result = api.sync_cloud(&name, false);
+    done(&api, "sync the Cloud Folder", result, CLOUDS.to_owned()).await
 }
 
 #[derive(Deserialize)]

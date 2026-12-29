@@ -432,7 +432,7 @@ client_id_file = "/run/secrets/id"         # optional, with the next: an app
 client_secret_file = "/run/secrets/secret" # of your own to log in with
 ```
 
-Then log in, once per Node, in the browser that opens on it:
+Then log in, once per Node:
 
 ```console
 $ heighliner cloud login gdrive
@@ -440,6 +440,10 @@ $ heighliner cloud
   gdrive on laptop: synced at 2026-11-21T07:39:10Z
     Google Drive and /home/alice/gdrive
 ```
+
+A browser opens on the Node. Without one there, such as over SSH, open the link
+that the command prints on any device, and paste the address you end up at,
+whose page doesn't load, back into the command.
 
 Google limits the app rclone logs in with by default, so [make your
 own](https://rclone.org/drive/#making-your-own-client-id) for a large Drive. For

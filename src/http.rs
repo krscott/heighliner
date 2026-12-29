@@ -4,7 +4,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::header::HOST;
 use hyper::upgrade::OnUpgrade;
-use hyper::{Request, StatusCode};
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -18,8 +18,21 @@ pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) async fn send<S>(
     stream: S,
     host: &str,
-    mut request: Request<Full<Bytes>>,
+    request: Request<Full<Bytes>>,
 ) -> Result<(StatusCode, Bytes), BoxError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let response = exchange(stream, host, request).await?;
+    Ok((response.status(), response.into_body()))
+}
+
+/// Like [`send`], but returns the response with its headers.
+pub(crate) async fn exchange<S>(
+    stream: S,
+    host: &str,
+    mut request: Request<Full<Bytes>>,
+) -> Result<Response<Bytes>, BoxError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -28,12 +41,9 @@ where
     tokio::spawn(connection);
     request.headers_mut().insert(HOST, host.parse()?);
     let response = sender.send_request(request).await?;
-    let status = response.status();
-    let body = Limited::new(response.into_body(), MAX_BODY)
-        .collect()
-        .await?
-        .to_bytes();
-    Ok((status, body))
+    let (head, body) = response.into_parts();
+    let body = Limited::new(body, MAX_BODY).collect().await?.to_bytes();
+    Ok(Response::from_parts(head, body))
 }
 
 /// Relays between two connections once both have changed protocols, as to

@@ -483,7 +483,7 @@ async fn log_in_to_cloud(
 ) -> Result<(), String> {
     if !client.is_here() {
         return Err(
-            "cloud login opens a browser on this machine; run it on that Node, without --on".into(),
+            "cloud login keeps the login on this machine; run it on that Node, such as over SSH, without --on".into(),
         );
     }
     let status = client.status().await.map_err(|error| error.to_string())?;
@@ -500,7 +500,7 @@ async fn log_in_to_cloud(
         return Err(trouble.message);
     }
     println!("Logging in to {} with rclone.", shown.cloud.service);
-    let login = cloud::login::login(name, &shown.cloud, ask_all)?;
+    let login = cloud::login::login(name, &shown.cloud, ask_all).await?;
     client
         .log_in_to_cloud(name, &login)
         .await

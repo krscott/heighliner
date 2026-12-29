@@ -1289,6 +1289,17 @@ body:has(.menu:popover-open) .tv-remote :is(.keys, .dpad, .typing) {
 }
 
 @media (max-width: 30rem) {
+  /* All four fit one row of a phone, with a count or two. */
+  .tabs {
+    column-gap: 0;
+    font-size: 0.875rem;
+  }
+
+  .tabs a {
+    gap: 0.2rem;
+    padding: 0 0.3rem;
+  }
+
   dl {
     grid-template-columns: 1fr;
   }

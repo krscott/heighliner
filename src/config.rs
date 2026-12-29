@@ -32,11 +32,11 @@ use crate::record::{Content, Record, RecordKey, Store};
 
 pub const REPLICA_KIND: &str = "replica";
 pub const BACKUP_KIND: &str = "backup";
-const DATABASES_KIND: &str = "databases";
+pub const DATABASES_KIND: &str = "databases";
 /// What a Node puts in the Apps menu, as one [`NodeMenu`].
 const MENU_KIND: &str = "menu";
 /// A Node's Cloud Folders, as one [`NodeClouds`].
-const CLOUDS_KIND: &str = "clouds";
+pub const CLOUDS_KIND: &str = "clouds";
 pub const NODE_KIND: &str = "node";
 /// The record schema version this version of heighliner reads and writes.
 ///

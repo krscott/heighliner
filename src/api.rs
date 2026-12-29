@@ -151,14 +151,17 @@ pub struct Problem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Subject {
-    /// The Fleet as a whole, as a Node's config file or a record of a
-    /// Node.
-    Fleet,
     /// One or more Items or their Replicas, or a Replica's record.
     Item,
     /// A Backup or its record, or retention on a receiver.
     Backup,
     Cloud,
+    /// A Node's Databases or their record, or its local CouchDB.
+    Database,
+    /// The Fleet as a whole, as a Node's config file or a record of a
+    /// Node, or something only a newer version names.
+    #[serde(other)]
+    Fleet,
 }
 
 /// A Backup, and how it last went at each destination, as its Node last

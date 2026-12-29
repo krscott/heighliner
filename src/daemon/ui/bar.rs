@@ -13,8 +13,8 @@ use maud::{Markup, html};
 
 use super::actions;
 use super::{
-    BACKUPS, CLOUDS, CONFLICTS, ITEMS, LOGO, PERIPHERALS, input, node_name, other_nodes, respond,
-    tv,
+    BACKUPS, CLOUDS, CONFLICTS, DATABASES, DataTab, ITEMS, LOGO, PERIPHERALS, input, node_name,
+    other_nodes, respond, tv,
 };
 use crate::api::{self, AppStatus, MenuStatus, Peripherals, Status, Subject};
 use crate::app::AppState;
@@ -49,6 +49,12 @@ async fn script() -> impl IntoResponse {
             include_str!("bar.js")
         },
     )
+}
+
+/// Whether the page at `path` is the one at `root` or under it.
+pub(super) fn within(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// The sections of the UI, in the Apps sidebar's order. They aren't Apps,
@@ -113,11 +119,8 @@ impl Section {
 
     /// The section the page at `path` is in.
     pub(super) fn of(path: &str) -> Section {
-        let within = |root: &str| {
-            path.strip_prefix(root)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        };
-        if within(ITEMS) || within(CONFLICTS) {
+        let within = |root| within(path, root);
+        if DataTab::of(path).is_some() {
             Section::Data
         } else if within(PERIPHERALS) {
             Section::Peripherals
@@ -132,8 +135,8 @@ impl Section {
 }
 
 /// Where a page is: its path, and the pages above it, from its section's own
-/// page down, which its breadcrumbs lead to. A section's own page has none
-/// above it; any other's Back leads to the last.
+/// page down, which its breadcrumbs lead to. A section's own page and
+/// Data's tabs have none above them; any other's Back leads to the last.
 #[derive(Clone, Debug)]
 pub(super) struct Place<'a> {
     pub path: &'a str,
@@ -148,7 +151,7 @@ pub(super) struct Crumb {
 }
 
 impl Place<'_> {
-    /// The page Back leads to, unless this is a section's own page.
+    /// The page Back leads to, if there is one above this.
     fn back(&self) -> Option<&Crumb> {
         self.trail.last()
     }
@@ -195,9 +198,15 @@ impl Connected {
 /// Something that wants the user's attention, shown on Home, and counted
 /// against its section, if it has one, in the Apps sidebar.
 pub(super) struct Alert {
-    pub section: Option<Section>,
     pub text: String,
     pub href: Option<&'static str>,
+}
+
+impl Alert {
+    /// The section its link leads to.
+    pub fn section(&self) -> Option<Section> {
+        self.href.map(Section::of)
+    }
 }
 
 /// Everything wanting the user's attention on this Node: the Fleet's
@@ -205,14 +214,14 @@ pub(super) struct Alert {
 /// Data Conflicts.
 pub(super) fn alerts(status: &Status, conflicts: &api::Conflicts) -> Vec<Alert> {
     let problems = status.problems.iter().map(|problem| {
-        let (section, href) = match problem.about {
-            Subject::Fleet => (None, None),
-            Subject::Item => (Some(Section::Data), Some(ITEMS)),
-            Subject::Backup => (Some(Section::Data), Some(BACKUPS)),
-            Subject::Cloud => (Some(Section::Data), Some(CLOUDS)),
+        let href = match problem.about {
+            Subject::Fleet => None,
+            Subject::Item => Some(ITEMS),
+            Subject::Backup => Some(BACKUPS),
+            Subject::Cloud => Some(CLOUDS),
+            Subject::Database => Some(DATABASES),
         };
         Alert {
-            section,
             text: problem.text.clone(),
             href,
         }
@@ -233,7 +242,6 @@ fn conflict_alerts(conflicts: &api::Conflicts) -> Vec<Alert> {
         .into_iter()
         .chain(unreadable)
         .map(|text| Alert {
-            section: Some(Section::Data),
             text,
             href: Some(CONFLICTS),
         })
@@ -248,6 +256,12 @@ pub(super) fn alert(alert: &Alert) -> Markup {
             None => (alert.text),
         }
     }
+}
+
+/// What to call a link to `name`, which shows only the number of its alerts,
+/// if it has any.
+pub(super) fn alert_label(name: &str, count: usize) -> Option<String> {
+    (count > 0).then(|| format!("{name}, {}", super::count(count as u64, "alert", "alerts")))
 }
 
 /// Icons, as the lines they draw on a 24-pixel square.
@@ -431,16 +445,11 @@ fn app_menu(status: &Status, here: Option<Section>, alerts: &[Alert]) -> Markup 
     html! {
         ul.sections {
             @for section in Section::ALL {
-                @let count = alerts.iter().filter(|alert| alert.section == Some(section)).count();
-                @let alerts = match count {
-                    0 => None,
-                    1 => Some(format!("{}, 1 alert", section.name())),
-                    count => Some(format!("{}, {count} alerts", section.name())),
-                };
+                @let count = alerts.iter().filter(|alert| alert.section() == Some(section)).count();
                 li {
                     a href=(local(section.href()))
                         aria-current=[(Some(section) == here).then_some("page")]
-                        aria-label=[alerts] {
+                        aria-label=[alert_label(section.name(), count)] {
                         (section.icon()) (section.name())
                         @if count > 0 { " " span.badge.warn { (count) } }
                     }

@@ -3,7 +3,7 @@
 //! page fetched again whenever the daemon signals a change over
 //! Server-Sent Events; without it, pages refresh on a timer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -24,8 +24,9 @@ use crate::api::{
     ItemStatus, NodeStatus, Peripheral, Peripherals, Placement, PullState, PullStatus, Reach,
     ReplicaStatus, Replication, Status,
 };
+use crate::backup::BackupName;
 use crate::bluetooth;
-use crate::cloud::{Remedy, TroubleKind, remedy};
+use crate::cloud::{CloudName, Remedy, TroubleKind, remedy};
 use crate::config::Config;
 use crate::database::{DatabaseId, DatabaseName};
 use crate::hlc::Timestamp;
@@ -34,13 +35,12 @@ use crate::model::{Direction, ItemId, ReplicaState, Role};
 use crate::protocol;
 use crate::tailscale::LocalApi;
 
-/// The Data section's own page, of Items.
+/// The Data section's own page, its Items tab.
 const ITEMS: &str = "/items";
-/// The Data page's Backups.
-const BACKUPS: &str = "/items#backups";
-const CLOUDS: &str = "/items#clouds";
-/// The Data page's Databases.
-const DATABASES: &str = "/items#databases";
+/// The Data section's other tabs.
+const BACKUPS: &str = "/backups";
+const CLOUDS: &str = "/clouds";
+const DATABASES: &str = "/databases";
 
 /// This Node's Data Conflicts, in the Data section.
 const CONFLICTS: &str = "/conflicts";
@@ -70,9 +70,10 @@ const POLICY: &str = "default-src 'none'; script-src 'self' \
     frame-ancestors 'none'";
 
 pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
-    Router::new()
-        .route("/", get(home::<T>))
-        .route(ITEMS, get(items::<T>))
+    let tabs = DataTab::ALL.into_iter().fold(Router::new(), |router, tab| {
+        router.route(tab.href(), get(move |state| data::<T>(state, tab)))
+    });
+    tabs.route("/", get(home::<T>))
         .route("/items/{item}", get(item::<T>))
         .route("/items/{item}/replicas/{node}", get(replica::<T>))
         .route(CONFLICTS, get(conflicts::<T>))
@@ -87,6 +88,58 @@ pub(super) fn router<T: LocalApi + Clone>(api: Api<T>) -> Router {
         .merge(input::router(api.clone()))
         .merge(tv::router(api.clone()))
         .merge(actions::router(api))
+}
+
+/// The Data section's tabs, each a page of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DataTab {
+    Items,
+    Backups,
+    Clouds,
+    Databases,
+}
+
+impl DataTab {
+    const ALL: [DataTab; 4] = [
+        DataTab::Items,
+        DataTab::Backups,
+        DataTab::Clouds,
+        DataTab::Databases,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            DataTab::Items => "Items",
+            DataTab::Backups => "Backups",
+            DataTab::Clouds => "Cloud Folders",
+            DataTab::Databases => "Databases",
+        }
+    }
+
+    fn href(self) -> &'static str {
+        match self {
+            DataTab::Items => ITEMS,
+            DataTab::Backups => BACKUPS,
+            DataTab::Clouds => CLOUDS,
+            DataTab::Databases => DATABASES,
+        }
+    }
+
+    /// The tab whose own page is at `path`, if one's is.
+    fn at(path: &str) -> Option<DataTab> {
+        DataTab::ALL.into_iter().find(|tab| tab.href() == path)
+    }
+
+    /// The tab the page at `path` is under, if it is in the Data section.
+    /// Data Conflicts are between an Item's Replicas.
+    fn of(path: &str) -> Option<DataTab> {
+        if bar::within(path, CONFLICTS) {
+            return Some(DataTab::Items);
+        }
+        DataTab::ALL
+            .into_iter()
+            .find(|tab| bar::within(path, tab.href()))
+    }
 }
 
 /// The path of `item`'s page.
@@ -208,11 +261,11 @@ fn place<'a>(status: &Status, path: &'a str) -> Place<'a> {
 }
 
 /// The paths of the pages above the page at `path`, from its section's own
-/// page down: a section's own page has none, any other page in it has the
-/// section's, and a Replica's also has its Item's.
+/// page down: a section's own page and Data's tabs have none, any other page
+/// in it has the section's, and a Replica's also has its Item's.
 fn above(path: &str) -> Vec<String> {
     let section = Section::of(path).href();
-    if path == section {
+    if path == section || DataTab::at(path).is_some() {
         return Vec::new();
     }
     let item = path
@@ -227,10 +280,12 @@ fn above(path: &str) -> Vec<String> {
 }
 
 /// A breadcrumb to the page at `path`, if it is there, named as the
-/// sidebar names a section, or as the page's heading names it.
+/// sidebar names a section, its tab names it, or its heading does.
 fn crumb(status: &Status, path: &str) -> Option<bar::Crumb> {
     let label = if let Some(section) = Section::at(path) {
         section.name().to_owned()
+    } else if let Some(tab) = DataTab::at(path) {
+        tab.name().to_owned()
     } else if path == CONFLICTS {
         "Data conflicts".to_owned()
     } else {
@@ -446,20 +501,19 @@ fn role(role: Role) -> &'static str {
     }
 }
 
-/// Whether `replica`'s state is as last read from a Node that can't be
-/// reached now.
-fn is_stale(status: &Status, replica: &ReplicaStatus) -> bool {
-    replica.node != status.node
-        && !status
+/// Whether what `node` says of itself is current.
+fn is_live(status: &Status, node: &crate::model::NodeId) -> bool {
+    *node == status.node
+        || status
             .nodes
             .iter()
-            .any(|node| node.node == replica.node && matches!(node.reach, Reach::Live { .. }))
+            .any(|known| known.node == *node && matches!(known.reach, Reach::Live { .. }))
 }
 
 /// A Replica's state, as a badge with what it means.
 fn state(now: Timestamp, status: &Status, replica: &ReplicaStatus) -> Markup {
     let offline = status.offline(&replica.node);
-    let stale = is_stale(status, replica);
+    let stale = !is_live(status, &replica.node);
     html! {
         span.state {
             @match &replica.state {
@@ -548,57 +602,157 @@ fn destination_state(
     }
 }
 
-/// A Backup, with how it last went at each destination.
-fn backup_card(now: Timestamp, status: &Status, backup: &BackupStatus) -> Markup {
-    let offline = status.offline(&backup.node);
-    let live = backup.node == status.node
-        || status
-            .nodes
-            .iter()
-            .any(|node| node.node == backup.node && matches!(node.reach, Reach::Live { .. }));
+/// `all` by the name each Node gives its own, in order of the names.
+fn by_name<'a, T, N: Ord>(
+    all: &'a [T],
+    name: impl Fn(&'a T) -> &'a N,
+) -> BTreeMap<&'a N, Vec<&'a T>> {
+    let mut named: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for one in all {
+        named.entry(name(one)).or_default().push(one);
+    }
+    named
+}
+
+/// What all of `values` are, if they are alike.
+fn common<T: PartialEq>(values: impl IntoIterator<Item = T>) -> Option<T> {
+    let mut values = values.into_iter();
+    let first = values.next()?;
+    values.all(|value| value == first).then_some(first)
+}
+
+/// The Backups named `name`, one for each Node that declares it, with how
+/// each last went at each destination. What they have in common is said
+/// once.
+fn backup_card(
+    now: Timestamp,
+    status: &Status,
+    name: &BackupName,
+    backups: &[&BackupStatus],
+) -> Markup {
+    let taken = |backup: &BackupStatus| backup.taken(", ");
+    let kept = |backup: &BackupStatus| format!("{}; keeps {}", backup.schedule, backup.keep);
+    let shared_taken = common(backups.iter().map(|backup| taken(backup)));
+    let shared_kept = common(backups.iter().map(|backup| kept(backup)));
+    let to = common(backups.iter().map(|backup| -> Vec<&str> {
+        let all = backup.destinations.iter();
+        all.map(|to| to.destination.as_str()).collect()
+    }));
     html! {
         li.card {
-            p.title {
-                (backup.name) " " span.note { "on " (backup.node_name.as_deref().unwrap_or(backup.node.as_str())) }
-                @if backup.departed { " " span.badge.idle { "departed" } }
-                @if backup.unscheduled.is_some() { " " span.badge.bad { "can't run" } }
-            }
-            p.note { (backup.taken(", ")) }
-            p.note { (backup.schedule) "; keeps " (backup.keep) }
-            ul.replicas {
-                @for shown in &backup.destinations {
-                    li { (shown.destination) " " (destination_state(now, backup.reported, offline, shown)) }
-                }
-            }
-            @if offline {
-                p.note {
-                    (backup.node_name.as_deref().unwrap_or(backup.node.as_str())) " is offline"
-                    @if let Some(at) = backup.read_at { "; last read " (time_ago(now, at)) }
-                }
-            } @else if !live {
-                p.stale {
-                    @match backup.read_at {
-                        Some(at) => { "As of " (time_ago(now, at)) "; its Node is unreachable" }
-                        None => "Its Node hasn't been reached",
+            p.title { (name) }
+            @if let Some(taken) = &shared_taken { p.note { (taken) } }
+            @if let Some(kept) = &shared_kept { p.note { (kept) } }
+            @if let Some(to) = &to { p.note { "to " (to.join(", ")) } }
+            ul.by-node {
+                @for backup in backups {
+                    li {
+                        p {
+                            (backup.node_name.as_deref().unwrap_or(backup.node.as_str()))
+                            @if backup.departed { " " span.badge.idle { "departed" } }
+                        }
+                        div {
+                            @if backup.unscheduled.is_some() { p { span.badge.bad { "can't run" } } }
+                            @if shared_taken.is_none() { p.note { (taken(backup)) } }
+                            @if shared_kept.is_none() { p.note { (kept(backup)) } }
+                            (backup_state(now, status, backup, to.is_some()))
+                        }
                     }
                 }
-            } @else if !backup.reported {
-                p.stale { "Its Node doesn't say how its Backups go; it may run an older version" }
             }
         }
     }
 }
 
-/// A Cloud Folder: where it is on both sides, how it goes, and, on its own
-/// Node's page, a button to sync it now.
-fn cloud_card(now: Timestamp, status: &Status, shown: &CloudStatus) -> Markup {
+/// How `backup` last went at each destination: named in full, unless its
+/// card has `said` them, when its Node is enough if it has only one there.
+fn backup_state(now: Timestamp, status: &Status, backup: &BackupStatus, said: bool) -> Markup {
+    let offline = status.offline(&backup.node);
+    fn node(to: &DestinationStatus) -> &str {
+        let to = to.destination.as_str();
+        to.split_once(':').map_or(to, |(node, _)| node)
+    }
+    let label = |to: &DestinationStatus| {
+        let there = backup.destinations.iter();
+        let alone = there.filter(|other| node(other) == node(to)).count() == 1;
+        let name = if said && alone {
+            node(to)
+        } else {
+            &to.destination
+        };
+        name.to_owned()
+    };
+    html! {
+        ul.replicas {
+            @for shown in &backup.destinations {
+                li { (label(shown)) " " (destination_state(now, backup.reported, offline, shown)) }
+            }
+        }
+        @if offline {
+            p.note {
+                "Node offline"
+                @if let Some(at) = backup.read_at { "; last read " (time_ago(now, at)) }
+            }
+        } @else if !is_live(status, &backup.node) {
+            (unreachable(now, backup.read_at))
+        } @else if !backup.reported {
+            p.stale { "Its Node doesn't say how its Backups go; it may run an older version" }
+        }
+    }
+}
+
+/// How old what is shown of a Node that can't be reached is.
+fn unreachable(now: Timestamp, read_at: Option<Timestamp>) -> Markup {
+    html! {
+        p.stale {
+            @match read_at {
+                Some(at) => { "As of " (time_ago(now, at)) "; its Node is unreachable" }
+                None => "Its Node hasn't been reached",
+            }
+        }
+    }
+}
+
+/// The Cloud Folders named `name`, one for each Node that declares it:
+/// where each is on both sides and how it goes. What they have in common
+/// is said once.
+fn cloud_card(
+    now: Timestamp,
+    status: &Status,
+    name: &CloudName,
+    clouds: &[&CloudStatus],
+) -> Markup {
+    let place = common(clouds.iter().map(|shown| shown.cloud.place()));
+    let path = common(clouds.iter().map(|shown| &shown.cloud.path));
+    html! {
+        li.card {
+            p.title { (name) }
+            @if let Some(place) = &place { p.note { (place) } }
+            @if let Some(path) = path { p.note { (path) } }
+            ul.by-node {
+                @for shown in clouds {
+                    li {
+                        p {
+                            (shown.node_name())
+                            @if shown.departed { " " span.badge.idle { "departed" } }
+                        }
+                        div {
+                            @if place.is_none() { p.note { (shown.cloud.place()) } }
+                            @if path.is_none() { p.note { (shown.cloud.path) } }
+                            (cloud_state(now, status, shown))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How a Cloud Folder goes and, on its own Node's page, a button to sync it
+/// now.
+fn cloud_state(now: Timestamp, status: &Status, shown: &CloudStatus) -> Markup {
     let (name, cloud) = (&shown.name, &shown.cloud);
     let here = shown.node == status.node;
-    let live = here
-        || status
-            .nodes
-            .iter()
-            .any(|node| node.node == shown.node && matches!(node.reach, Reach::Live { .. }));
     let syncing = shown.state.as_ref().and_then(|state| state.syncing_since);
     let trouble = shown
         .state
@@ -607,77 +761,65 @@ fn cloud_card(now: Timestamp, status: &Status, shown: &CloudStatus) -> Markup {
         .filter(|_| !cloud.paused);
     let set_up = trouble.is_none_or(|trouble| trouble.kind != TroubleKind::Disabled);
     html! {
-        li.card {
-            p.title {
-                (name) " " span.note { "on " (shown.node_name()) }
-                @if shown.departed { " " span.badge.idle { "departed" } }
+        p {
+            @if cloud.paused {
+                span.badge.idle { "paused" }
+            } @else if let Some(since) = syncing {
+                span.badge.busy { "syncing" } " " span.note { "started " (time_ago(now, since)) }
+            } @else if let Some(trouble) = trouble {
+                @match trouble.kind {
+                    TroubleKind::Login => span.badge.bad { "not logged in" },
+                    TroubleKind::Approval => span.badge.warn { "waiting for you" },
+                    TroubleKind::Files => span.badge.warn { "some files not synced" },
+                    TroubleKind::Disabled | TroubleKind::Failed => span.badge.bad { "not syncing" },
+                }
+            } @else if shown.state.as_ref().is_some_and(|state| state.synced_at.is_some()) {
+                span.badge.good { "in sync" }
+            } @else {
+                span.badge.unknown { "not synced yet" }
             }
-            p.note { (cloud.place()) " and " (cloud.path) }
-            p {
-                @if cloud.paused {
-                    span.badge.idle { "paused" }
-                } @else if let Some(since) = syncing {
-                    span.badge.busy { "syncing" } " " span.note { "started " (time_ago(now, since)) }
-                } @else if let Some(trouble) = trouble {
-                    @match trouble.kind {
-                        TroubleKind::Login => span.badge.bad { "not logged in" },
-                        TroubleKind::Approval => span.badge.warn { "waiting for you" },
-                        TroubleKind::Files => span.badge.warn { "some files not synced" },
-                        TroubleKind::Disabled | TroubleKind::Failed => span.badge.bad { "not syncing" },
-                    }
-                } @else if shown.state.as_ref().is_some_and(|state| state.synced_at.is_some()) {
-                    span.badge.good { "in sync" }
-                } @else {
-                    span.badge.unknown { "not synced yet" }
-                }
-                @if let Some(at) = shown.state.as_ref().and_then(|state| state.synced_at) {
-                    " " span.note { "last synced " (time_ago(now, at)) }
-                }
+            @if let Some(at) = shown.state.as_ref().and_then(|state| state.synced_at) {
+                " " span.note { "last synced " (time_ago(now, at)) }
             }
-            @if let Some(trouble) = trouble {
-                p.note { (trouble.message) }
-                @if let Some(Remedy { lead, command }) = remedy(trouble.kind, name) {
-                    p.note { "To go on, " (lead) " " code { (command) } " on " (shown.node_name()) }
-                }
+        }
+        @if let Some(trouble) = trouble {
+            p.note { (trouble.message) }
+            @if let Some(Remedy { lead, command }) = remedy(trouble.kind, name) {
+                p.note { "To go on, " (lead) " " code { (command) } " on " (shown.node_name()) }
             }
-            @if let Some(state) = &shown.state {
-                @if state.conflicts > 0 {
-                    p {
-                        span.badge.warn { (count(state.conflicts as u64, "conflicting file", "conflicting files")) }
-                        " " span.note { "changed on both sides; delete or rename each once you've kept what you need" }
-                    }
-                    ul.replicas {
-                        @for path in &state.conflicting { li { code { (crate::cli::quoted(path)) } } }
-                    }
-                    @if state.conflicts > state.conflicting.len() {
-                        p.note { "and " (state.conflicts - state.conflicting.len()) " more" }
-                    }
+        }
+        @if let Some(state) = &shown.state {
+            @if state.conflicts > 0 {
+                p {
+                    span.badge.warn { (count(state.conflicts as u64, "conflicting file", "conflicting files")) }
+                    " " span.note { "changed on both sides; delete or rename each once you've kept what you need" }
                 }
-                @if let Some(documents) = state.documents.filter(|documents| *documents > 0) {
-                    p.note {
-                        (count(documents, "Google document", "Google documents"))
-                        " not synced, as only files are"
-                    }
+                ul.replicas {
+                    @for path in &state.conflicting { li { code { (crate::cli::quoted(path)) } } }
                 }
-                @if let Some(displaced) = &state.displaced {
-                    p.note { "Files that syncing replaced or deleted here: " code { (displaced) } }
+                @if state.conflicts > state.conflicting.len() {
+                    p.note { "and " (state.conflicts - state.conflicting.len()) " more" }
                 }
             }
-            @if !live && !shown.departed {
-                p.stale {
-                    @match shown.read_at {
-                        Some(at) => { "As of " (time_ago(now, at)) "; its Node is unreachable" }
-                        None => "Its Node hasn't been reached",
-                    }
+            @if let Some(documents) = state.documents.filter(|documents| *documents > 0) {
+                p.note {
+                    (count(documents, "Google document", "Google documents"))
+                    " not synced, as only files are"
                 }
-            } @else if shown.state.is_none() && !shown.departed {
-                p.stale { "Its Node hasn't said how it goes" }
             }
-            @if here && set_up && !cloud.paused && syncing.is_none() {
-                div.actions {
-                    form.inline method="post" action=(local(actions::sync_cloud(name))) {
-                        button aria-label=(format!("Sync {name} now")) { "Sync now" }
-                    }
+            @if let Some(displaced) = &state.displaced {
+                p.note { "Files that syncing replaced or deleted: " code { (displaced) } }
+            }
+        }
+        @if !is_live(status, &shown.node) && !shown.departed {
+            (unreachable(now, shown.read_at))
+        } @else if shown.state.is_none() && !shown.departed {
+            p.stale { "Its Node hasn't said how it goes" }
+        }
+        @if here && set_up && !cloud.paused && syncing.is_none() {
+            div.actions {
+                form.inline method="post" action=(local(actions::sync_cloud(name))) {
+                    button aria-label=(format!("Sync {name} now")) { "Sync now" }
                 }
             }
         }
@@ -863,7 +1005,7 @@ fn database_actions(
                 }
                 @if !shared {
                     p.note {
-                        "No other Node in the Fleet declares it, so the Data page can't join it again. Keep its UUID, "
+                        "No other Node in the Fleet declares it, so the Databases tab can't join it again. Keep its UUID, "
                         code { (database.id) } ". Once no Node declares it, "
                         code { "heighliner db create " (name) " " (here) " --id " (database.id) }
                         " declares it again."
@@ -1074,87 +1216,117 @@ async fn home<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
     page(status, &api.here(), place, "Fleet", StatusCode::OK, main)
 }
 
-/// The Data section's page: its alerts, the Items, the Backups, the Cloud
-/// Folders and this Node's Databases.
-async fn items<T: LocalApi + Clone>(State(api): State<Api<T>>) -> Response {
+/// A tab of the Data section, with the alerts about what it shows. The other
+/// tabs count theirs.
+async fn data<T: LocalApi + Clone>(State(api): State<Api<T>>, tab: DataTab) -> Response {
     let (status, conflicts) = tokio::join!(api.status(), api.list_conflicts());
     let status = &status;
     let now = Timestamp::now();
-    // Only a Node that runs its local CouchDB holds its Databases.
-    let databases = api.database_health.is_some().then(|| {
-        let config = api.db.lock().unwrap().config();
-        let elsewhere = declared_elsewhere(&config, status);
-        (joinable(&config, status, &elsewhere), elsewhere)
-    });
+    let alerts = bar::alerts(status, &conflicts);
+    let about = |tab| {
+        alerts
+            .iter()
+            .filter(move |alert| alert.href.and_then(DataTab::of) == Some(tab))
+    };
     let main = html! {
         h1 { "Data" }
-        @for alert in bar::alerts(status, &conflicts).iter().filter(|alert| alert.section == Some(Section::Data)) {
-            p.callout.alert { (bar::alert(alert)) }
-        }
-        section {
-            h2 { "Items" }
-            @if status.items.is_empty() {
-                p.note { "No items are tracked." }
+        nav.tabs aria-label="Data" {
+            @for other in DataTab::ALL {
+                @let count = about(other).count();
+                a href=(local(other.href())) aria-current=[(other == tab).then_some("page")]
+                    aria-label=[bar::alert_label(other.name(), count)] {
+                    (other.name())
+                    @if count > 0 { " " span.badge.warn { (count) } }
+                }
             }
-            (track_form(status))
-            ul.cards {
-                @for item in &status.items {
-                    li.card {
-                        p.title {
-                            a href=(local(item_href(item.id))) { (item.name) }
-                            (flags(item))
-                        }
-                        p.note { (direction(status, item)) }
-                        p { (replication(now, &item.replication)) }
-                        ul.replicas {
-                            @for replica in &item.replicas {
-                                li {
-                                    a href=(local(replica_href(item.id, replica))) {
-                                        (node_name(status, &replica.node))
-                                    }
-                                    " " (state(now, status, replica))
+        }
+        @for alert in about(tab) {
+            p.callout.alert {
+                @if alert.href == Some(tab.href()) { (alert.text) } @else { (bar::alert(alert)) }
+            }
+        }
+        @match tab {
+            DataTab::Items => (items(now, status)),
+            DataTab::Backups => {
+                @if status.backups.is_empty() { p.note { "No Node declares a Backup." } }
+                ul.cards {
+                    @for (name, backups) in by_name(&status.backups, |backup| &backup.name) {
+                        (backup_card(now, status, name, &backups))
+                    }
+                }
+            }
+            DataTab::Clouds => {
+                @if status.clouds.is_empty() { p.note { "No Node declares a Cloud Folder." } }
+                ul.cards {
+                    @for (name, clouds) in by_name(&status.clouds, |cloud| &cloud.name) {
+                        (cloud_card(now, status, name, &clouds))
+                    }
+                }
+            }
+            DataTab::Databases => (databases(now, status, &api)),
+        }
+    };
+    let place = place(status, tab.href());
+    page(status, &api.here(), place, tab.name(), StatusCode::OK, main)
+}
+
+fn items(now: Timestamp, status: &Status) -> Markup {
+    html! {
+        @if status.items.is_empty() {
+            p.note { "No items are tracked." }
+        }
+        (track_form(status))
+        ul.cards {
+            @for item in &status.items {
+                li.card {
+                    p.title {
+                        a href=(local(item_href(item.id))) { (item.name) }
+                        (flags(item))
+                    }
+                    p.note { (direction(status, item)) }
+                    p { (replication(now, &item.replication)) }
+                    ul.replicas {
+                        @for replica in &item.replicas {
+                            li {
+                                a href=(local(replica_href(item.id, replica))) {
+                                    (node_name(status, &replica.node))
                                 }
+                                " " (state(now, status, replica))
                             }
                         }
                     }
                 }
             }
         }
-        @if !status.backups.is_empty() {
-            section #backups {
-                h2 { "Backups" }
-                ul.cards {
-                    @for backup in &status.backups { (backup_card(now, status, backup)) }
-                }
+    }
+}
+
+/// This Node's Databases, which it holds only if it runs its local CouchDB.
+fn databases<T: LocalApi + Clone>(now: Timestamp, status: &Status, api: &Api<T>) -> Markup {
+    let here = node_name(status, &status.node);
+    if api.database_health.is_none() {
+        return html! {
+            p.note {
+                (here) " doesn't run its local CouchDB, so it can't hold Databases. To have it, "
+                (super::api::ENABLE_DATABASES) "."
+            }
+        };
+    }
+    let config = api.db.lock().unwrap().config();
+    let elsewhere = declared_elsewhere(&config, status);
+    html! {
+        h2 { "Databases on " (here) }
+        @if status.databases.is_empty() {
+            p.note { "This Node declares no Databases." }
+        }
+        (database_forms(&here, &joinable(&config, status, &elsewhere)))
+        ul.cards {
+            @for database in &status.databases {
+                @let actions = database_actions(status, &here, database, elsewhere.contains(&database.id));
+                (database_card(now, status, database, actions))
             }
         }
-        @if !status.clouds.is_empty() {
-            section #clouds {
-                h2 { "Cloud Folders" }
-                ul.cards {
-                    @for cloud in &status.clouds { (cloud_card(now, status, cloud)) }
-                }
-            }
-        }
-        @if let Some((joinable, elsewhere)) = &databases {
-            @let here = node_name(status, &status.node);
-            section #databases {
-                h2 { "Databases on " (here) }
-                @if status.databases.is_empty() {
-                    p.note { "This Node declares no Databases." }
-                }
-                (database_forms(&here, joinable))
-                ul.cards {
-                    @for database in &status.databases {
-                        @let actions = database_actions(status, &here, database, elsewhere.contains(&database.id));
-                        (database_card(now, status, database, actions))
-                    }
-                }
-            }
-        }
-    };
-    let place = place(status, ITEMS);
-    page(status, &api.here(), place, "Data", StatusCode::OK, main)
+    }
 }
 
 /// The Databases that Nodes still in the Fleet, other than the one
@@ -1195,7 +1367,7 @@ fn database_forms(here: &str, joinable: &BTreeSet<(DatabaseName, DatabaseId)>) -
         details.form {
             summary { "Create a Database" }
             form.stack method="post" action=(local(actions::CREATE_DATABASE)) {
-                p.note { "A new, empty Database on " (here) ". Other Nodes join it from their own Data page." }
+                p.note { "A new, empty Database on " (here) ". Other Nodes join it from their own Databases tab." }
                 label {
                     "Local name "
                     input name="name" required autocapitalize="none" spellcheck="false" placeholder="notes";
@@ -1268,7 +1440,7 @@ async fn item<T: LocalApi + Clone>(
         @if item.inconsistent {
             p.callout {
                 "Its replicas give it different settings, or roles that don't fit together; "
-                a href=(local(ITEMS)) { "the Data page's alerts" } " say how. Each Node uses its own settings."
+                a href=(local(ITEMS)) { "the Items tab's alerts" } " say how. Each Node uses its own settings."
             }
         }
         @if item.duplicate_name {

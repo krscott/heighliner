@@ -602,6 +602,9 @@ fn status_from_other_versions_still_reads() {
     assert_eq!(newer.state, PullState::Unknown);
     let placement: Placement = serde_json::from_str(r#"{"state":"moved"}"#).unwrap();
     assert_eq!(placement, Placement::Unknown);
+    let problem: crate::api::Problem =
+        serde_json::from_str(r#"{"text":"it broke","about":"gadget"}"#).unwrap();
+    assert_eq!(problem.about, crate::api::Subject::Fleet);
     let running = PullStatus {
         source: NodeId::new("n-b").unwrap(),
         source_name: None,

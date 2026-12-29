@@ -849,7 +849,7 @@ fn problems_count_against_the_section_they_are_about() {
     };
     let alerts: Vec<_> = bar::alerts(&status, &conflicts)
         .into_iter()
-        .map(|alert| (alert.text, alert.section, alert.href))
+        .map(|alert| (alert.text.clone(), alert.section(), alert.href))
         .collect();
     assert_eq!(
         alerts,
@@ -896,7 +896,8 @@ fn a_cloud_folders_card_says_what_it_needs() {
     );
     let html = render(&shown);
     for expected in [
-        "Google Drive and /home/alice/gdrive",
+        ">Google Drive<",
+        "/home/alice/gdrive",
         ">in sync<",
         "2 conflicting files",
         "a.conflict1.txt",
@@ -927,7 +928,7 @@ fn a_cloud_folders_card_says_what_it_needs() {
     let nas = cloud("nas", Default::default());
     shown.state.as_mut().unwrap().displaced = Some("/state/displaced".into());
     let both = cloud_card(now, &status, &shown.name, &[&nas, &shown]).into_string();
-    assert_eq!(both.matches("Google Drive and").count(), 1, "{both}");
+    assert_eq!(both.matches("Google Drive").count(), 1, "{both}");
     let (_, laptop) = both.split_once("<p>laptop</p>").unwrap();
     assert!(laptop.contains("/state/displaced"), "{both}");
     let elsewhere = render(&cloud("nas", Default::default()));
@@ -964,10 +965,7 @@ async fn only_a_declared_cloud_folder_can_be_synced_from_the_page() {
     let (code, _, body) = post_form(&daemon, path, "", OURS).await;
     assert_eq!(code, StatusCode::CONFLICT, "{body}");
     let (_, _, body) = get_page(&daemon, CLOUDS).await;
-    assert!(
-        body.contains("Google Drive and /home/alice/gdrive"),
-        "{body}"
-    );
+    assert!(body.contains("/home/alice/gdrive"), "{body}");
     assert!(body.contains("isn't set up to sync"), "{body}");
     assert!(!body.contains("Sync gdrive now"), "{body}");
 
@@ -2245,8 +2243,8 @@ async fn data_shows_databases_only_when_this_node_runs_couchdb() {
         body.contains("laptop doesn't run its local CouchDB"),
         "{body}"
     );
-    // Without its local CouchDB, a Node that declares Databases says so on
-    // Home rather than list them as if known.
+    // Without its local CouchDB, a Node that declares Databases says so
+    // rather than list them as if known.
     let notes = crate::database::DatabaseId::generate();
     let declared = crate::config_file::Declared {
         databases: [(

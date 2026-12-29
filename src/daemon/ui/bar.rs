@@ -198,9 +198,15 @@ impl Connected {
 /// Something that wants the user's attention, shown on Home, and counted
 /// against its section, if it has one, in the Apps sidebar.
 pub(super) struct Alert {
-    pub section: Option<Section>,
     pub text: String,
     pub href: Option<&'static str>,
+}
+
+impl Alert {
+    /// The section its link leads to.
+    pub fn section(&self) -> Option<Section> {
+        self.href.map(Section::of)
+    }
 }
 
 /// Everything wanting the user's attention on this Node: the Fleet's
@@ -208,15 +214,14 @@ pub(super) struct Alert {
 /// Data Conflicts.
 pub(super) fn alerts(status: &Status, conflicts: &api::Conflicts) -> Vec<Alert> {
     let problems = status.problems.iter().map(|problem| {
-        let (section, href) = match problem.about {
-            Subject::Fleet => (None, None),
-            Subject::Item => (Some(Section::Data), Some(ITEMS)),
-            Subject::Backup => (Some(Section::Data), Some(BACKUPS)),
-            Subject::Cloud => (Some(Section::Data), Some(CLOUDS)),
-            Subject::Database => (Some(Section::Data), Some(DATABASES)),
+        let href = match problem.about {
+            Subject::Fleet => None,
+            Subject::Item => Some(ITEMS),
+            Subject::Backup => Some(BACKUPS),
+            Subject::Cloud => Some(CLOUDS),
+            Subject::Database => Some(DATABASES),
         };
         Alert {
-            section,
             text: problem.text.clone(),
             href,
         }
@@ -237,7 +242,6 @@ fn conflict_alerts(conflicts: &api::Conflicts) -> Vec<Alert> {
         .into_iter()
         .chain(unreadable)
         .map(|text| Alert {
-            section: Some(Section::Data),
             text,
             href: Some(CONFLICTS),
         })
@@ -441,7 +445,7 @@ fn app_menu(status: &Status, here: Option<Section>, alerts: &[Alert]) -> Markup 
     html! {
         ul.sections {
             @for section in Section::ALL {
-                @let count = alerts.iter().filter(|alert| alert.section == Some(section)).count();
+                @let count = alerts.iter().filter(|alert| alert.section() == Some(section)).count();
                 li {
                     a href=(local(section.href()))
                         aria-current=[(Some(section) == here).then_some("page")]

@@ -632,21 +632,17 @@ fn backup_card(
 ) -> Markup {
     let taken = |backup: &BackupStatus| backup.taken(", ");
     let kept = |backup: &BackupStatus| format!("{}; keeps {}", backup.schedule, backup.keep);
-    let destinations = |backup: &BackupStatus| -> Vec<String> {
+    let shared_taken = common(backups.iter().map(|backup| taken(backup)));
+    let shared_kept = common(backups.iter().map(|backup| kept(backup)));
+    let to = common(backups.iter().map(|backup| -> Vec<&str> {
         let all = backup.destinations.iter();
-        all.map(|to| to.destination.clone()).collect()
-    };
-    let to = common(backups.iter().map(|backup| destinations(backup)));
-    let facts: [&dyn Fn(&BackupStatus) -> String; 2] = [&taken, &kept];
-    let (shared, own): (Vec<_>, Vec<_>) = facts
-        .into_iter()
-        .partition(|fact| common(backups.iter().map(|backup| fact(backup))).is_some());
+        all.map(|to| to.destination.as_str()).collect()
+    }));
     html! {
         li.card {
             p.title { (name) }
-            @if let Some(first) = backups.first() {
-                @for fact in &shared { p.note { (fact(first)) } }
-            }
+            @if let Some(taken) = &shared_taken { p.note { (taken) } }
+            @if let Some(kept) = &shared_kept { p.note { (kept) } }
             @if let Some(to) = &to { p.note { "to " (to.join(", ")) } }
             ul.by-node {
                 @for backup in backups {
@@ -654,10 +650,11 @@ fn backup_card(
                         p {
                             (backup.node_name.as_deref().unwrap_or(backup.node.as_str()))
                             @if backup.departed { " " span.badge.idle { "departed" } }
-                            @if backup.unscheduled.is_some() { " " span.badge.bad { "can't run" } }
                         }
                         div {
-                            @for fact in &own { p.note { (fact(backup)) } }
+                            @if backup.unscheduled.is_some() { p { span.badge.bad { "can't run" } } }
+                            @if shared_taken.is_none() { p.note { (taken(backup)) } }
+                            @if shared_kept.is_none() { p.note { (kept(backup)) } }
                             (backup_state(now, status, backup, to.is_some()))
                         }
                     }
@@ -725,12 +722,13 @@ fn cloud_card(
     name: &CloudName,
     clouds: &[&CloudStatus],
 ) -> Markup {
-    let place = |shown: &CloudStatus| format!("{} and {}", shown.cloud.place(), shown.cloud.path);
-    let shared_place = common(clouds.iter().map(|shown| place(shown)));
+    let place = common(clouds.iter().map(|shown| shown.cloud.place()));
+    let path = common(clouds.iter().map(|shown| &shown.cloud.path));
     html! {
         li.card {
             p.title { (name) }
-            @if let Some(place) = &shared_place { p.note { (place) } }
+            @if let Some(place) = &place { p.note { (place) } }
+            @if let Some(path) = path { p.note { (path) } }
             ul.by-node {
                 @for shown in clouds {
                     li {
@@ -739,7 +737,8 @@ fn cloud_card(
                             @if shown.departed { " " span.badge.idle { "departed" } }
                         }
                         div {
-                            @if shared_place.is_none() { p.note { (place(shown)) } }
+                            @if place.is_none() { p.note { (shown.cloud.place()) } }
+                            @if path.is_none() { p.note { (shown.cloud.path) } }
                             (cloud_state(now, status, shown))
                         }
                     }
@@ -809,7 +808,7 @@ fn cloud_state(now: Timestamp, status: &Status, shown: &CloudStatus) -> Markup {
                 }
             }
             @if let Some(displaced) = &state.displaced {
-                p.note { "Files that syncing replaced or deleted here: " code { (displaced) } }
+                p.note { "Files that syncing replaced or deleted: " code { (displaced) } }
             }
         }
         @if !is_live(status, &shown.node) && !shown.departed {
